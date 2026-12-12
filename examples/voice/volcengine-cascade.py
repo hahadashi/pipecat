@@ -14,6 +14,7 @@ Open http://127.0.0.1:7860/studio to connect.
 """
 
 import os
+from collections.abc import Awaitable, Callable
 from pathlib import Path
 
 from dotenv import load_dotenv
@@ -58,15 +59,24 @@ load_dotenv()
 class VoiceTimingObserver(BaseObserver):
     """Log turn boundaries and time to first output without transcript contents."""
 
-    def __init__(self, stt: VolcengineSTTService, llm: OpenAILLMService):
+    def __init__(
+        self,
+        stt: VolcengineSTTService,
+        llm: OpenAILLMService,
+        publish_timing: Callable[[dict[str, int | None]], Awaitable[None]],
+    ):
         """Track timings for this session and correlate them with ASR logs."""
         super().__init__()
         self._label = stt.name
         self._llm = llm
         self._local_stop = None
+        self._speech_end = None
+        self._reply_speech_end = None
+        self._publish_timing = publish_timing
         self._llm_request = None
         self._first_text = None
         self._first_audio = None
+        self._tts_first_audio_ms = None
 
     def _log(self, event: str, now: int, since: int | None = None):
         elapsed_ms = round((now - since) / 1_000_000) if since is not None else None
@@ -82,10 +92,12 @@ class VoiceTimingObserver(BaseObserver):
 
         frame, now = data.frame, data.timestamp
         if isinstance(frame, VADUserStartedSpeakingFrame):
-            self._local_stop = None
+            self._local_stop = self._speech_end = None
             self._log("local_speech_start", now)
         elif isinstance(frame, VADUserStoppedSpeakingFrame):
             self._local_stop = now
+            # Subtract the silence VAD needed to confirm the end of speech.
+            self._speech_end = now - round(frame.stop_secs * 1_000_000_000)
             self._log("local_speech_stop", now)
         elif isinstance(frame, TranscriptionFrame) and frame.finalized:
             self._log("asr_final", now, self._local_stop)
@@ -93,19 +105,39 @@ class VoiceTimingObserver(BaseObserver):
             self._log("turn_end", now, self._local_stop)
         elif isinstance(frame, LLMContextFrame) and data.destination is self._llm:
             self._llm_request = now
-            self._first_text = self._first_audio = None
+            self._reply_speech_end, self._speech_end = self._speech_end, None
+            self._first_text = self._first_audio = self._tts_first_audio_ms = None
             self._log("llm_input", now, self._local_stop)
         elif isinstance(frame, LLMTextFrame) and frame.text.strip() and self._first_text is None:
             self._first_text = now
             self._log("llm_first_text", now, self._llm_request)
         elif isinstance(frame, TTSAudioRawFrame) and self._first_audio is None:
             self._first_audio = now
+            self._tts_first_audio_ms = frame.metadata.get("volcengine_tts_first_audio_ms")
             self._log("tts_first_audio", now, self._first_text)
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._log("playout_start", now, self._first_audio)
+            speech_end, self._reply_speech_end = self._reply_speech_end, None
+            if (
+                speech_end is not None
+                and self._llm_request is not None
+                and self._first_text is not None
+                and self._first_audio is not None
+                and speech_end <= self._llm_request <= self._first_text <= now
+            ):
+                await self._publish_timing(
+                    {
+                        "total_ms": round((now - speech_end) / 1_000_000),
+                        "before_llm_ms": round((self._llm_request - speech_end) / 1_000_000),
+                        "llm_ms": round((self._first_text - self._llm_request) / 1_000_000),
+                        "tts_ms": self._tts_first_audio_ms,
+                        "after_text_ms": round((now - self._first_text) / 1_000_000),
+                    }
+                )
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._log("playout_stop", now)
         elif isinstance(frame, InterruptionFrame):
+            self._reply_speech_end = None
             self._log("interruption", now)
 
 
@@ -148,10 +180,13 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         ]
     )
 
+    async def publish_timing(timing: dict[str, int | None]):
+        await worker.rtvi.send_server_message({"type": "voice-turn-timing", **timing})
+
     worker = PipelineWorker(
         pipeline,
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
-        observers=[VoiceTimingObserver(stt, llm)],
+        observers=[VoiceTimingObserver(stt, llm, publish_timing)],
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
 

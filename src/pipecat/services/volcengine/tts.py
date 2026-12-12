@@ -6,6 +6,7 @@ from collections.abc import AsyncGenerator
 from contextlib import suppress
 from dataclasses import dataclass
 from io import BytesIO
+from time import monotonic_ns
 from uuid import uuid4
 
 from websockets.asyncio.client import ClientConnection
@@ -70,6 +71,8 @@ class _Synthesis:
     session_id: str
     receiver: asyncio.Task | None = None
     finishing: bool = False
+    first_text_sent_at: int | None = None
+    received_audio: bool = False
 
 
 class VolcengineTTSService(TTSService):
@@ -136,10 +139,13 @@ class VolcengineTTSService(TTSService):
                 if event == _SESSION_FINISHED:
                     break
                 if event == _AUDIO and payload:
-                    await self.append_to_audio_context(
-                        context_id,
-                        TTSAudioRawFrame(payload, self.sample_rate, 1, context_id=context_id),
-                    )
+                    frame = TTSAudioRawFrame(payload, self.sample_rate, 1, context_id=context_id)
+                    if not session.received_audio and session.first_text_sent_at is not None:
+                        frame.metadata["volcengine_tts_first_audio_ms"] = round(
+                            (monotonic_ns() - session.first_text_sent_at) / 1_000_000
+                        )
+                    session.received_audio = True
+                    await self.append_to_audio_context(context_id, frame)
         except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
             if self._sessions.get(context_id) is session:
                 await self.push_error(
@@ -155,6 +161,8 @@ class VolcengineTTSService(TTSService):
         """Submit text to the synthesis session for this reply."""
         try:
             session = self._sessions.get(context_id) or await self._open(context_id)
+            if session.first_text_sent_at is None:
+                session.first_text_sent_at = monotonic_ns()
             await _send(
                 session.socket,
                 _TASK_REQUEST,

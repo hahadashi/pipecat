@@ -42,6 +42,7 @@ button:focus-visible,a:focus-visible{outline:2px solid var(--green);outline-offs
 .message[data-role="你"]{border-color:#7facae}
 .message strong{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
 .message.partial{opacity:.68}
+.turn-timing{margin:-10px 0 15px 14px;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
 footer{color:var(--muted);margin-top:18px;font-size:13px}
 a{color:var(--green)}
 @media(max-width:740px){main{grid-template-columns:1fr}.call{min-height:390px}.messages{height:270px}.transcript{min-height:0}}
@@ -77,7 +78,7 @@ a{color:var(--green)}
 const el = id => document.getElementById(id);
 const studio = el("studio"), call = el("call"), mute = el("mute");
 const audio = el("reply"), messages = el("messages"), clear = el("clear");
-let session, pending, assistant;
+let session, pending, assistant, timingAnchor;
 function phase(state, title, hint = "") {
   studio.dataset.phase = state;
   el("phase").textContent = title;
@@ -96,9 +97,27 @@ function addMessage(role) {
   clear.disabled = false;
   return text;
 }
+function seconds(ms) {
+  return (ms / 1000).toFixed(2) + " 秒";
+}
 function receive({type, data}) {
-  if (type === "user-started-speaking") {
-    assistant = null;
+  if (type === "server-message" && data?.type === "voice-turn-timing") {
+    if (!timingAnchor) return;
+    const timing = document.createElement("p");
+    timing.className = "turn-timing";
+    const metrics = [`接话 ${seconds(data.total_ms)}`, `LLM 首文本 ${seconds(data.llm_ms)}`];
+    if (Number.isFinite(data.tts_ms)) metrics.push(`TTS 首包 ${seconds(data.tts_ms)}`);
+    timing.textContent = metrics.join(" · ");
+    timing.title = [
+      "本地语音结束估计 → 服务端开始播报",
+      `提交给模型前 ${seconds(data.before_llm_ms)}`,
+      "LLM 首文本从请求开始计时；TTS 首包从首段文本发往合成服务开始计时",
+      `文本到播报 ${seconds(data.after_text_ms)}`
+    ].join(" · ");
+    timingAnchor.after(timing);
+    timingAnchor = null;
+  } else if (type === "user-started-speaking") {
+    assistant = timingAnchor = null;
     phase("user", "正在听你说", "说完后稍等片刻。");
   } else if (type === "user-stopped-speaking") {
     phase("thinking", "正在准备回复");
@@ -110,7 +129,10 @@ function receive({type, data}) {
     pending ??= addMessage("你");
     pending.textContent = data.text;
     pending.parentElement.classList.toggle("partial", !data.final);
-    if (data.final) pending = null;
+    if (data.final) {
+      timingAnchor = pending.parentElement;
+      pending = null;
+    }
   } else if (type === "bot-output" && data?.text && data.spoken_status === "new") {
     assistant ??= addMessage("助手");
     assistant.textContent += data.text;
@@ -125,7 +147,7 @@ function end(active, error = "") {
   active.stream?.getTracks().forEach(track => track.stop());
   active.peer?.close();
   audio.srcObject = null;
-  pending = assistant = null;
+  pending = assistant = timingAnchor = null;
   studio.dataset.live = "false";
   call.textContent = "开始通话";
   call.classList.add("primary");
@@ -206,7 +228,7 @@ mute.onclick = () => {
   mute.setAttribute("aria-pressed", String(!track.enabled));
 };
 clear.onclick = () => {
-  pending = assistant = null;
+  pending = assistant = timingAnchor = null;
   const empty = document.createElement("p");
   empty.className = "empty";
   empty.textContent = "对话记录已清空。";
