@@ -26,6 +26,7 @@ from mcp import StdioServerParameters
 from mcp.client.session_group import StreamableHttpParameters
 
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -59,9 +60,7 @@ from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.volcengine.stt import VolcengineSTTService
 from pipecat.services.volcengine.tts import VolcengineTTSService
 from pipecat.transports.base_transport import BaseTransport
-from pipecat.turns.user_start import ExternalUserTurnStartStrategy, VADUserTurnStartStrategy
-from pipecat.turns.user_stop import ExternalUserTurnStopStrategy
-from pipecat.turns.user_turn_strategies import UserTurnStrategies
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv()
@@ -193,10 +192,9 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, tools:
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
-            user_turn_strategies=UserTurnStrategies(
-                start=[VADUserTurnStartStrategy(), ExternalUserTurnStartStrategy()],
-                stop=[ExternalUserTurnStopStrategy()],
-            )
+            # Keep local VAD for speech-end timing; only Doubao opens user turns.
+            vad_analyzer=SileroVADAnalyzer(),
+            user_turn_strategies=ExternalUserTurnStrategies(),
         ),
     )
 
