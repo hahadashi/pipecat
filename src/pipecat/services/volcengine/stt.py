@@ -5,6 +5,7 @@ import base64
 import json
 from collections.abc import AsyncGenerator
 from contextlib import suppress
+from time import monotonic
 
 from loguru import logger
 from websockets.exceptions import WebSocketException
@@ -37,6 +38,7 @@ class VolcengineSTTService(STTService):
         self._headers = {"X-Api-Key": api_key}
         self._socket = None
         self._receiver = None
+        self._retry_at = 0.0
 
     async def _open(self):
         socket = await connect_voice("/api/v3/speech-to-text/realtime", self._headers)
@@ -118,6 +120,8 @@ class VolcengineSTTService(STTService):
 
     async def run_stt(self, audio: bytes) -> AsyncGenerator[Frame | None, None]:
         """Send a chunk of mono PCM to the realtime session."""
+        if monotonic() < self._retry_at:
+            return
         try:
             if self._socket is None:
                 await self._open()
@@ -130,6 +134,7 @@ class VolcengineSTTService(STTService):
                 )
             )
         except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
+            self._retry_at = monotonic() + 2
             await self._close()
             await self.push_error(error_msg=f"Volcengine ASR send failed: {type(exc).__name__}")
         yield None
