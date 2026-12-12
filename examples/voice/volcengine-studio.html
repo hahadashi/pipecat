@@ -1,0 +1,218 @@
+<!doctype html>
+<html lang="zh-CN">
+<meta charset="utf-8">
+<meta name="viewport" content="width=device-width, initial-scale=1">
+<title>声音工作台</title>
+<style>
+:root{color-scheme:dark;--ink:#eaf5ef;--muted:#a0b6ad;--line:#263c35;--green:#bcf789;--panel:#101e1a}
+*{box-sizing:border-box}
+body{margin:0;background:#091310;color:var(--ink);font:15px/1.6 "PingFang SC","Microsoft YaHei",system-ui,sans-serif;min-height:100dvh}
+.shell{max-width:1240px;margin:auto;padding:30px clamp(18px,5vw,64px) 48px}
+header{display:flex;justify-content:space-between;align-items:center;border-bottom:1px solid var(--line);padding-bottom:20px;gap:16px}
+.brand,.status{display:flex;align-items:center;gap:10px}
+.brand{font-weight:700;letter-spacing:.07em}
+.mark{display:grid;place-items:center;background:var(--green);color:#152016;width:34px;height:34px;border-radius:9px}
+.status{font-size:13px;color:var(--muted)}
+.dot{width:8px;height:8px;border-radius:100%;background:#70837a}
+[data-live="true"] .dot{background:var(--green);box-shadow:0 0 12px #bcf7887b}
+.intro{margin:34px 0 22px}
+h1,h2,p{margin:0}
+h1{font-size:clamp(32px,5vw,54px);letter-spacing:-.04em;line-height:1.18}
+.intro p{margin-top:10px;color:var(--muted)}
+main{display:grid;grid-template-columns:1.05fr 1fr;gap:18px}
+.panel{border:1px solid var(--line);border-radius:22px;background:var(--panel);min-width:0}
+.call{min-height:450px;display:flex;flex-direction:column;align-items:center;justify-content:center;padding:32px 22px;text-align:center;background:radial-gradient(ellipse at 50% 37%,#243c28 0,transparent 53%),var(--panel)}
+.orb{display:flex;align-items:center;justify-content:center;gap:6px;width:156px;height:156px;border-radius:50%;border:1px solid #77a464;background:radial-gradient(circle at 35% 28%,#3f6839,#223b27 61%,#14241a);box-shadow:0 0 0 14px #9af2730e,0 0 0 30px #9af27307;margin:22px 0 38px}
+.orb i{width:4px;height:var(--h);background:var(--green);border-radius:8px;transform:scaleY(.6);opacity:.7}
+[data-phase="speaking"] .orb i,[data-phase="user"] .orb i{animation:wave .8s ease-in-out infinite alternate;animation-delay:var(--d)}
+@keyframes wave{to{transform:scaleY(1.35);opacity:1}}
+h2{font-size:20px}
+#hint{margin-top:6px;color:var(--muted);min-height:24px}
+.actions{display:flex;flex-wrap:wrap;justify-content:center;gap:9px;margin-top:22px}
+button{font:inherit;font-weight:650;padding:9px 17px;border-radius:10px;border:1px solid var(--line);background:#182c22;color:var(--ink);cursor:pointer}
+button.primary{background:var(--green);border-color:var(--green);color:#142414}
+button:disabled{opacity:.45;cursor:default}
+button:focus-visible,a:focus-visible{outline:2px solid var(--green);outline-offset:4px}
+.transcript{display:flex;flex-direction:column;min-height:450px;overflow:hidden}
+.transcript header{padding:20px 22px}
+.transcript header button{font-size:13px;padding:5px 10px}
+.messages{height:376px;overflow:auto;padding:18px 22px}
+.empty{display:grid;place-items:center;height:100%;color:var(--muted);text-align:center}
+.message{border-left:2px solid #7aa963;margin:0 0 19px;padding:0 0 0 12px;overflow-wrap:anywhere;white-space:pre-wrap}
+.message[data-role="你"]{border-color:#7facae}
+.message strong{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
+.message.partial{opacity:.68}
+footer{color:var(--muted);margin-top:18px;font-size:13px}
+a{color:var(--green)}
+@media(max-width:740px){main{grid-template-columns:1fr}.call{min-height:390px}.messages{height:270px}.transcript{min-height:0}}
+@media(prefers-reduced-motion:reduce){.orb i{animation:none!important}}
+</style>
+<div class="shell" id="studio" data-live="false" data-phase="idle">
+<header>
+  <div class="brand"><span class="mark" aria-hidden="true">◢</span> 声音工作台</div>
+  <div class="status"><span class="dot" aria-hidden="true"></span><span id="connection" role="status">未连接</span></div>
+</header>
+<section class="intro"><h1>实时语音对话</h1><p>连接麦克风，用中文对话。你可以在助手播报时插话。</p></section>
+<main>
+  <section class="panel call" aria-label="通话控制">
+    <div class="orb" aria-hidden="true">
+      <i style="--h:18px;--d:-.2s"></i><i style="--h:31px;--d:-.5s"></i><i style="--h:47px;--d:-.1s"></i><i style="--h:63px;--d:-.4s"></i><i style="--h:47px;--d:-.6s"></i><i style="--h:31px;--d:-.3s"></i><i style="--h:18px;--d:-.7s"></i>
+    </div>
+    <h2 id="phase" role="status">准备通话</h2>
+    <p id="hint">开始后请允许麦克风权限。</p>
+    <div class="actions">
+      <button class="primary" id="call">开始通话</button>
+      <button id="mute" disabled>关闭麦克风</button>
+    </div>
+    <audio id="reply" autoplay></audio>
+  </section>
+  <section class="panel transcript" aria-label="对话记录">
+    <header><h2>对话记录</h2><button id="clear" disabled>清空</button></header>
+    <div class="messages" id="messages" role="log" aria-live="polite"><p class="empty">开始通话后，转写与回复会显示在这里。</p></div>
+  </section>
+</main>
+<footer>豆包语音识别 · 方舟 DeepSeek · 豆包语音合成　 <a href="/client/">调试页面</a></footer>
+</div>
+<script>
+const el = id => document.getElementById(id);
+const studio = el("studio"), call = el("call"), mute = el("mute");
+const audio = el("reply"), messages = el("messages"), clear = el("clear");
+let session, pending, assistant;
+function phase(state, title, hint = "") {
+  studio.dataset.phase = state;
+  el("phase").textContent = title;
+  el("hint").textContent = hint;
+}
+function addMessage(role) {
+  messages.querySelector(".empty")?.remove();
+  const row = document.createElement("p");
+  row.className = "message";
+  row.dataset.role = role;
+  const label = document.createElement("strong");
+  label.textContent = role;
+  const text = document.createElement("span");
+  row.append(label, text);
+  messages.append(row);
+  clear.disabled = false;
+  return text;
+}
+function receive({type, data}) {
+  if (type === "user-started-speaking") {
+    assistant = null;
+    phase("user", "正在听你说", "说完后稍等片刻。");
+  } else if (type === "user-stopped-speaking") {
+    phase("thinking", "正在准备回复");
+  } else if (type === "bot-started-speaking") {
+    phase("speaking", "助手正在说话", "可以直接插话。");
+  } else if (type === "bot-stopped-speaking" && studio.dataset.phase === "speaking") {
+    phase("listening", "正在聆听");
+  } else if (type === "user-input" && data?.text) {
+    pending ??= addMessage("你");
+    pending.textContent = data.text;
+    pending.parentElement.classList.toggle("partial", !data.final);
+    if (data.final) pending = null;
+  } else if (type === "bot-output" && data?.text && data.spoken_status === "new") {
+    assistant ??= addMessage("助手");
+    assistant.textContent += data.text;
+  }
+  messages.scrollTop = messages.scrollHeight;
+}
+function end(active, error = "") {
+  if (session !== active) return;
+  session = undefined;
+  clearInterval(active.ping);
+  active.abort.abort();
+  active.stream?.getTracks().forEach(track => track.stop());
+  active.peer?.close();
+  audio.srcObject = null;
+  pending = assistant = null;
+  studio.dataset.live = "false";
+  call.textContent = "开始通话";
+  call.classList.add("primary");
+  mute.disabled = true;
+  mute.textContent = "关闭麦克风";
+  el("connection").textContent = error ? "连接失败" : "未连接";
+  phase("idle", error || "准备通话", "开始后请允许麦克风权限。");
+}
+call.onclick = async () => {
+  if (session) return end(session);
+  const active = session = {abort: new AbortController()};
+  el("connection").textContent = "连接中";
+  call.textContent = "取消连接";
+  phase("connecting", "正在连接");
+  try {
+    const stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}});
+    if (session !== active) return stream.getTracks().forEach(track => track.stop());
+    active.stream = stream;
+    const peer = active.peer = new RTCPeerConnection();
+    stream.getAudioTracks().forEach(track => peer.addTrack(track, stream));
+    peer.ontrack = event => {
+      if (session !== active) return;
+      audio.srcObject = new MediaStream([event.track]);
+      audio.play().catch(() => { audio.controls = true; });
+    };
+    peer.onconnectionstatechange = () => {
+      if (session !== active) return;
+      if (peer.connectionState === "connected") {
+        studio.dataset.live = "true";
+        el("connection").textContent = "通话中";
+        call.textContent = "结束通话";
+        call.classList.remove("primary");
+        mute.disabled = false;
+        if (studio.dataset.phase === "connecting") phase("listening", "正在聆听");
+      } else if (["failed", "disconnected"].includes(peer.connectionState)) {
+        end(active, "连接已断开");
+      }
+    };
+    const channel = peer.createDataChannel("data");
+    channel.onopen = () => {
+      channel.send(JSON.stringify({label:"rtvi-ai", type:"client-ready", id:crypto.randomUUID(), data:{version:"2.3.0", about:{library:"local-voice-studio"}}}));
+      channel.send("ping");
+      active.ping = setInterval(() => { if (channel.readyState === "open") channel.send("ping"); }, 1000);
+    };
+    channel.onmessage = event => {
+      if (session !== active) return;
+      try { receive(JSON.parse(event.data)); } catch { /* Ignore non-RTVI messages. */ }
+    };
+    await peer.setLocalDescription(await peer.createOffer());
+    if (peer.iceGatheringState !== "complete") {
+      await new Promise(resolve => {
+        const timer = setTimeout(finish, 3000);
+        function finish() {
+          clearTimeout(timer);
+          peer.removeEventListener("icegatheringstatechange", check);
+          resolve();
+        }
+        function check() { if (peer.iceGatheringState === "complete") finish(); }
+        peer.addEventListener("icegatheringstatechange", check);
+      });
+    }
+    const response = await fetch("/api/offer", {
+      method:"POST", headers:{"Content-Type":"application/json"},
+      body:JSON.stringify(peer.localDescription), signal:active.abort.signal
+    });
+    if (!response.ok) throw new Error("本地语音服务未接受连接");
+    await peer.setRemoteDescription(await response.json());
+  } catch (error) {
+    const blocked = ["NotAllowedError", "NotFoundError", "NotReadableError"].includes(error.name);
+    end(active, blocked ? "无法使用麦克风" : "连接失败，请重试");
+  }
+};
+mute.onclick = () => {
+  const track = session?.stream?.getAudioTracks()[0];
+  if (!track) return;
+  track.enabled = !track.enabled;
+  mute.textContent = track.enabled ? "关闭麦克风" : "打开麦克风";
+  mute.setAttribute("aria-pressed", String(!track.enabled));
+};
+clear.onclick = () => {
+  pending = assistant = null;
+  const empty = document.createElement("p");
+  empty.className = "empty";
+  empty.textContent = "对话记录已清空。";
+  messages.replaceChildren(empty);
+  clear.disabled = true;
+};
+addEventListener("pagehide", () => { if (session) end(session); });
+</script>
+</html>

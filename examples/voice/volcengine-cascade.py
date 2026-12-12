@@ -10,10 +10,11 @@ From the repository root, install the editable project with the runner and
 webrtc extras, fill in the three Volcengine variables from env.example, and run
 `python examples/voice/volcengine-cascade.py -t webrtc --host 127.0.0.1`.
 Redirect console output to log/pipecat-volc-timing.log to keep local diagnostics.
-Open http://127.0.0.1:7860/client/ to connect.
+Open http://127.0.0.1:7860/studio to connect.
 """
 
 import os
+from pathlib import Path
 
 from dotenv import load_dotenv
 from loguru import logger
@@ -180,6 +181,12 @@ async def bot(runner_args: RunnerArguments):
 
 
 if __name__ == "__main__":
-    from pipecat.runner.run import main
+    from fastapi.responses import FileResponse
+
+    from pipecat.runner.run import app, main
+
+    @app.get("/studio", include_in_schema=False)
+    async def studio():
+        return FileResponse(Path(__file__).with_name("volcengine-studio.html"))
 
     main()
