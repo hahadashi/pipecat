@@ -7,19 +7,25 @@
 """Run a local SmallWebRTC voice agent using Volcengine cloud services.
 
 From the repository root, install the editable project with the runner and
-webrtc extras, fill in the three Volcengine variables from env.example, and run
+webrtc and mcp extras, fill in the three Volcengine variables from env.example, and run
 `python examples/voice/volcengine-cascade.py -t webrtc --host 127.0.0.1`.
 Redirect console output to log/pipecat-volc-timing.log to keep local diagnostics.
 Open http://127.0.0.1:7860/studio to connect.
 """
 
 import os
+import shutil
+import sys
 from collections.abc import Awaitable, Callable
+from contextlib import AsyncExitStack
 from pathlib import Path
 
 from dotenv import load_dotenv
 from loguru import logger
+from mcp import StdioServerParameters
+from mcp.client.session_group import StreamableHttpParameters
 
+from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -42,8 +48,13 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.frameworks.rtvi.observer import (
+    RTVIFunctionCallReportLevel,
+    RTVIObserverParams,
+)
 from pipecat.runner.types import RunnerArguments
 from pipecat.runner.utils import create_transport
+from pipecat.services.mcp_service import MCPClient
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.volcengine.stt import VolcengineSTTService
 from pipecat.services.volcengine.tts import VolcengineTTSService
@@ -54,6 +65,16 @@ from pipecat.turns.user_turn_strategies import UserTurnStrategies
 from pipecat.workers.runner import WorkerRunner
 
 load_dotenv()
+
+
+GITHUB_READ_TOOLS = (
+    "get_file_contents",
+    "issue_read",
+    "list_commits",
+    "list_issues",
+    "list_pull_requests",
+    "pull_request_read",
+)
 
 
 class VoiceTimingObserver(BaseObserver):
@@ -104,9 +125,11 @@ class VoiceTimingObserver(BaseObserver):
         elif isinstance(frame, UserStoppedSpeakingFrame):
             self._log("turn_end", now, self._local_stop)
         elif isinstance(frame, LLMContextFrame) and data.destination is self._llm:
-            self._llm_request = now
-            self._reply_speech_end, self._speech_end = self._speech_end, None
-            self._first_text = self._first_audio = self._tts_first_audio_ms = None
+            # A tool result may trigger another model request in the same reply.
+            if self._speech_end is not None or self._reply_speech_end is None:
+                self._llm_request = now
+                self._reply_speech_end, self._speech_end = self._speech_end, None
+                self._first_text = self._first_audio = self._tts_first_audio_ms = None
             self._log("llm_input", now, self._local_stop)
         elif isinstance(frame, LLMTextFrame) and frame.text.strip() and self._first_text is None:
             self._first_text = now
@@ -141,7 +164,7 @@ class VoiceTimingObserver(BaseObserver):
             self._log("interruption", now)
 
 
-async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
+async def run_bot(transport: BaseTransport, runner_args: RunnerArguments, tools: ToolsSchema):
     logger.info("Starting bot")
 
     voice_key = os.environ["VOLCENGINE_VOICE_API_KEY"]
@@ -152,12 +175,21 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         base_url="https://ark.cn-beijing.volces.com/api/v3",
         settings=OpenAILLMService.Settings(
             model="deepseek-v4-1-flash-economy-261017",
-            system_instruction="你是语音助手。请用简短自然的中文口语回答，不要使用 Markdown。",
+            system_instruction=(
+                "你是语音助手。请用简短自然的中文口语回答，不要使用 Markdown。"
+                "用户问当前日期或时间时，先调用 get_current_time，再根据结果回答。"
+                "把城市转换为 IANA 时区，未指定地点时用 Asia/Shanghai。"
+                "如果已启用 brave_web_search，用户要求搜索网页或查询最新公开资料时使用它。"
+                "搜索时只发送需要的公开关键词，每次最多请求三个结果，再用简短中文总结。"
+                "已启用 GitHub 工具时，查询 GitHub 上的提交、Issue、PR 或文件要调用对应工具。"
+                "用户说我的 Pipecat 仓库时使用 hahadashi/pipecat，上游使用 pipecat-ai/pipecat。"
+                "查询列表时尽量只取用户需要的条数。工具或仓库不可访问时说明原因。"
+            ),
             extra={"extra_body": {"thinking": {"type": "disabled"}}},
         ),
     )
 
-    context = LLMContext()
+    context = LLMContext(tools=tools)
     user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
         context,
         user_params=LLMUserAggregatorParams(
@@ -187,6 +219,14 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
         pipeline,
         idle_timeout_secs=runner_args.pipeline_idle_timeout_secs,
         observers=[VoiceTimingObserver(stt, llm, publish_timing)],
+        rtvi_observer_params=RTVIObserverParams(
+            function_call_report_level={
+                "*": RTVIFunctionCallReportLevel.NAME,
+                "get_current_time": RTVIFunctionCallReportLevel.ARGUMENTS,
+                "brave_web_search": RTVIFunctionCallReportLevel.ARGUMENTS,
+                **dict.fromkeys(GITHUB_READ_TOOLS, RTVIFunctionCallReportLevel.ARGUMENTS),
+            }
+        ),
         processor_unusable_policy=ProcessorUnusablePolicy.END,
     )
 
@@ -212,7 +252,69 @@ async def run_bot(transport: BaseTransport, runner_args: RunnerArguments):
 async def bot(runner_args: RunnerArguments):
     """Main bot entry point compatible with Pipecat Cloud."""
     transport = await create_transport(runner_args)
-    await run_bot(transport, runner_args)
+    clock = StdioServerParameters(
+        command=sys.executable,
+        args=[str(Path(__file__).with_name("volcengine-time-mcp.py").resolve())],
+    )
+    async with AsyncExitStack() as stack:
+        clock_client = await stack.enter_async_context(MCPClient(server_params=clock))
+        tools = await clock_client.tools()
+        brave_key = os.getenv("BRAVE_API_KEY")
+        if brave_key:
+            npx = shutil.which("npx")
+            if npx is None:
+                logger.warning("Brave Search MCP is unavailable because npx is missing.")
+            else:
+                brave = StdioServerParameters(
+                    command=npx,
+                    args=[
+                        "-y",
+                        "@brave/brave-search-mcp-server",
+                        "--transport",
+                        "stdio",
+                        "--enabled-tools",
+                        "brave_web_search",
+                    ],
+                    env={"BRAVE_API_KEY": brave_key},
+                )
+                brave_client = MCPClient(server_params=brave)
+                stack.push_async_callback(brave_client.close)
+                try:
+                    brave_tools = await brave_client.tools()
+                except Exception as exc:
+                    logger.warning("Brave Search MCP startup failed ({})", type(exc).__name__)
+                else:
+                    tools = ToolsSchema(
+                        standard_tools=tools.standard_tools + brave_tools.standard_tools
+                    )
+        github_token = os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN")
+        if github_token:
+            github = MCPClient(
+                server_params=StreamableHttpParameters(
+                    url="https://api.githubcopilot.com/mcp/",
+                    headers={
+                        "Authorization": f"Bearer {github_token}",
+                        "X-MCP-Readonly": "true",
+                        "X-MCP-Tools": ",".join(GITHUB_READ_TOOLS),
+                    },
+                )
+            )
+            stack.push_async_callback(github.close)
+            try:
+                github_tools = await github.tools()
+            except Exception as exc:
+                logger.warning("GitHub MCP startup failed ({})", type(exc).__name__)
+            else:
+                tools = ToolsSchema(
+                    standard_tools=tools.standard_tools
+                    + [
+                        tool
+                        for tool in github_tools.standard_tools
+                        if tool.name in GITHUB_READ_TOOLS
+                    ]
+                )
+
+        await run_bot(transport, runner_args, tools)
 
 
 if __name__ == "__main__":

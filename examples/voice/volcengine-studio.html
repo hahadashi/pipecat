@@ -43,6 +43,9 @@ button:focus-visible,a:focus-visible{outline:2px solid var(--green);outline-offs
 .message strong{font-size:12px;color:var(--muted);display:block;margin-bottom:4px}
 .message.partial{opacity:.68}
 .turn-timing{margin:-10px 0 15px 14px;color:var(--muted);font-size:12px;font-variant-numeric:tabular-nums}
+.tool-arguments{margin-top:3px}
+.tool-arguments summary{cursor:pointer;width:fit-content}
+.tool-arguments pre{margin:5px 0 0;padding:7px 9px;border-radius:6px;background:#0b1713;color:var(--ink);white-space:pre-wrap;overflow-wrap:anywhere}
 footer{color:var(--muted);margin-top:18px;font-size:13px}
 a{color:var(--green)}
 @media(max-width:740px){main{grid-template-columns:1fr}.call{min-height:390px}.messages{height:270px}.transcript{min-height:0}}
@@ -79,6 +82,7 @@ const el = id => document.getElementById(id);
 const studio = el("studio"), call = el("call"), mute = el("mute");
 const audio = el("reply"), messages = el("messages"), clear = el("clear");
 let session, pending, assistant, timingAnchor;
+const toolRows = new Map();
 function phase(state, title, hint = "") {
   studio.dataset.phase = state;
   el("phase").textContent = title;
@@ -116,6 +120,30 @@ function receive({type, data}) {
     ].join(" · ");
     timingAnchor.after(timing);
     timingAnchor = null;
+  } else if (type === "llm-function-call-in-progress" && data?.tool_call_id) {
+    const row = document.createElement("div");
+    row.className = "turn-timing";
+    const name = data.function_name || "工具";
+    const status = document.createElement("div");
+    status.textContent = `MCP · ${name} · 执行中…`;
+    row.append(status);
+    if (data.arguments && Object.keys(data.arguments).length) {
+      const details = document.createElement("details");
+      details.className = "tool-arguments";
+      const label = document.createElement("summary");
+      label.textContent = "参数";
+      const args = document.createElement("pre");
+      args.textContent = JSON.stringify(data.arguments, null, 2);
+      details.append(label, args);
+      row.append(details);
+    }
+    messages.append(row);
+    toolRows.set(data.tool_call_id, {status, name});
+    clear.disabled = false;
+  } else if (type === "llm-function-call-stopped" && data?.tool_call_id) {
+    const call = toolRows.get(data.tool_call_id);
+    if (call) call.status.textContent = `MCP · ${data.function_name || call.name} · ${data.cancelled ? "已取消" : "已返回"}`;
+    toolRows.delete(data.tool_call_id);
   } else if (type === "user-started-speaking") {
     assistant = timingAnchor = null;
     phase("user", "正在听你说", "说完后稍等片刻。");
@@ -148,6 +176,8 @@ function end(active, error = "") {
   active.peer?.close();
   audio.srcObject = null;
   pending = assistant = timingAnchor = null;
+  for (const {status, name} of toolRows.values()) status.textContent = `MCP · ${name} · 通话已结束`;
+  toolRows.clear();
   studio.dataset.live = "false";
   call.textContent = "开始通话";
   call.classList.add("primary");
@@ -228,6 +258,7 @@ mute.onclick = () => {
   mute.setAttribute("aria-pressed", String(!track.enabled));
 };
 clear.onclick = () => {
+  toolRows.clear();
   pending = assistant = timingAnchor = null;
   const empty = document.createElement("p");
   empty.className = "empty";
