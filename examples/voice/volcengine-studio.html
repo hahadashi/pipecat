@@ -124,8 +124,11 @@ function receive({type, data}) {
     const row = document.createElement("div");
     row.className = "turn-timing";
     const name = data.function_name || "工具";
+    const kind = name === "delegate" || name === "get_commit" ? "后台 Agent"
+      : name.endsWith("list_commits") ? "后台工具 · GitHub"
+      : name.endsWith("run_background_demo") ? "后台工具" : "MCP";
     const status = document.createElement("div");
-    status.textContent = `MCP · ${name} · 执行中…`;
+    status.textContent = `${kind} · ${name} · 执行中…`;
     row.append(status);
     if (data.arguments && Object.keys(data.arguments).length) {
       const details = document.createElement("details");
@@ -138,11 +141,14 @@ function receive({type, data}) {
       row.append(details);
     }
     messages.append(row);
-    toolRows.set(data.tool_call_id, {status, name});
+    toolRows.set(data.tool_call_id, {status, name, kind});
     clear.disabled = false;
   } else if (type === "llm-function-call-stopped" && data?.tool_call_id) {
     const call = toolRows.get(data.tool_call_id);
-    if (call) call.status.textContent = `MCP · ${data.function_name || call.name} · ${data.cancelled ? "已取消" : "已返回"}`;
+    if (call) {
+      const label = data.cancelled ? "已取消" : call.name === "delegate" ? "已提交" : "已返回";
+      call.status.textContent = `${call.kind} · ${data.function_name || call.name} · ${label}`;
+    }
     toolRows.delete(data.tool_call_id);
   } else if (type === "user-started-speaking") {
     assistant = timingAnchor = null;
@@ -176,7 +182,7 @@ function end(active, error = "") {
   active.peer?.close();
   audio.srcObject = null;
   pending = assistant = timingAnchor = null;
-  for (const {status, name} of toolRows.values()) status.textContent = `MCP · ${name} · 通话已结束`;
+  for (const {status, name, kind} of toolRows.values()) status.textContent = `${kind} · ${name} · 通话已结束`;
   toolRows.clear();
   studio.dataset.live = "false";
   call.textContent = "开始通话";
@@ -191,11 +197,12 @@ call.onclick = async () => {
   const active = session = {abort: new AbortController()};
   el("connection").textContent = "连接中";
   call.textContent = "取消连接";
-  phase("connecting", "正在连接");
+  phase("connecting", "正在打开麦克风");
   try {
     const stream = await navigator.mediaDevices.getUserMedia({audio: {echoCancellation: true, noiseSuppression: true}});
     if (session !== active) return stream.getTracks().forEach(track => track.stop());
     active.stream = stream;
+    phase("connecting", "正在连接语音服务");
     const peer = active.peer = new RTCPeerConnection();
     stream.getAudioTracks().forEach(track => peer.addTrack(track, stream));
     peer.ontrack = event => {
@@ -206,25 +213,31 @@ call.onclick = async () => {
     peer.onconnectionstatechange = () => {
       if (session !== active) return;
       if (peer.connectionState === "connected") {
-        studio.dataset.live = "true";
-        el("connection").textContent = "通话中";
-        call.textContent = "结束通话";
-        call.classList.remove("primary");
-        mute.disabled = false;
-        if (studio.dataset.phase === "connecting") phase("listening", "正在聆听");
+        if (studio.dataset.live !== "true") phase("connecting", "正在启动语音助手");
       } else if (["failed", "disconnected"].includes(peer.connectionState)) {
         end(active, "连接已断开");
       }
     };
     const channel = peer.createDataChannel("data");
     channel.onopen = () => {
+      if (session !== active) return;
       channel.send(JSON.stringify({label:"rtvi-ai", type:"client-ready", id:crypto.randomUUID(), data:{version:"2.3.0", about:{library:"local-voice-studio"}}}));
       channel.send("ping");
       active.ping = setInterval(() => { if (channel.readyState === "open") channel.send("ping"); }, 1000);
     };
     channel.onmessage = event => {
       if (session !== active) return;
-      try { receive(JSON.parse(event.data)); } catch { /* Ignore non-RTVI messages. */ }
+      let message;
+      try { message = JSON.parse(event.data); } catch { return; }
+      if (message.type === "bot-ready") {
+        studio.dataset.live = "true";
+        el("connection").textContent = "通话中";
+        call.textContent = "结束通话";
+        call.classList.remove("primary");
+        mute.disabled = false;
+        if (studio.dataset.phase === "connecting") phase("listening", "正在聆听");
+      }
+      receive(message);
     };
     await peer.setLocalDescription(await peer.createOffer());
     if (peer.iceGatheringState !== "complete") {
