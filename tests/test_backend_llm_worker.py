@@ -22,6 +22,7 @@ from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.bus.messages import BusJobRequestMessage
 from pipecat.frames.frames import (
     Frame,
+    FunctionCallCancelFrame,
     LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
@@ -874,3 +875,53 @@ async def test_a_chained_request_reports_at_each_step_and_idles_at_the_end():
     ]
     assert isinstance(events[-1], BackendIdle)
     assert sum(isinstance(e, BackendIdle) for e in events) == 1
+
+
+@pytest.mark.asyncio
+async def test_backend_stays_busy_until_the_followup_to_a_tool_timeout_finishes():
+    followup_entered = asyncio.Event()
+    resume_followup = asyncio.Event()
+    cancel_processed = asyncio.Event()
+
+    @tool_options(timeout_secs=0.05)
+    async def slow_lookup(params: FunctionCallParams):
+        """Wait until the tool times out."""
+        await asyncio.Future()
+
+    llm = _ScriptedLLM(
+        [
+            [("call", "get_weather", "weather", {"location": "Seattle"})],
+            [("call", "slow_lookup", "extra", {})],
+            [("text", ">> I have the Seattle forecast even though the extra lookup timed out.")],
+        ]
+    )
+
+    # Pause the frame between leaving the queue and the backend's own LLM hook.
+    @llm.event_handler("on_before_process_frame")
+    async def hold_followup(service, frame):
+        if isinstance(frame, LLMContextFrame) and len(service.contexts_seen) == 2:
+            followup_entered.set()
+            await resume_followup.wait()
+
+    backend, requester, runner = _attached_backend(llm, tools=[get_weather, slow_lookup])
+
+    @backend.assistant_aggregator.event_handler("on_after_process_frame")
+    async def after_cancel(aggregator, frame):
+        if isinstance(frame, FunctionCallCancelFrame):
+            cancel_processed.set()
+
+    async def body():
+        async with _BackendSession(requester, "backend") as session:
+            await session.send("Check the forecast and supplement it if possible.")
+            try:
+                await followup_entered.wait()
+                await cancel_processed.wait()
+                assert backend.working
+            finally:
+                resume_followup.set()
+            events = await _until_idle(session)
+            assert [event.text for event in events if isinstance(event, BackendOutput)] == [
+                "I have the Seattle forecast even though the extra lookup timed out."
+            ]
+
+    await _drive(runner, requester, backend, body)

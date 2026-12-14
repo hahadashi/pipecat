@@ -141,12 +141,13 @@ function receive({type, data}) {
       row.append(details);
     }
     messages.append(row);
-    toolRows.set(data.tool_call_id, {status, name, kind});
+    toolRows.set(data.tool_call_id, {status, name, kind, operation: data.arguments?.operation});
     clear.disabled = false;
   } else if (type === "llm-function-call-stopped" && data?.tool_call_id) {
     const call = toolRows.get(data.tool_call_id);
     if (call) {
-      const label = data.cancelled ? "已取消" : call.name === "delegate" ? "已提交" : "已返回";
+      const label = data.cancelled ? "已取消"
+        : call.name === "delegate" && call.operation !== "cancel" ? "已提交" : "已返回";
       call.status.textContent = `${call.kind} · ${data.function_name || call.name} · ${label}`;
     }
     toolRows.delete(data.tool_call_id);

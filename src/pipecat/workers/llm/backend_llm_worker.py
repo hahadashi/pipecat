@@ -81,6 +81,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregatorParams,
     LLMUserAggregatorParams,
 )
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.llm_service import LLMService
 from pipecat.services.settings import LLMSettings
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
@@ -564,6 +565,7 @@ class BackendLLMWorker(LLMContextWorker):
         self._requests_pending = 0
         self._runs_requested = 0
         self._runs_completed = 0
+        self._contexts_in_transit: set[int] = set()
         # Whether the idle update has been sent for the current lull, so a
         # call that settles after the last turn stopped does not send it twice.
         self._idle_announced = False
@@ -576,9 +578,23 @@ class BackendLLMWorker(LLMContextWorker):
         # the request reaches the LLM.
         self._request_awaiting_run: int | None = None
 
+        @self.user_aggregator.event_handler("on_before_context_frame_push")
+        @self.assistant_aggregator.event_handler("on_before_context_frame_push")
+        async def on_context_pushed(aggregator, frame: LLMContextFrame, direction: FrameDirection):
+            to_llm = (
+                FrameDirection.DOWNSTREAM
+                if aggregator is self.user_aggregator
+                else FrameDirection.UPSTREAM
+            )
+            if direction == to_llm:
+                # The LLM's processing queue does not cover the full handoff. A
+                # tool timeout can queue a followup just as the last call settles.
+                self._contexts_in_transit.add(frame.id)
+
         @self.llm.event_handler("on_before_process_frame")
         async def on_before_llm_frame(llm, frame: Frame):
             if isinstance(frame, LLMContextFrame):
+                self._contexts_in_transit.discard(frame.id)
                 self._runs_requested += 1
                 if (
                     self._request_awaiting_run is not None
@@ -593,6 +609,7 @@ class BackendLLMWorker(LLMContextWorker):
                 # counters are reset here, as the LLM sees the interruption,
                 # and not later at the assistant aggregator, where a reset
                 # could erase a run that had just started.
+                self._contexts_in_transit.clear()
                 self._runs_requested = self._runs_completed = 0
 
         @self.user_aggregator.event_handler("on_before_process_frame")
@@ -654,8 +671,10 @@ class BackendLLMWorker(LLMContextWorker):
     @property
     def _model_busy(self) -> bool:
         """Whether a run is in progress or queued for the model."""
-        return self._runs_requested > self._runs_completed or self.llm.has_queued_frame(
-            LLMContextFrame
+        return (
+            bool(self._contexts_in_transit)
+            or self._runs_requested > self._runs_completed
+            or self.llm.has_queued_frame(LLMContextFrame)
         )
 
     @property

@@ -1,0 +1,333 @@
+#
+# Copyright (c) 2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""One versioned GitHub investigation at a time for a voice studio session."""
+
+import asyncio
+from collections.abc import Callable
+from dataclasses import dataclass
+
+from loguru import logger
+
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
+    Frame,
+    FunctionCallsStartedFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
+    UserStartedSpeakingFrame,
+)
+from pipecat.pipeline.worker import PipelineWorker
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMAssistantAggregator,
+    LLMUserAggregator,
+    LLMUserAggregatorParams,
+)
+from pipecat.processors.frame_processor import FrameDirection
+from pipecat.services.llm_service import FunctionCallParams, LLMService
+from pipecat.workers.llm.backend_llm_worker import (
+    BackendError,
+    BackendIdle,
+    BackendLLMWorker,
+    BackendOutput,
+    BackendToolCall,
+    _BackendSession,
+)
+
+
+@dataclass
+class InvestigationResultFrame(LLMMessagesAppendFrame):
+    """A conclusion that is usable only while its version is current."""
+
+    version: int = 0
+
+
+class InvestigationAggregator(LLMAssistantAggregator):
+    """Hold conclusions outside the context while the foreground handles a turn."""
+
+    def __init__(self, context: LLMContext, is_current: Callable[[int], bool]):
+        super().__init__(context, _realtime_service_mode=False)
+        self._is_current = is_current
+        self._pending_result: InvestigationResultFrame | None = None
+        self._turn = 0
+        self._input_open = False
+        self._waiting_for_reply = False
+        self._reply_id = 0
+        self._reply_turn = 0
+        self._reply_has_tools = False
+
+    def start_user_input(self) -> int:
+        """Close delivery as soon as the user starts, before the transcript arrives."""
+        self._turn += 1
+        self._input_open = True
+        self._waiting_for_reply = True
+        return self._turn
+
+    async def finish_user_input(self, turn: int, has_reply: bool):
+        """End input while keeping delivery closed through the foreground reply."""
+        if turn != self._turn:
+            return
+        self._input_open = False
+        if not has_reply:
+            self._waiting_for_reply = False
+        await self._queue_pending_result()
+
+    def discard_result(self, version: int):
+        """Remove a staged conclusion once its investigation is invalidated."""
+        if self._pending_result is not None and self._pending_result.version == version:
+            self._pending_result = None
+            logger.info("investigation version={} event=result_dropped", version)
+
+    async def observe_llm_output(self, _llm: LLMService, frame: Frame):
+        """Tag response boundaries before TTS and the output transport buffer them."""
+        if isinstance(frame, LLMFullResponseStartFrame):
+            self._reply_id = frame.id
+            self._reply_turn = self._turn
+            self._reply_has_tools = False
+            self._waiting_for_reply = True
+        elif isinstance(frame, FunctionCallsStartedFrame):
+            self._reply_has_tools = True
+        elif isinstance(frame, LLMFullResponseEndFrame):
+            frame.metadata["investigation_reply"] = (
+                self._reply_turn,
+                self._reply_id,
+                self._reply_has_tools,
+            )
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Release after the final foreground response has drained through output."""
+        await super().process_frame(frame, direction)
+        if isinstance(frame, LLMFullResponseEndFrame):
+            # The output transport forwards this marker in order, behind the reply's audio.
+            # An older reply ending after an interruption cannot release the newer turn.
+            if frame.metadata.get("investigation_reply") == (self._turn, self._reply_id, False):
+                self._waiting_for_reply = False
+                await self._queue_pending_result()
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            await self._queue_pending_result()
+
+    def _can_deliver(self) -> bool:
+        return not (self._input_open or self._waiting_for_reply or self._bot_speaking)
+
+    async def _queue_pending_result(self):
+        if self._pending_result is not None and self._can_deliver():
+            frame, self._pending_result = self._pending_result, None
+            await self.queue_frame(frame)
+
+    async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
+        if isinstance(frame, InvestigationResultFrame):
+            if not self._is_current(frame.version):
+                logger.info("investigation version={} event=result_dropped", frame.version)
+                return
+            if not self._can_deliver():
+                self._pending_result = frame
+                logger.info("investigation version={} event=result_held", frame.version)
+                return
+            logger.info("investigation version={} event=result_delivered", frame.version)
+        await super()._handle_llm_messages_append(frame)
+
+
+class InvestigationUserAggregator(LLMUserAggregator):
+    """Connect the cascade user-turn boundaries to the investigation delivery gate."""
+
+    def __init__(
+        self,
+        context: LLMContext,
+        params: LLMUserAggregatorParams,
+        delivery: InvestigationAggregator,
+    ):
+        super().__init__(context, params=params, _realtime_service_mode=False)
+        self._delivery = delivery
+        self._delivery_turn: int | None = None
+        self._requested_reply = False
+
+    async def broadcast_frame(self, frame_cls: type[Frame], **kwargs):
+        if frame_cls is UserStartedSpeakingFrame:
+            self._delivery_turn = self._delivery.start_user_input()
+            self._requested_reply = False
+        await super().broadcast_frame(frame_cls, **kwargs)
+
+    async def push_context_frame(self, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        if self._delivery_turn is not None:
+            self._requested_reply = True
+        return await super().push_context_frame(direction)
+
+    async def _maybe_emit_user_turn_stopped(self, *args, **kwargs):
+        await super()._maybe_emit_user_turn_stopped(*args, **kwargs)
+        if self._delivery_turn is not None:
+            turn, self._delivery_turn = self._delivery_turn, None
+            await self._delivery.finish_user_input(turn, self._requested_reply)
+
+    async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
+        # RTVI text injection also starts a turn; it has no speech-start event.
+        if frame.run_llm and any(
+            isinstance(message, dict) and message.get("role") == "user"
+            for message in frame.messages
+        ):
+            turn = self._delivery.start_user_input()
+            await super()._handle_llm_messages_append(frame)
+            await self._delivery.finish_user_input(turn, has_reply=True)
+        else:
+            await super()._handle_llm_messages_append(frame)
+
+
+@dataclass
+class Investigation:
+    """The version and supervised execution of an accepted request."""
+
+    version: int
+    task: asyncio.Task | None = None
+
+
+class InvestigationManager:
+    """Own the current request and its independent Pipecat backend session."""
+
+    def __init__(
+        self,
+        frontend: LLMService,
+        aggregator: InvestigationAggregator,
+        create_backend: Callable[[], BackendLLMWorker],
+    ):
+        self._frontend = frontend
+        self._aggregator = aggregator
+        self._create_backend = create_backend
+        self._version = 0
+        self._current: Investigation | None = None
+
+    def is_current(self, version: int) -> bool:
+        """Return whether this version may still deliver a result."""
+        return self._current is not None and self._current.version == version
+
+    def tool(self) -> FunctionSchema:
+        """Build the frontend's structured investigation tool."""
+        return FunctionSchema(
+            name="delegate",
+            description="开始、改查或取消一项后台 GitHub 调查。",
+            properties={
+                "operation": {
+                    "type": "string",
+                    "enum": ["start", "replace", "cancel"],
+                    "description": "开始新调查、替换旧调查、或取消旧调查。",
+                },
+                "request": {
+                    "type": "string",
+                    "description": "开始或改查时给出完整调查目标和 GitHub owner/repo。取消时省略。",
+                },
+            },
+            required=["operation"],
+            handler=self.delegate,
+        )
+
+    def invalidate(self, reason: str) -> int | None:
+        """Invalidate the prior result before asking its execution to stop."""
+        previous, self._current = self._current, None
+        if previous is None:
+            return None
+        logger.info(
+            "investigation version={} event=invalidated reason={}", previous.version, reason
+        )
+        self._aggregator.discard_result(previous.version)
+        if previous.task is not None and not previous.task.done():
+            self._frontend.create_task(
+                self._frontend.cancel_task(previous.task), f"stop-investigation-{previous.version}"
+            )
+        return previous.version
+
+    async def delegate(self, params: FunctionCallParams):
+        """Apply the requested operation before acknowledging it to the LLM."""
+        operation = params.arguments.get("operation")
+        request = str(params.arguments.get("request") or "").strip()
+        if operation == "cancel":
+            cancelled = self.invalidate("cancel")
+            await params.result_callback(
+                {"status": "no_investigation"}
+                if cancelled is None
+                else {"status": "cancelled", "version": cancelled}
+            )
+            return
+        if operation not in ("start", "replace") or not request:
+            await params.result_callback({"status": "invalid_operation_or_request"})
+            return
+        if operation == "start" and self._current and self._current.task:
+            if not self._current.task.done():
+                await params.result_callback({"status": "investigation_in_progress"})
+                return
+
+        self.invalidate(operation)
+        self._version += 1
+        investigation = self._current = Investigation(self._version)
+        investigation.task = self._frontend.create_task(
+            self._run(params.pipeline_worker, investigation.version, request),
+            f"investigation-{investigation.version}",
+        )
+        logger.info(
+            "investigation version={} event=accepted operation={}", self._version, operation
+        )
+        await params.result_callback({"status": "delegated", "version": investigation.version})
+
+    async def _run(self, parent: PipelineWorker, version: int, request: str):
+        if not self.is_current(version):
+            return
+        backend = self._create_backend()
+        calls: dict[str, BackendToolCall] = {}
+        result = ""
+        try:
+            await parent.add_workers(backend, watch=False)
+            async with asyncio.timeout(90), _BackendSession(parent, backend.name) as session:
+                await session.send(request)
+                async for event in session:
+                    if isinstance(event, BackendToolCall):
+                        if self.is_current(version):
+                            if event.phase == "in_progress":
+                                calls[event.tool_call_id] = event
+                            elif event.phase == "cancelled" or (
+                                event.phase == "result" and event.is_final
+                            ):
+                                calls.pop(event.tool_call_id, None)
+                            await self._frontend.push_frame(event.to_frame())
+                    elif (
+                        isinstance(event, BackendOutput)
+                        and event.prefers_spoken
+                        and not event.is_thought
+                    ):
+                        result = event.text
+                    elif isinstance(event, BackendError):
+                        break
+                    elif isinstance(event, BackendIdle):
+                        await self._deliver(version, result or "这次调查没有得出可汇报的结论。")
+                        return
+            await self._deliver(version, "这次后台调查未能完成。")
+        except Exception as exc:
+            logger.warning(
+                "investigation version={} event=failed type={}", version, type(exc).__name__
+            )
+            await self._deliver(version, "这次后台调查未能完成。")
+        finally:
+            await backend.cancel(reason="investigation finished")
+            for call in calls.values():
+                await self._frontend.push_frame(
+                    BackendToolCall("cancelled", call.function_name, call.tool_call_id).to_frame()
+                )
+
+    async def _deliver(self, version: int, result: str):
+        if not self.is_current(version):
+            logger.info("investigation version={} event=result_dropped", version)
+            return
+        frame = InvestigationResultFrame(
+            messages=[
+                {
+                    "role": "developer",
+                    "content": f"后台调查已结束。请忠实、简短地用中文汇报这条结论。\n{result}",
+                }
+            ],
+            run_llm=True,
+            version=version,
+        )
+        frame.interruptible = False
+        await self._aggregator.queue_frame(frame)

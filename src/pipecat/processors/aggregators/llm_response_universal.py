@@ -458,6 +458,9 @@ class LLMContextAggregator(FrameProcessor):
     This aggregator maintains conversation state using an LLMContext and
     pushes LLMContextFrame objects as aggregation frames. It provides
     common functionality for context-based conversation management.
+
+    ``on_before_context_frame_push`` runs synchronously before a context frame is
+    sent, with the frame and its direction.
     """
 
     # Developer-role messages appended to the context when tools are added/
@@ -497,6 +500,7 @@ class LLMContextAggregator(FrameProcessor):
         self._context = context
         self._role = role
         self._add_tool_change_messages = add_tool_change_messages
+        self._register_event_handler("on_before_context_frame_push", sync=True)
 
         self._aggregation: list[TextPartForConcatenation] = []
 
@@ -588,6 +592,7 @@ class LLMContextAggregator(FrameProcessor):
             The frame pushed.
         """
         frame = self._get_context_frame()
+        await self._call_event_handler("on_before_context_frame_push", frame, direction)
         await self.push_frame(frame, direction)
         return frame
 

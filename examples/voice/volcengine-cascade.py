@@ -25,6 +25,11 @@ from dotenv import load_dotenv
 from loguru import logger
 from mcp import StdioServerParameters
 from mcp.client.session_group import StreamableHttpParameters
+from volcengine_investigations import (
+    InvestigationAggregator,
+    InvestigationManager,
+    InvestigationUserAggregator,
+)
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
@@ -44,13 +49,12 @@ from pipecat.frames.frames import (
     VADUserStoppedSpeakingFrame,
 )
 from pipecat.observers.base_observer import BaseObserver, FramePushed
-from pipecat.pipeline.llm_with_backend import BackendConnector, LLMWithBackend
-from pipecat.pipeline.llm_with_backend.request_strategies import ExplicitBackendRequestStrategy
 from pipecat.pipeline.pipeline import Pipeline
 from pipecat.pipeline.worker import PipelineWorker, ProcessorUnusablePolicy
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
-    LLMContextAggregatorPair,
+    LLMAssistantAggregator,
+    LLMUserAggregator,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
@@ -217,10 +221,12 @@ async def run_bot(
     if backend_tools is not None:
         backend_instruction = (
             "多步仓库调查、需要读改动给依据的问题交给后台 Agent。"
-            "委派时写明 GitHub 仓库、目标和用户最新要求。"
-            "如果用户纠正或取消后台调查，把这条指令交给后台。"
+            "调用 delegate 时，开始调查用 operation=start，改查目标用 replace，"
+            "取消调查或用户不想听其结果时用 cancel。"
+            "start 和 replace 的 request 都写明完整调查目标、GitHub 仓库和用户最新要求。"
+            "以工具返回状态为准，简短确认。收到调查结果时忠实汇报一次。"
             "时间、网页搜索和单次 GitHub 查询直接使用前台已有工具。"
-            "用户追问其他事情时，继续回答，后台结果回来后再简短汇报。"
+            "用户问别的事情时正常回答，保留后台调查。"
         )
 
     voice_key = os.environ["VOLCENGINE_VOICE_API_KEY"]
@@ -257,9 +263,9 @@ async def run_bot(
             timeout_secs=30,
         )
 
-    language_stage: FrameProcessor = llm
-    if backend_tools is not None:
-        backend = BackendLLMWorker(
+    def create_backend() -> BackendLLMWorker:
+        assert backend_tools is not None
+        return BackendLLMWorker(
             llm=OpenAILLMService(
                 api_key=os.environ["ARK_API_KEY"],
                 base_url=ARK_URL,
@@ -270,37 +276,42 @@ async def run_bot(
                         "你是后台 GitHub 只读调查助手。默认仓库是 hahadashi/pipecat。"
                         "调查最近代码改动时，先列出最多六条提交，再使用返回的 SHA 读取相关提交的改动。"
                         "用实际读到的文件、改动或提交标题支持结论。"
-                        "收到取消或更正时，以最新请求为准。"
-                        "只有已查到的结论、查询失败的原因或取消确认需要对用户播报。"
-                        "对用户的最终报告用简短中文。"
+                        "补充查询超时或失败时，优先基于已拿到的证据汇报，简短说明未能核实的部分。"
+                        "进度只写内部备注。调查完成或失败时才输出给用户的简短中文结论。"
                     ),
                     extra={"extra_body": {"thinking": {"type": "disabled"}}},
                 ),
             ),
             context=LLMContext(tools=backend_tools),
         )
-        language_stage = LLMWithBackend(
-            frontend=llm,
-            backend=backend,
-            connector=BackendConnector(request_strategy=ExplicitBackendRequestStrategy()),
-        )
 
     context = LLMContext(tools=tools)
-    user_aggregator, assistant_aggregator = LLMContextAggregatorPair(
-        context,
-        user_params=LLMUserAggregatorParams(
-            # Keep local VAD for speech-end timing; only Doubao opens user turns.
-            vad_analyzer=SileroVADAnalyzer(),
-            user_turn_strategies=ExternalUserTurnStrategies(),
-        ),
+    user_params = LLMUserAggregatorParams(
+        # Keep local VAD for speech-end timing; only Doubao opens user turns.
+        vad_analyzer=SileroVADAnalyzer(),
+        user_turn_strategies=ExternalUserTurnStrategies(),
     )
+    investigation = None
+    if backend_tools is not None:
+
+        def is_current(version: int) -> bool:
+            return investigation is not None and investigation.is_current(version)
+
+        assistant_aggregator = InvestigationAggregator(context, is_current)
+        user_aggregator = InvestigationUserAggregator(context, user_params, assistant_aggregator)
+        llm.add_event_handler("on_before_push_frame", assistant_aggregator.observe_llm_output)
+        investigation = InvestigationManager(llm, assistant_aggregator, create_backend)
+        context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
+    else:
+        user_aggregator = LLMUserAggregator(context, params=user_params)
+        assistant_aggregator = LLMAssistantAggregator(context, _realtime_service_mode=False)
 
     pipeline = Pipeline(
         [
             transport.input(),  # Transport user input
             stt,
             user_aggregator,  # User responses
-            language_stage,  # LLM and optional backend worker
+            llm,
             tts,  # TTS
             transport.output(),  # Transport bot output
             assistant_aggregator,  # Assistant spoken responses
@@ -339,12 +350,14 @@ async def run_bot(
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
         logger.info("Client disconnected")
+        if investigation is not None:
+            investigation.invalidate("disconnected")
         await runner.cancel()
 
     await runner.run()
 
 
-def server_owned_tool(tool: FunctionSchema) -> FunctionSchema:
+def managed_mcp_tool(tool: FunctionSchema) -> FunctionSchema:
     """Expose a tool without transferring its MCP connection to a call's pipeline."""
     handler = tool.handler
     if handler is None:
@@ -358,7 +371,7 @@ def server_owned_tool(tool: FunctionSchema) -> FunctionSchema:
 
 
 @asynccontextmanager
-async def load_tools(*, server_owned: bool = False):
+async def load_tools():
     clock = StdioServerParameters(
         command=sys.executable,
         args=[str(Path(__file__).with_name("volcengine-time-mcp.py").resolve())],
@@ -432,12 +445,11 @@ async def load_tools(*, server_owned: bool = False):
                         backend_tools = ToolsSchema(standard_tools=research_tools)
         if enable_backend and backend_tools is None:
             logger.warning("Backend Agent is unavailable because its GitHub tools did not load.")
-        if server_owned:
-            tools = ToolsSchema(standard_tools=[server_owned_tool(t) for t in tools.standard_tools])
-            if backend_tools is not None:
-                backend_tools = ToolsSchema(
-                    standard_tools=[server_owned_tool(t) for t in backend_tools.standard_tools]
-                )
+        tools = ToolsSchema(standard_tools=[managed_mcp_tool(t) for t in tools.standard_tools])
+        if backend_tools is not None:
+            backend_tools = ToolsSchema(
+                standard_tools=[managed_mcp_tool(t) for t in backend_tools.standard_tools]
+            )
         yield tools, backend_tools
 
 
@@ -470,7 +482,7 @@ if __name__ == "__main__":
     async def studio_lifespan(_app):
         global _server_tools
         logger.info("Preparing voice studio MCP tools")
-        async with load_tools(server_owned=True) as tools:
+        async with load_tools() as tools:
             _server_tools = tools
             logger.info("Voice studio MCP tools ready")
             try:
