@@ -82,6 +82,7 @@ const el = id => document.getElementById(id);
 const studio = el("studio"), call = el("call"), mute = el("mute");
 const audio = el("reply"), messages = el("messages"), clear = el("clear");
 let session, pending, assistant, timingAnchor;
+let awaitingAssistantTurn = false;
 const toolRows = new Map();
 function phase(state, title, hint = "") {
   studio.dataset.phase = state;
@@ -152,10 +153,15 @@ function receive({type, data}) {
     }
     toolRows.delete(data.tool_call_id);
   } else if (type === "user-started-speaking") {
-    assistant = timingAnchor = null;
+    // Chunks from the interrupted reply can still arrive before the next LLM starts.
+    awaitingAssistantTurn = true;
+    timingAnchor = null;
     phase("user", "正在听你说", "说完后稍等片刻。");
   } else if (type === "user-stopped-speaking") {
     phase("thinking", "正在准备回复");
+  } else if (type === "bot-llm-started" && awaitingAssistantTurn) {
+    assistant = null;
+    awaitingAssistantTurn = false;
   } else if (type === "bot-started-speaking") {
     phase("speaking", "助手正在说话", "可以直接插话。");
   } else if (type === "bot-stopped-speaking" && studio.dataset.phase === "speaking") {
@@ -183,6 +189,7 @@ function end(active, error = "") {
   active.peer?.close();
   audio.srcObject = null;
   pending = assistant = timingAnchor = null;
+  awaitingAssistantTurn = false;
   for (const {status, name, kind} of toolRows.values()) status.textContent = `${kind} · ${name} · 通话已结束`;
   toolRows.clear();
   studio.dataset.live = "false";
@@ -274,6 +281,7 @@ mute.onclick = () => {
 clear.onclick = () => {
   toolRows.clear();
   pending = assistant = timingAnchor = null;
+  awaitingAssistantTurn = false;
   const empty = document.createElement("p");
   empty.className = "empty";
   empty.textContent = "对话记录已清空。";

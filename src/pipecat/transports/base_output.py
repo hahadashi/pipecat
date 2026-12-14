@@ -497,6 +497,11 @@ class BaseOutputTransport(FrameProcessor):
         """
         await self.queue_frame(frame, FrameDirection.DOWNSTREAM)
 
+    def _discard_active_audio(self):
+        """Clear local interruptible playback before the pipeline interruption arrives."""
+        for sender in self._media_senders.values():
+            sender.discard_active_audio()
+
     async def send_image(self, frame: OutputImageRawFrame | SpriteFrame):
         """Send an image frame downstream.
 
@@ -647,6 +652,7 @@ class BaseOutputTransport(FrameProcessor):
             self._audio_runs: deque[tuple[bytearray, bool]] = deque()
             self._audio_buffer_cls: type[OutputAudioRawFrame] = OutputAudioRawFrame
             self._audio_buffer_channels = params.audio_out_channels
+            self._audio_epoch = 0
 
             # Resamples incoming audio to the output sample rate, created when
             # audio first arrives at another rate.
@@ -797,9 +803,7 @@ class BaseOutputTransport(FrameProcessor):
             # mixer-only output during the restart, causing an audible gap in
             # the background audio (made worse by telephony serializers that
             # clear the playout buffer on interruptions).
-            self._audio_queue.reset()
-            # The same goes for the audio still waiting to fill a chunk.
-            self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
+            self._discard_queued_audio()
 
             # Likewise, keep the clock task running but drain its interruptible
             # frames, and cancel it if it's waiting to push one.
@@ -818,6 +822,22 @@ class BaseOutputTransport(FrameProcessor):
             # the reset, everything left in the queue is uninterruptible).
             if not (self._audio_runs or self._audio_queue.has_frame(OutputAudioRawFrame)):
                 await self._bot_stopped_speaking()
+
+        def _discard_queued_audio(self):
+            self._audio_queue.reset()
+            self._audio_runs = deque((audio, flag) for audio, flag in self._audio_runs if flag)
+
+        def discard_active_audio(self):
+            """Invalidate an in-flight audio write and drain queued interruptible frames."""
+            self._audio_epoch += 1
+            self._discard_queued_audio()
+
+        def _audio_was_discarded(self, frame: Frame) -> bool:
+            return (
+                isinstance(frame, OutputAudioRawFrame)
+                and frame.interruptible
+                and frame.metadata.get("output_audio_epoch", self._audio_epoch) != self._audio_epoch
+            )
 
         async def handle_immediate_frame(self, frame: Frame):
             """Write a frame right away, ahead of anything queued.
@@ -838,20 +858,19 @@ class BaseOutputTransport(FrameProcessor):
 
             # We might need to resample if incoming audio doesn't match the
             # transport sample rate.
+            epoch = self._audio_epoch
             resampled = frame.audio
             if frame.sample_rate != self._sample_rate:
                 resampled = await self._resample(frame)
+            if frame.interruptible and epoch != self._audio_epoch:
+                return
 
-            cls = type(frame)
-            self._audio_buffer_cls = cls
+            self._audio_buffer_cls = type(frame)
             self._audio_buffer_channels = frame.num_channels
             self._buffer_audio(resampled, uninterruptible=not frame.interruptible)
             while self._buffered_audio_bytes >= self._audio_chunk_size:
                 audio, uninterruptible = self._take_audio_chunk()
-                chunk = cls(audio, sample_rate=self._sample_rate, num_channels=frame.num_channels)
-                chunk.transport_destination = self._destination
-                chunk.interruptible = not uninterruptible
-                await self._audio_queue.put(chunk)
+                await self._enqueue_audio_chunk(audio, uninterruptible)
 
         async def handle_image_frame(self, frame: OutputImageRawFrame | SpriteFrame):
             """Handle incoming image frames for video output.
@@ -946,7 +965,10 @@ class BaseOutputTransport(FrameProcessor):
             """
             # The resampler holds the tail of the audio it was fed, which
             # belongs at the end of this speech run, with the last run's flag.
+            epoch = self._audio_epoch
             tail = await self._resampler.flush() if self._resampler else b""
+            if epoch != self._audio_epoch:
+                return
             last_uninterruptible = self._audio_runs[-1][1] if self._audio_runs else False
             self._buffer_audio(tail, uninterruptible=last_uninterruptible)
 
@@ -1016,6 +1038,7 @@ class BaseOutputTransport(FrameProcessor):
             )
             frame.transport_destination = self._destination
             frame.interruptible = not uninterruptible
+            frame.metadata["output_audio_epoch"] = self._audio_epoch
             await self._audio_queue.put(frame)
 
         async def _bot_stopped_speaking(self):
@@ -1148,6 +1171,8 @@ class BaseOutputTransport(FrameProcessor):
 
         async def _route_write(self, frame: Frame) -> bool:
             """Write a frame through DTMF handling, a deprecated override or write_frame()."""
+            if self._audio_was_discarded(frame):
+                return False
             is_dtmf = isinstance(frame, (OutputDTMFFrame, OutputDTMFUrgentFrame))
             if is_dtmf and self._transport._overrides_write_dtmf:
                 await self._transport.write_dtmf(frame)
@@ -1255,6 +1280,8 @@ class BaseOutputTransport(FrameProcessor):
         async def _audio_task_handler(self):
             """Main audio processing task handler."""
             async for frame in self._next_frame():
+                if self._audio_was_discarded(frame):
+                    continue
                 # No need to push EndFrame, it's pushed from process_frame().
                 if isinstance(frame, EndFrame):
                     # Send some final silence so words don't cut out.

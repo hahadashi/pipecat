@@ -12,7 +12,8 @@ from uuid import uuid4
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import WebSocketException
 
-from pipecat.frames.frames import CancelFrame, EndFrame, Frame, TTSAudioRawFrame
+from pipecat.frames.frames import CancelFrame, EndFrame, Frame, InterruptionFrame, TTSAudioRawFrame
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
 from pipecat.services.volcengine._socket import connect_voice
@@ -26,6 +27,7 @@ _CONNECTION_STARTED = 50
 _SESSION_STARTED = 150
 _SESSION_FINISHED = 152
 _AUDIO = 352
+LOCAL_PLAYOUT_INTERRUPTED = "volcengine_tts_local_playout_interrupted"
 
 
 def _field(data: bytes) -> bytes:
@@ -90,6 +92,8 @@ class VolcengineTTSService(TTSService):
         )
         self._api_key = api_key
         self._sessions: dict[str, _Synthesis] = {}
+        self._closing_sessions: set[asyncio.Task] = set()
+        self._close_interrupted_sessions_in_background = False
 
     async def _open(self, context_id: str) -> _Synthesis:
         socket = await connect_voice(
@@ -194,8 +198,10 @@ class VolcengineTTSService(TTSService):
 
     async def _close_session(self, context_id: str):
         session = self._sessions.pop(context_id, None)
-        if session is None:
-            return
+        if session is not None:
+            await self._close_synthesis(session)
+
+    async def _close_synthesis(self, session: _Synthesis):
         if not session.finishing:
             with suppress(OSError, TimeoutError, WebSocketException):
                 await asyncio.wait_for(
@@ -205,9 +211,25 @@ class VolcengineTTSService(TTSService):
             await self.cancel_task(session.receiver)
         await session.socket.close()
 
+    async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
+        self._close_interrupted_sessions_in_background = bool(
+            frame.metadata.get(LOCAL_PLAYOUT_INTERRUPTED)
+        )
+        try:
+            await super()._handle_interruption(frame, direction)
+        finally:
+            self._close_interrupted_sessions_in_background = False
+
     async def on_audio_context_interrupted(self, context_id: str):
         """Cancel remote synthesis and discard any subsequent audio."""
-        await self._close_session(context_id)
+        if self._close_interrupted_sessions_in_background:
+            session = self._sessions.pop(context_id, None)
+            if session is not None:
+                task = self.create_task(self._close_synthesis(session), f"close-{context_id}")
+                self._closing_sessions.add(task)
+                task.add_done_callback(self._closing_sessions.discard)
+        else:
+            await self._close_session(context_id)
 
     async def on_audio_context_completed(self, context_id: str):
         """Release an open session when its output context ends."""
@@ -229,4 +251,6 @@ class VolcengineTTSService(TTSService):
         """Close all provider connections."""
         for context_id in tuple(self._sessions):
             await self._close_session(context_id)
+        if self._closing_sessions:
+            await asyncio.gather(*self._closing_sessions)
         await super().cleanup()

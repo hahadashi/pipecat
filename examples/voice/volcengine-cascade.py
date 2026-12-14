@@ -68,8 +68,9 @@ from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.mcp_service import MCPClient
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.volcengine.stt import VolcengineSTTService
-from pipecat.services.volcengine.tts import VolcengineTTSService
+from pipecat.services.volcengine.tts import LOCAL_PLAYOUT_INTERRUPTED, VolcengineTTSService
 from pipecat.transports.base_transport import BaseTransport
+from pipecat.transports.smallwebrtc.transport import SmallWebRTCOutputTransport
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.workers.llm import BackendLLMWorker
 from pipecat.workers.runner import WorkerRunner
@@ -306,6 +307,15 @@ async def run_bot(
         user_aggregator = LLMUserAggregator(context, params=user_params)
         assistant_aggregator = LLMAssistantAggregator(context, _realtime_service_mode=False)
 
+    output = transport.output()
+    if isinstance(output, SmallWebRTCOutputTransport):
+
+        @user_aggregator.event_handler("on_before_push_frame")
+        async def stop_started_playback(_aggregator, frame):
+            if isinstance(frame, InterruptionFrame) and output.interrupt_started_playback(frame):
+                frame.metadata[LOCAL_PLAYOUT_INTERRUPTED] = True
+                logger.info("voice_timing asr={} event=started_playout_discarded", stt.name)
+
     pipeline = Pipeline(
         [
             transport.input(),  # Transport user input
@@ -313,7 +323,7 @@ async def run_bot(
             user_aggregator,  # User responses
             llm,
             tts,  # TTS
-            transport.output(),  # Transport bot output
+            output,  # Transport bot output
             assistant_aggregator,  # Assistant spoken responses
         ]
     )

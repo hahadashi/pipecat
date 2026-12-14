@@ -23,18 +23,21 @@ from loguru import logger
 from pydantic import BaseModel
 
 from pipecat.frames.frames import (
+    BotStoppedSpeakingFrame,
     CancelFrame,
     ClientConnectedFrame,
     EndFrame,
     Frame,
     InputAudioRawFrame,
     InputTransportMessageFrame,
+    InterruptionFrame,
     OutputAudioRawFrame,
     OutputImageRawFrame,
     OutputTransportMessageFrame,
     OutputTransportMessageUrgentFrame,
     SpriteFrame,
     StartFrame,
+    TTSAudioRawFrame,
     UserImageRawFrame,
     UserImageRequestFrame,
 )
@@ -118,14 +121,15 @@ class RawAudioTrack(AudioStreamTrack):
         self._bytes_per_10ms = self._samples_per_10ms * 2  # 16-bit (2 bytes per sample)
         self._timestamp = 0
         self._start = time.time()
-        # Queue of (bytes, future), broken into 10ms sub chunks as needed
-        self._chunk_queue = deque()
+        self._chunk_queue: deque[tuple[bytes, asyncio.Future[bool] | None, bool]] = deque()
+        self._tts_audio_started = False
 
-    def add_audio_bytes(self, audio_bytes: bytes):
+    def add_audio_bytes(self, audio_bytes: bytes, *, interruptible_tts: bool = False):
         """Add audio bytes to the buffer for transmission.
 
         Args:
             audio_bytes: Raw audio data to queue for transmission.
+            interruptible_tts: Whether this write belongs to interruptible synthesized speech.
 
         Returns:
             A Future that completes when the data is processed.
@@ -142,13 +146,31 @@ class RawAudioTrack(AudioStreamTrack):
             chunk = audio_bytes[i : i + self._bytes_per_10ms]
             # Only the last chunk carries the future to be resolved once fully consumed
             fut = future if i + self._bytes_per_10ms >= len(audio_bytes) else None
-            self._chunk_queue.append((chunk, fut))
+            self._chunk_queue.append((chunk, fut, interruptible_tts))
 
         return future
 
+    def finish_tts_playback(self):
+        """Clear the started state at the end of the audio currently playing."""
+        self._tts_audio_started = False
+
+    def discard_started_tts(self) -> bool:
+        """Drop unsent TTS chunks only after the track has yielded the first one."""
+        if not self._tts_audio_started:
+            return False
+        self.finish_tts_playback()
+        kept = deque()
+        for chunk, future, interruptible_tts in self._chunk_queue:
+            if not interruptible_tts:
+                kept.append((chunk, future, interruptible_tts))
+            elif future is not None and not future.done():
+                future.set_result(False)
+        self._chunk_queue = kept
+        return True
+
     def stop(self):
         """Stop the track, and end the writes waiting on audio it will never send."""
-        for _chunk, future in self._chunk_queue:
+        for _chunk, future, _interruptible_tts in self._chunk_queue:
             if future is not None and not future.done():
                 future.set_result(False)
 
@@ -168,19 +190,16 @@ class RawAudioTrack(AudioStreamTrack):
             if wait > 0:
                 await asyncio.sleep(wait)
 
-        if not self._chunk_queue:
-            if self._auto_silence:
-                chunk = bytes(self._bytes_per_10ms)
-            else:
-                while not self._chunk_queue:
-                    await asyncio.sleep(0.005)
-                chunk, future = self._chunk_queue.popleft()
-                if future and not future.done():
-                    future.set_result(True)
-        else:
-            chunk, future = self._chunk_queue.popleft()
+        while not self._chunk_queue and not self._auto_silence:
+            await asyncio.sleep(0.005)
+        if self._chunk_queue:
+            chunk, future, interruptible_tts = self._chunk_queue.popleft()
+            if interruptible_tts:
+                self._tts_audio_started = True
             if future and not future.done():
                 future.set_result(True)
+        else:
+            chunk = bytes(self._bytes_per_10ms)
 
         # Convert the byte data to an ndarray of int16 samples
         samples = np.frombuffer(chunk, dtype=np.int16)
@@ -510,9 +529,20 @@ class SmallWebRTCClient:
             True if the audio frame was written successfully, False otherwise.
         """
         if self._can_send() and self._audio_output_track:
-            await self._audio_output_track.add_audio_bytes(frame.audio)
-            return True
+            return await self._audio_output_track.add_audio_bytes(
+                frame.audio,
+                interruptible_tts=isinstance(frame, TTSAudioRawFrame) and frame.interruptible,
+            )
         return False
+
+    def discard_started_tts(self) -> bool:
+        """Drop queued TTS audio if the output track has started sending it."""
+        return bool(self._audio_output_track and self._audio_output_track.discard_started_tts())
+
+    def finish_tts_playback(self):
+        """Mark the end of speaking on the output track."""
+        if self._audio_output_track:
+            self._audio_output_track.finish_tts_playback()
 
     async def write_video_frame(self, frame: OutputImageRawFrame) -> bool:
         """Write a video frame to the WebRTC connection.
@@ -955,6 +985,31 @@ class SmallWebRTCOutputTransport(BaseOutputTransport):
         super().__init__(params, **kwargs)
         self._client = client
         self._params = params
+        self._early_interruption_id: int | None = None
+
+    def interrupt_started_playback(self, interruption: InterruptionFrame) -> bool:
+        """Stop already-started local TTS while the interruption travels downstream.
+
+        The supplied interruption must also pass through the pipeline so its
+        processors reset normally and new speech can reach the output.
+        """
+        if not self._client.discard_started_tts():
+            return False
+        self._early_interruption_id = interruption.id
+        self._discard_active_audio()
+        return True
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Reject late audio until the corresponding pipeline interruption arrives."""
+        if (
+            self._early_interruption_id is not None
+            and isinstance(frame, TTSAudioRawFrame)
+            and frame.interruptible
+        ):
+            return
+        await super().process_frame(frame, direction)
+        if frame.id == self._early_interruption_id:
+            self._early_interruption_id = None
 
     async def setup(self, setup: FrameProcessorSetup):
         """Set up the transport and establish the WebRTC connection.
@@ -1035,6 +1090,8 @@ class SmallWebRTCOutputTransport(BaseOutputTransport):
         elif isinstance(frame, (OutputTransportMessageFrame, OutputTransportMessageUrgentFrame)):
             await self._send_message(frame)
             written = True
+        elif isinstance(frame, BotStoppedSpeakingFrame):
+            self._client.finish_tts_playback()
         return written
 
     async def _write_audio_frame(self, frame: OutputAudioRawFrame) -> bool:

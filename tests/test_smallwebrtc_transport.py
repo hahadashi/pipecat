@@ -36,6 +36,7 @@ import asyncio
 import fractions
 import json
 import unittest
+from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
 
 import numpy as np
@@ -50,7 +51,20 @@ pytest.importorskip("av")
 from aiortc.mediastreams import MediaStreamError  # noqa: E402
 from av import AudioFrame, VideoFrame  # noqa: E402
 
-from pipecat.frames.frames import OutputTransportMessageUrgentFrame  # noqa: E402
+from pipecat.clocks.system_clock import SystemClock  # noqa: E402
+from pipecat.frames.frames import (  # noqa: E402
+    CancelFrame,
+    InterruptionFrame,
+    OutputTransportMessageUrgentFrame,
+    StartFrame,
+    TTSAudioRawFrame,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup  # noqa: E402
+from pipecat.services.volcengine.tts import (  # noqa: E402
+    LOCAL_PLAYOUT_INTERRUPTED,
+    VolcengineTTSService,
+)
+from pipecat.transports.base_output import BaseOutputTransport  # noqa: E402
 from pipecat.transports.base_transport import TransportParams  # noqa: E402
 from pipecat.transports.smallwebrtc.connection import (  # noqa: E402
     SmallWebRTCConnection,
@@ -61,8 +75,10 @@ from pipecat.transports.smallwebrtc.transport import (  # noqa: E402
     RawAudioTrack,
     SmallWebRTCCallbacks,
     SmallWebRTCClient,
+    SmallWebRTCOutputTransport,
     SmallWebRTCTransport,
 )
+from pipecat.utils.asyncio.task_manager import TaskManager  # noqa: E402
 
 
 class FakeDataChannel:
@@ -515,6 +531,83 @@ class TestDroppedOutputTrack(unittest.IsolatedAsyncioTestCase):
         await self.client._handle_client_closed()
 
         self.assertTrue(self.write.done())
+
+
+class TestStartedTTSInterruption(unittest.IsolatedAsyncioTestCase):
+    async def test_audio_waiting_for_its_first_frame_is_left_to_normal_interruption(self):
+        track = RawAudioTrack(16_000)
+        audio = track.add_audio_bytes(b"\x01\x00" * 320, interruptible_tts=True)
+        try:
+            self.assertFalse(track.discard_started_tts())
+            self.assertFalse(audio.done())
+            self.assertEqual(int((await track.recv()).to_ndarray()[0, 0]), 1)
+            self.assertTrue(track.discard_started_tts())
+            self.assertFalse(await audio)
+        finally:
+            track.stop()
+
+    async def test_buffers_stop_and_new_audio_plays_while_provider_cancels(self):
+        client, connection = _make_client()
+        track = client._audio_output_track = RawAudioTrack(16_000)
+        client._can_send = MagicMock(return_value=True)
+        output = SmallWebRTCOutputTransport(client, TransportParams(audio_out_enabled=True))
+        tts = VolcengineTTSService(api_key="test", speaker="test")
+        direction = FrameDirection.DOWNSTREAM
+        setup = FrameProcessorSetup(
+            clock=SystemClock(),
+            task_manager=TaskManager(),
+            pipeline_worker=SimpleNamespace(app_resources=None),
+        )
+        closing = asyncio.Event()
+        finish_close = asyncio.Event()
+
+        async def close_synthesis(_session):
+            closing.set()
+            await finish_close.wait()
+
+        async def forward_interruption(frame, direction):
+            if isinstance(frame, InterruptionFrame):
+                await output.process_frame(frame, direction)
+
+        tts._close_synthesis = close_synthesis
+        tts.push_frame = forward_interruption
+        await BaseOutputTransport.setup(output, setup)
+        await output.process_frame(StartFrame(audio_out_sample_rate=16_000), direction)
+        await tts.setup(setup)
+        await tts.process_frame(StartFrame(audio_out_sample_rate=16_000), direction)
+
+        def audio(value, context_id="old"):
+            return TTSAudioRawFrame(bytes([value, 0]) * 640, 16_000, 1, context_id=context_id)
+
+        async def next_non_silent_sample():
+            while True:
+                sample = int((await track.recv()).to_ndarray()[0, 0])
+                if sample:
+                    return sample
+
+        try:
+            async with asyncio.timeout(3):
+                await tts.create_audio_context("old")
+                tts._sessions["old"] = object()
+                await output.process_frame(audio(1), direction)
+                self.assertEqual(await next_non_silent_sample(), 1)
+                interruption = InterruptionFrame()
+                self.assertTrue(output.interrupt_started_playback(interruption))
+                interruption.metadata[LOCAL_PLAYOUT_INTERRUPTED] = True
+                await output.process_frame(audio(2), direction)
+                await tts.process_frame(interruption, direction)
+                await closing.wait()
+                self.assertNotIn("old", tts._sessions)
+                await tts.append_to_audio_context("old", audio(2))
+                await output.process_frame(audio(3, context_id="new"), direction)
+                self.assertEqual(await next_non_silent_sample(), 3)
+        finally:
+            finish_close.set()
+            track.stop()
+            await tts.process_frame(CancelFrame(), direction)
+            await tts.cleanup()
+            await BaseOutputTransport.cancel(output, CancelFrame())
+            await connection._pc.close()
 
 
 class TestRestartPeerConnection(unittest.IsolatedAsyncioTestCase):
