@@ -7,8 +7,12 @@
 """One versioned GitHub investigation at a time for a voice studio session."""
 
 import asyncio
+import hashlib
+import json
 from collections.abc import Callable
 from dataclasses import dataclass
+from time import monotonic_ns
+from uuid import uuid4
 
 from loguru import logger
 
@@ -41,11 +45,41 @@ from pipecat.workers.llm.backend_llm_worker import (
 )
 
 
+def _benchmark_event(task_id: str, event: str, **fields):
+    if task_id:
+        logger.info(
+            "investigation_benchmark {}",
+            json.dumps({"task_id": task_id, "event": event, "time_ns": monotonic_ns(), **fields}),
+        )
+
+
+def _patch_commit(event: BackendToolCall) -> str | None:
+    """Identify a commit response with at least one real patch for benchmark timing."""
+    if event.function_name != "get_commit":
+        return None
+    try:
+        payload = json.loads(event.result) if isinstance(event.result, str) else event.result
+    except ValueError:
+        return None
+    if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
+        return None
+    if any(isinstance(file, dict) and file.get("patch") for file in payload["files"]):
+        sha = payload.get("sha") or (event.arguments or {}).get("sha")
+        if (
+            isinstance(sha, str)
+            and 7 <= len(sha) <= 40
+            and all(c in "0123456789abcdef" for c in sha)
+        ):
+            return sha
+    return None
+
+
 @dataclass
 class InvestigationResultFrame(LLMMessagesAppendFrame):
     """A conclusion that is usable only while its version is current."""
 
     version: int = 0
+    task_id: str = ""
 
 
 class InvestigationAggregator(LLMAssistantAggregator):
@@ -81,6 +115,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
     def discard_result(self, version: int):
         """Remove a staged conclusion once its investigation is invalidated."""
         if self._pending_result is not None and self._pending_result.version == version:
+            _benchmark_event(self._pending_result.task_id, "dropped")
             self._pending_result = None
             logger.info("investigation version={} event=result_dropped", version)
 
@@ -123,13 +158,16 @@ class InvestigationAggregator(LLMAssistantAggregator):
     async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
         if isinstance(frame, InvestigationResultFrame):
             if not self._is_current(frame.version):
+                _benchmark_event(frame.task_id, "dropped")
                 logger.info("investigation version={} event=result_dropped", frame.version)
                 return
             if not self._can_deliver():
+                _benchmark_event(frame.task_id, "held")
                 self._pending_result = frame
                 logger.info("investigation version={} event=result_held", frame.version)
                 return
             logger.info("investigation version={} event=result_delivered", frame.version)
+            _benchmark_event(frame.task_id, "delivered")
         await super()._handle_llm_messages_append(frame)
 
 
@@ -183,6 +221,7 @@ class Investigation:
 
     version: int
     task: asyncio.Task | None = None
+    task_id: str = ""
 
 
 class InvestigationManager:
@@ -232,6 +271,7 @@ class InvestigationManager:
         logger.info(
             "investigation version={} event=invalidated reason={}", previous.version, reason
         )
+        _benchmark_event(previous.task_id, "invalidated", reason=reason)
         self._aggregator.discard_result(previous.version)
         if previous.task is not None and not previous.task.done():
             self._frontend.create_task(
@@ -261,9 +301,10 @@ class InvestigationManager:
 
         self.invalidate(operation)
         self._version += 1
-        investigation = self._current = Investigation(self._version)
+        investigation = self._current = Investigation(self._version, task_id=uuid4().hex)
+        _benchmark_event(investigation.task_id, "accepted", version=investigation.version)
         investigation.task = self._frontend.create_task(
-            self._run(params.pipeline_worker, investigation.version, request),
+            self._run(params.pipeline_worker, investigation, request),
             f"investigation-{investigation.version}",
         )
         logger.info(
@@ -271,7 +312,9 @@ class InvestigationManager:
         )
         await params.result_callback({"status": "delegated", "version": investigation.version})
 
-    async def _run(self, parent: PipelineWorker, version: int, request: str):
+    async def _run(self, parent: PipelineWorker, investigation: Investigation, request: str):
+        version = investigation.version
+        task_id = investigation.task_id
         if not self.is_current(version):
             return
         backend = self._create_backend()
@@ -286,10 +329,24 @@ class InvestigationManager:
                         if self.is_current(version):
                             if event.phase == "in_progress":
                                 calls[event.tool_call_id] = event
+                                arguments = json.dumps(dict(event.arguments or {}), sort_keys=True)
+                                fingerprint = hashlib.sha256(arguments.encode()).hexdigest()
+                                _benchmark_event(
+                                    task_id,
+                                    "tool_called",
+                                    tool=event.function_name,
+                                    key=fingerprint,
+                                )
                             elif event.phase == "cancelled" or (
                                 event.phase == "result" and event.is_final
                             ):
                                 calls.pop(event.tool_call_id, None)
+                                if event.phase == "cancelled":
+                                    _benchmark_event(
+                                        task_id, "tool_cancelled", tool=event.function_name
+                                    )
+                                elif commit := _patch_commit(event):
+                                    _benchmark_event(task_id, "patch_received", commit=commit)
                             await self._frontend.push_frame(event.to_frame())
                     elif (
                         isinstance(event, BackendOutput)
@@ -297,13 +354,19 @@ class InvestigationManager:
                         and not event.is_thought
                     ):
                         result = event.text
+                        _benchmark_event(task_id, "candidate_output")
                     elif isinstance(event, BackendError):
                         break
                     elif isinstance(event, BackendIdle):
+                        _benchmark_event(task_id, "ready", outcome="answer" if result else "empty")
                         await self._deliver(version, result or "这次调查没有得出可汇报的结论。")
                         return
+            _benchmark_event(task_id, "ready", outcome="failed")
             await self._deliver(version, "这次后台调查未能完成。")
         except Exception as exc:
+            _benchmark_event(
+                task_id, "ready", outcome="timeout" if isinstance(exc, TimeoutError) else "failed"
+            )
             logger.warning(
                 "investigation version={} event=failed type={}", version, type(exc).__name__
             )
@@ -316,7 +379,8 @@ class InvestigationManager:
                 )
 
     async def _deliver(self, version: int, result: str):
-        if not self.is_current(version):
+        current = self._current
+        if current is None or current.version != version:
             logger.info("investigation version={} event=result_dropped", version)
             return
         frame = InvestigationResultFrame(
@@ -328,6 +392,7 @@ class InvestigationManager:
             ],
             run_llm=True,
             version=version,
+            task_id=current.task_id,
         )
         frame.interruptible = False
         await self._aggregator.queue_frame(frame)
