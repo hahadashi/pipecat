@@ -7,14 +7,8 @@
 """One versioned GitHub investigation at a time for a voice studio session."""
 
 import asyncio
-import hashlib
-import json
-import re
-from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
-from dataclasses import dataclass, field
-from time import monotonic_ns
-from typing import Any
+from collections.abc import Awaitable, Callable
+from dataclasses import dataclass
 from uuid import uuid4
 
 from loguru import logger
@@ -24,6 +18,8 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStoppedSpeakingFrame,
     Frame,
+    FunctionCallResultFrame,
+    FunctionCallResultProperties,
     FunctionCallsStartedFrame,
     InterruptionFrame,
     LLMFullResponseEndFrame,
@@ -32,6 +28,7 @@ from pipecat.frames.frames import (
     LLMTextFrame,
     TTSSpeakFrame,
     UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
 )
 from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
@@ -46,94 +43,14 @@ from pipecat.services.tts_service import TTSContext
 from pipecat.services.volcengine.tts import VolcengineTTSService
 from pipecat.utils.string import match_endofsentence
 from pipecat.utils.text.base_text_aggregator import TextType
-from pipecat.workers.llm.backend_llm_worker import (
-    SPOKEN_MARK,
-    BackendError,
-    BackendIdle,
-    BackendLLMWorker,
-    BackendOutput,
-    BackendToolCall,
-    _BackendSession,
-)
+from pipecat.workers.llm.backend_llm_worker import BackendToolCall
+
+if __package__:
+    from . import volcengine_investigation_harness as investigation_harness
+else:
+    import volcengine_investigation_harness as investigation_harness
 
 INVESTIGATION_REPORT_TEXT_TYPE = "investigation-report"
-
-
-def _benchmark_event(task_id: str, event: str, **fields):
-    if task_id:
-        logger.info(
-            "investigation_benchmark {}",
-            json.dumps({"task_id": task_id, "event": event, "time_ns": monotonic_ns(), **fields}),
-        )
-
-
-class InvestigationToolCache:
-    """Reuse successful results for equivalent read-only calls within one investigation."""
-
-    def __init__(self, task_id: str):
-        self._task_id = task_id
-        self._locks: dict[tuple[str, str], asyncio.Lock] = {}
-        self._results: dict[tuple[str, str], str] = {}
-        _benchmark_event(task_id, "tool_dedup_enabled")
-
-    async def call(
-        self,
-        name: str,
-        arguments: Mapping[str, Any],
-        fetch: Callable[[], Awaitable[tuple[str, bool]]],
-    ) -> str:
-        """Return the tool response, storing it only when the fetch reports success."""
-        key = (name, json.dumps(dict(arguments), sort_keys=True))
-        # Keep the fetch inside the tool's own timeout and cancellation scope.
-        async with self._locks.setdefault(key, asyncio.Lock()):
-            if key in self._results:
-                _benchmark_event(self._task_id, "tool_reused", tool=name)
-                return self._results[key]
-            _benchmark_event(self._task_id, "mcp_call_started", tool=name)
-            result, reusable = await fetch()
-            if reusable:
-                self._results[key] = result
-            return result
-
-
-def _patch_commit(event: BackendToolCall) -> str | None:
-    """Identify a commit response with at least one real patch for benchmark timing."""
-    if event.function_name != "get_commit":
-        return None
-    try:
-        payload = json.loads(event.result) if isinstance(event.result, str) else event.result
-    except ValueError:
-        return None
-    if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
-        return None
-    if any(isinstance(file, dict) and file.get("patch") for file in payload["files"]):
-        sha = payload.get("sha") or (event.arguments or {}).get("sha")
-        if (
-            isinstance(sha, str)
-            and 7 <= len(sha) <= 40
-            and all(c in "0123456789abcdef" for c in sha)
-        ):
-            return sha
-    return None
-
-
-def _cited_patch_commits(result: str, patch_commits: set[str]) -> list[str]:
-    """Identify full or unambiguous abbreviated SHAs backed by a received patch."""
-    cited = set()
-    for sha in re.findall(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", result.lower()):
-        matches = [commit for commit in patch_commits if commit.startswith(sha)]
-        if len(matches) == 1:
-            cited.add(matches[0])
-    return sorted(cited)
-
-
-@dataclass
-class InvestigationSpeech:
-    """Final sentences waiting to enter one reply's synthesis session."""
-
-    sentences: deque[str] = field(default_factory=deque)
-    accepted: bool = False
-    finished: bool = False
 
 
 @dataclass
@@ -144,7 +61,7 @@ class InvestigationResultFrame(LLMMessagesAppendFrame):
     task_id: str = ""
     origin_turn: int | None = None
     spoken_text: str = ""
-    speech: InvestigationSpeech | None = None
+    speech: investigation_harness.InvestigationSpeech | None = None
 
 
 @dataclass
@@ -152,38 +69,6 @@ class InvestigationSpeechUpdate(Frame):
     """Wake synthesis when the final report has more text or has ended."""
 
     report: InvestigationResultFrame
-
-
-class _FinalReportText:
-    """Recognize the final-answer marker and split Chinese sentences as text arrives."""
-
-    def __init__(self):
-        self.pending = ""
-        self.marked = False
-        self.rejected = False
-
-    def feed(self, text: str) -> list[str]:
-        if self.rejected:
-            return []
-        self.pending += text
-        if not self.marked:
-            self.pending = self.pending.lstrip()
-            if self.pending.startswith(SPOKEN_MARK):
-                self.pending = self.pending[len(SPOKEN_MARK) :]
-                self.marked = True
-            elif not SPOKEN_MARK.startswith(self.pending):
-                self.rejected = True
-                self.pending = ""
-            if not self.marked:
-                return []
-
-        sentences = []
-        # Restrict early submission to unambiguous Chinese sentence endings.
-        # Periods may be part of filenames or decimal numbers in streamed text.
-        while end := re.search(r"[。！？][。！？]*[”’」』）]*", self.pending):
-            sentences.append(self.pending[: end.end()].strip())
-            self.pending = self.pending[end.end() :]
-        return sentences
 
 
 class InvestigationAggregator(LLMAssistantAggregator):
@@ -205,6 +90,11 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._reply_id = 0
         self._reply_turn = 0
         self._reply_has_tools = False
+        self._reply_tool_ids: set[str] = set()
+        self._reply_can_speak = True
+        self._reply_has_spoken_text = False
+        self._reply_drained = False
+        self._delegate_receipt_completed = False
 
     @property
     def current_turn(self) -> int:
@@ -230,7 +120,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
     def discard_result(self, version: int):
         """Remove a staged conclusion once its investigation is invalidated."""
         if self._pending_result is not None and self._pending_result.version == version:
-            _benchmark_event(self._pending_result.task_id, "dropped")
+            investigation_harness.log_benchmark_event(self._pending_result.task_id, "dropped")
             self._pending_result = None
             logger.info("investigation version={} event=result_dropped", version)
 
@@ -240,9 +130,22 @@ class InvestigationAggregator(LLMAssistantAggregator):
             self._reply_id = frame.id
             self._reply_turn = self._turn
             self._reply_has_tools = False
+            self._reply_tool_ids.clear()
+            self._reply_can_speak = not frame.skip_tts
+            self._reply_has_spoken_text = False
+            self._reply_drained = False
+            self._delegate_receipt_completed = False
             self._waiting_for_reply = True
+        elif (
+            isinstance(frame, LLMTextFrame)
+            and self._reply_can_speak
+            and not frame.skip_tts
+            and frame.text.strip()
+        ):
+            self._reply_has_spoken_text = True
         elif isinstance(frame, FunctionCallsStartedFrame):
             self._reply_has_tools = True
+            self._reply_tool_ids.update(call.tool_call_id for call in frame.function_calls)
         elif isinstance(frame, LLMFullResponseEndFrame):
             frame.metadata["investigation_reply"] = (
                 self._reply_turn,
@@ -250,43 +153,90 @@ class InvestigationAggregator(LLMAssistantAggregator):
                 self._reply_has_tools,
             )
 
+    def can_reuse_confirmation(self, tool_call_id: str) -> bool:
+        """Keep a spoken reply for a successful delegation with no sibling tools."""
+        return (
+            self._reply_turn == self._turn
+            and self._reply_has_spoken_text
+            and self._reply_tool_ids == {tool_call_id}
+        )
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
-        """Release after the final foreground response has drained through output."""
+        """Recheck delivery after speech stops or the final foreground reply drains."""
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMFullResponseEndFrame):
             # The output transport forwards this marker in order, behind the reply's audio.
             # An older reply ending after an interruption cannot release the newer turn.
-            if frame.metadata.get("investigation_reply") == (self._turn, self._reply_id, False):
-                self._waiting_for_reply = False
-                await self._queue_pending_result()
-        elif isinstance(frame, BotStoppedSpeakingFrame):
+            if frame.metadata.get("investigation_reply") != (
+                self._turn,
+                self._reply_id,
+                self._reply_has_tools,
+            ):
+                return
+            self._reply_drained = True
+        elif (
+            isinstance(frame, FunctionCallResultFrame)
+            and frame.function_name == "delegate"
+            and frame.properties is not None
+            and frame.properties.is_final
+            and frame.properties.run_llm is False
+            and self.can_reuse_confirmation(frame.tool_call_id)
+        ):
+            self._delegate_receipt_completed = True
+        elif isinstance(frame, (BotStoppedSpeakingFrame, UserStoppedSpeakingFrame)):
+            await self._queue_pending_result()
+            return
+        else:
+            return
+
+        if (
+            self._reply_turn == self._turn
+            and self._reply_drained
+            and (not self._reply_has_tools or self._delegate_receipt_completed)
+        ):
+            self._waiting_for_reply = False
             await self._queue_pending_result()
 
     def _can_deliver(self) -> bool:
         return not (self._input_open or self._waiting_for_reply or self._bot_speaking)
 
+    def _prepared_speech_callback(
+        self, frame: InvestigationResultFrame
+    ) -> Callable[[Frame], Awaitable[None]] | None:
+        if frame.spoken_text and frame.origin_turn == self._turn:
+            return self._queue_speech
+        return None
+
+    def _can_deliver_result(self, frame: InvestigationResultFrame) -> bool:
+        # The user-side turn can close before this aggregator receives the stop frame.
+        return self._can_deliver() and (
+            not self._user_speaking or self._prepared_speech_callback(frame) is not None
+        )
+
     async def _queue_pending_result(self):
-        if self._pending_result is not None and self._can_deliver():
-            frame, self._pending_result = self._pending_result, None
+        frame = self._pending_result
+        if frame is not None and self._can_deliver_result(frame):
+            self._pending_result = None
             await self.queue_frame(frame)
 
     async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
         if isinstance(frame, InvestigationResultFrame):
             if not self._is_current(frame.version):
-                _benchmark_event(frame.task_id, "dropped")
+                investigation_harness.log_benchmark_event(frame.task_id, "dropped")
                 logger.info("investigation version={} event=result_dropped", frame.version)
                 return
             if frame.speech is not None and (
                 frame.speech.finished or frame.origin_turn != self._turn
             ):
                 return
-            if not self._can_deliver():
-                _benchmark_event(frame.task_id, "held")
+            if not self._can_deliver_result(frame):
+                investigation_harness.log_benchmark_event(frame.task_id, "held")
                 self._pending_result = frame
                 logger.info("investigation version={} event=result_held", frame.version)
                 return
-            if self._queue_speech and frame.spoken_text and frame.origin_turn == self._turn:
-                await self._queue_speech(frame)
+            queue_speech = self._prepared_speech_callback(frame)
+            if queue_speech is not None:
+                await queue_speech(frame)
                 return
             self._log_delivery(frame, "foreground_llm")
         await super()._handle_llm_messages_append(frame)
@@ -294,7 +244,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
     async def accept_speech(self, frame: InvestigationResultFrame) -> bool:
         """Recheck eligibility at TTS ingress, after the report has left the delivery queue."""
         if not self._is_current(frame.version):
-            _benchmark_event(frame.task_id, "dropped")
+            investigation_harness.log_benchmark_event(frame.task_id, "dropped")
             return False
         if frame.origin_turn != self._turn or not self._can_deliver():
             await self.queue_frame(frame)
@@ -317,7 +267,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
 
     def _log_delivery(self, frame: InvestigationResultFrame, mode: str):
         logger.info("investigation version={} event=result_delivered mode={}", frame.version, mode)
-        _benchmark_event(frame.task_id, "delivered", mode=mode)
+        investigation_harness.log_benchmark_event(frame.task_id, "delivered", mode=mode)
 
 
 class InvestigationTTS(VolcengineTTSService):
@@ -382,7 +332,7 @@ class InvestigationTTS(VolcengineTTSService):
                     AggregatedTextFrame(sentence, text_type, raw_text=sentence), context_id
                 )
                 self._stream_sentence_count += 1
-                _benchmark_event(
+                investigation_harness.log_benchmark_event(
                     frame.task_id, "report_sentence_submitted", index=self._stream_sentence_count
                 )
         finally:
@@ -475,20 +425,17 @@ class Investigation:
 
 
 class InvestigationManager:
-    """Own the current request and its independent Pipecat backend session."""
+    """Manage task versions and adapt harness events to the foreground pipeline."""
 
     def __init__(
         self,
         frontend: LLMService,
         aggregator: InvestigationAggregator,
-        create_backend: Callable[[str], BackendLLMWorker],
-        *,
-        stream_reports: bool = True,
+        harness: investigation_harness.InvestigationHarness,
     ):
         self._frontend = frontend
         self._aggregator = aggregator
-        self._create_backend = create_backend
-        self._stream_reports = stream_reports
+        self._harness = harness
         self._version = 0
         self._current: Investigation | None = None
 
@@ -524,7 +471,7 @@ class InvestigationManager:
         logger.info(
             "investigation version={} event=invalidated reason={}", previous.version, reason
         )
-        _benchmark_event(previous.task_id, "invalidated", reason=reason)
+        investigation_harness.log_benchmark_event(previous.task_id, "invalidated", reason=reason)
         self._aggregator.discard_result(previous.version)
         if previous.task is not None and not previous.task.done():
             self._frontend.create_task(
@@ -557,7 +504,9 @@ class InvestigationManager:
         investigation = self._current = Investigation(
             self._version, task_id=uuid4().hex, origin_turn=self._aggregator.current_turn
         )
-        _benchmark_event(investigation.task_id, "accepted", version=investigation.version)
+        investigation_harness.log_benchmark_event(
+            investigation.task_id, "accepted", version=investigation.version
+        )
         investigation.task = self._frontend.create_task(
             self._run(params.pipeline_worker, investigation, request),
             f"investigation-{investigation.version}",
@@ -565,156 +514,51 @@ class InvestigationManager:
         logger.info(
             "investigation version={} event=accepted operation={}", self._version, operation
         )
-        await params.result_callback({"status": "delegated", "version": investigation.version})
+        result = {"status": "delegated", "version": investigation.version}
+        if self._aggregator.can_reuse_confirmation(params.tool_call_id):
+            investigation_harness.log_benchmark_event(
+                investigation.task_id, "delegate_confirmation_reused"
+            )
+            await params.result_callback(
+                result, properties=FunctionCallResultProperties(run_llm=False)
+            )
+        else:
+            await params.result_callback(result)
 
     async def _run(self, parent: PipelineWorker, investigation: Investigation, request: str):
         version = investigation.version
-        task_id = investigation.task_id
-        if not self.is_current(version):
-            return
-        backend = self._create_backend(task_id)
-        calls: dict[str, BackendToolCall] = {}
-        patch_commits: set[str] = set()
-        result = ""
-        draft = _FinalReportText()
-        report: InvestigationResultFrame | None = None
-        allow_stream = self._stream_reports
+        speech_frame: InvestigationResultFrame | None = None
 
-        async def observe_report_text(_llm: LLMService, frame: Frame):
-            nonlocal draft, report, allow_stream
-            if not self.is_current(version):
-                return
-            if isinstance(frame, LLMFullResponseStartFrame):
-                # A fresh model run supersedes any unspoken candidate from the previous run.
-                draft = _FinalReportText()
-                if report is not None and not report.speech.accepted:
-                    report.speech.finished = True
-                    report = None
-                elif report is not None:
-                    draft.rejected = True
-            elif isinstance(frame, FunctionCallsStartedFrame):
-                draft.rejected = True
-                if report is not None:
-                    report.speech.sentences.clear()
-                    report.speech.finished = True
-                    if report.speech.accepted:
-                        # Let the revised full result follow the normal delivery gate.
-                        allow_stream = False
-                        await self._aggregator.update_speech(report)
-                    report = None
-            elif isinstance(frame, LLMTextFrame) and not calls:
-                sentences = draft.feed(frame.text)
-                if not sentences:
-                    return
-                if report is None:
-                    sentence = sentences[0]
-                    if not _cited_patch_commits(sentence, patch_commits):
-                        draft.rejected = True
-                        return
-                    _benchmark_event(task_id, "first_report_sentence_ready", chars=len(sentence))
-                    if not allow_stream:
-                        draft.rejected = True
-                        return
-                    report = InvestigationResultFrame(
-                        messages=[],
-                        version=version,
-                        task_id=task_id,
-                        origin_turn=investigation.origin_turn,
-                        spoken_text=sentence,
-                        speech=InvestigationSpeech(deque(sentences)),
-                    )
-                    report.interruptible = False
-                    await self._aggregator.queue_frame(report)
-                elif not report.speech.finished:
-                    report.speech.sentences.extend(sentences)
-                    if report.speech.accepted:
-                        await self._aggregator.update_speech(report)
-
-        backend.llm.add_event_handler("on_before_push_frame", observe_report_text)
-
-        async def finish_report(*, complete: bool, failed: bool = False) -> bool:
-            if report is None or report.speech.finished:
-                return report is not None and report.speech.accepted
-            if complete and report.speech.accepted and draft.pending.strip():
-                report.speech.sentences.append(draft.pending.strip())
-            elif failed and report.speech.accepted:
-                report.speech.sentences.append("其余细节这次没能完整汇报。")
-            report.speech.finished = True
-            if report.speech.accepted:
-                await self._aggregator.update_speech(report)
-            return report.speech.accepted
-
-        try:
-            await parent.add_workers(backend, watch=False)
-            async with asyncio.timeout(90), _BackendSession(parent, backend.name) as session:
-                await session.send(request)
-                async for event in session:
-                    if isinstance(event, BackendToolCall):
-                        if self.is_current(version):
-                            if event.phase == "in_progress":
-                                calls[event.tool_call_id] = event
-                                arguments = json.dumps(dict(event.arguments or {}), sort_keys=True)
-                                fingerprint = hashlib.sha256(arguments.encode()).hexdigest()
-                                _benchmark_event(
-                                    task_id,
-                                    "tool_called",
-                                    tool=event.function_name,
-                                    key=fingerprint,
-                                )
-                            elif event.phase == "cancelled" or (
-                                event.phase == "result" and event.is_final
-                            ):
-                                calls.pop(event.tool_call_id, None)
-                                if event.phase == "cancelled":
-                                    _benchmark_event(
-                                        task_id, "tool_cancelled", tool=event.function_name
-                                    )
-                                elif commit := _patch_commit(event):
-                                    patch_commits.add(commit)
-                                    _benchmark_event(task_id, "patch_received", commit=commit)
-                            await self._frontend.push_frame(event.to_frame())
-                    elif (
-                        isinstance(event, BackendOutput)
-                        and event.prefers_spoken
-                        and not event.is_thought
-                    ):
-                        result = event.text
-                        _benchmark_event(task_id, "candidate_output")
-                    elif isinstance(event, BackendError):
-                        break
-                    elif isinstance(event, BackendIdle):
-                        _benchmark_event(
-                            task_id,
-                            "ready",
-                            outcome="answer" if result else "empty",
-                            cited_patch_commits=_cited_patch_commits(result, patch_commits),
-                        )
-                        if not await finish_report(complete=bool(result)):
-                            await self._deliver(
-                                version,
-                                result or "这次调查没有得出可汇报的结论。",
-                                spoken_text=result,
-                            )
-                        return
-            _benchmark_event(task_id, "ready", outcome="failed")
-            if not await finish_report(complete=False, failed=True):
-                await self._deliver(version, "这次后台调查未能完成。")
-        except Exception as exc:
-            _benchmark_event(
-                task_id, "ready", outcome="timeout" if isinstance(exc, TimeoutError) else "failed"
-            )
-            logger.warning(
-                "investigation version={} event=failed type={}", version, type(exc).__name__
-            )
-            if not await finish_report(complete=False, failed=True):
-                await self._deliver(version, "这次后台调查未能完成。")
-        finally:
-            await finish_report(complete=False)
-            await backend.cancel(reason="investigation finished")
-            for call in calls.values():
-                await self._frontend.push_frame(
-                    BackendToolCall("cancelled", call.function_name, call.tool_call_id).to_frame()
+        async def publish(event: investigation_harness.InvestigationEvent) -> None:
+            nonlocal speech_frame
+            if isinstance(event, BackendToolCall):
+                # Cancellation events clear tool rows even after a task was invalidated.
+                if self.is_current(version) or event.phase == "cancelled":
+                    await self._frontend.push_frame(event.to_frame())
+            elif isinstance(event, investigation_harness.InvestigationConclusion):
+                await self._deliver(version, event.result, spoken_text=event.spoken_text)
+            elif speech_frame is not None and speech_frame.speech is event:
+                await self._aggregator.update_speech(speech_frame)
+            elif self.is_current(version) and not event.finished:
+                speech_frame = InvestigationResultFrame(
+                    messages=[],
+                    version=version,
+                    task_id=investigation.task_id,
+                    origin_turn=investigation.origin_turn,
+                    spoken_text=event.sentences[0],
+                    speech=event,
                 )
+                speech_frame.interruptible = False
+                await self._aggregator.queue_frame(speech_frame)
+
+        await self._harness.run(
+            parent,
+            request,
+            task_id=investigation.task_id,
+            version=version,
+            is_current=lambda: self.is_current(version),
+            emit=publish,
+        )
 
     async def _deliver(self, version: int, result: str, *, spoken_text: str = ""):
         current = self._current

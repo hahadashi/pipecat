@@ -26,11 +26,15 @@ from loguru import logger
 from mcp import StdioServerParameters
 from mcp.client.session_group import StreamableHttpParameters
 from mcp.types import TextContent
+from volcengine_investigation_harness import (
+    InvestigationBudgetSettings,
+    InvestigationHarness,
+    InvestigationToolCache,
+)
 from volcengine_investigations import (
     INVESTIGATION_REPORT_TEXT_TYPE,
     InvestigationAggregator,
     InvestigationManager,
-    InvestigationToolCache,
     InvestigationTTS,
     InvestigationUserAggregator,
 )
@@ -291,7 +295,7 @@ async def run_bot(
             timeout_secs=30,
         )
 
-    def create_backend(task_id: str) -> BackendLLMWorker:
+    def create_backend(tool_cache: InvestigationToolCache) -> BackendLLMWorker:
         assert backend_tools is not None
         return BackendLLMWorker(
             llm=OpenAILLMService(
@@ -324,7 +328,7 @@ async def run_bot(
                 ),
             ),
             context=LLMContext(tools=backend_tools),
-            app_resources=InvestigationToolCache(task_id),
+            app_resources=tool_cache,
         )
 
     context = LLMContext(tools=tools)
@@ -348,12 +352,20 @@ async def run_bot(
         tts = InvestigationTTS(assistant_aggregator, api_key=voice_key, speaker=speaker)
         user_aggregator = InvestigationUserAggregator(context, user_params, assistant_aggregator)
         llm.add_event_handler("on_before_push_frame", assistant_aggregator.observe_llm_output)
-        investigation = InvestigationManager(
-            llm,
-            assistant_aggregator,
+        harness = InvestigationHarness(
             create_backend,
             stream_reports=os.getenv("VOLCENGINE_STREAM_INVESTIGATION_REPORT", "1") == "1",
+            budget_settings=InvestigationBudgetSettings.model_validate(
+                {
+                    "mode": os.getenv("VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE", "observe"),
+                    "max_mcp_calls": os.getenv("VOLCENGINE_INVESTIGATION_MAX_MCP_CALLS", "6"),
+                    "summary_reserve_secs": os.getenv(
+                        "VOLCENGINE_INVESTIGATION_SUMMARY_RESERVE_SECS", "20"
+                    ),
+                }
+            ),
         )
+        investigation = InvestigationManager(llm, assistant_aggregator, harness)
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
     else:
         tts = VolcengineTTSService(api_key=voice_key, speaker=speaker)

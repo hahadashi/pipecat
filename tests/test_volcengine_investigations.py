@@ -9,37 +9,63 @@
 import asyncio
 import json
 from collections import deque
+from dataclasses import dataclass
 from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+from examples.voice.volcengine_investigation_harness import (
+    InvestigationBudget,
+    InvestigationBudgetSettings,
+    InvestigationConclusion,
+    InvestigationHarness,
+    InvestigationSpeech,
+    InvestigationToolCache,
+    _cited_patch_commits,
+    _FinalReportText,
+)
 from examples.voice.volcengine_investigations import (
     INVESTIGATION_REPORT_TEXT_TYPE,
     Investigation,
     InvestigationAggregator,
     InvestigationManager,
     InvestigationResultFrame,
-    InvestigationSpeech,
     InvestigationSpeechUpdate,
-    InvestigationToolCache,
     InvestigationTTS,
-    _cited_patch_commits,
-    _FinalReportText,
+    InvestigationUserAggregator,
 )
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    Frame,
+    FunctionCallFromLLM,
+    FunctionCallResultFrame,
+    FunctionCallResultProperties,
     FunctionCallsStartedFrame,
+    InterimTranscriptionFrame,
     InterruptionFrame,
+    LLMContextFrame,
     LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
+    ProposedUserStartedSpeakingFrame,
     TTSSpeakFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
+    VADUserStoppedSpeakingFrame,
 )
+from pipecat.pipeline.pipeline import Pipeline
 from pipecat.processors.aggregators.llm_context import LLMContext
-from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
-from pipecat.processors.frame_processor import FrameDirection
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMAssistantAggregator,
+    LLMUserAggregatorParams,
+)
+from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
 from pipecat.services.volcengine.tts import VolcengineTTSService
+from pipecat.tests.utils import SleepFrame, run_test
+from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.text.base_text_aggregator import TextType
+from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.llm.backend_llm_worker import BackendIdle, BackendOutput, BackendToolCall
 
 
@@ -68,6 +94,12 @@ class TestInvestigationEvidence(TestCase):
         draft = _FinalReportText()
         self.assertFalse(draft.feed("正在调查。"))
         self.assertFalse(draft.feed("\n>> 这句话出现在笔记之后。"))
+
+    def test_repeated_report_markers_are_omitted_from_streamed_speech(self):
+        draft = _FinalReportText()
+        self.assertEqual(draft.feed(">> 核实了一个提交。\n>"), ["核实了一个提交。"])
+        self.assertEqual(draft.feed("> 已经读过补丁。\n>> 其余仍待核实"), ["已经读过补丁。"])
+        self.assertEqual(draft.remaining_text(), "其余仍待核实")
 
 
 class TestInvestigationTTS(IsolatedAsyncioTestCase):
@@ -225,12 +257,149 @@ class TestInvestigationToolCache(IsolatedAsyncioTestCase):
         self.assertEqual(fetch.await_count, 3)
 
 
+class TestInvestigationBudget(IsolatedAsyncioTestCase):
+    async def test_observe_mode_records_excess_queries_without_restricting_tools(self):
+        budget = InvestigationBudget("test", InvestigationBudgetSettings(max_mcp_calls=1))
+        cache = InvestigationToolCache("test", budget)
+        context = LLMContext()
+        fetch = AsyncMock(return_value=("result", True))
+
+        with patch("examples.voice.volcengine_investigation_harness.log_benchmark_event") as log:
+            budget.start()
+            await cache.call("list_commits", {}, fetch)
+            budget.prepare_response(LLMContextFrame(context))
+            await cache.call("get_commit", {"sha": "29b8c7e"}, fetch)
+
+        self.assertEqual(fetch.await_count, 2)
+        self.assertNotEqual(context.tool_choice, "none")
+        self.assertEqual(context.get_messages(), [])
+        self.assertIn(
+            "would_block",
+            [
+                entry.kwargs["decision"]
+                for entry in log.call_args_list
+                if "decision" in entry.kwargs
+            ],
+        )
+
+    async def test_enforcement_keeps_evidence_and_disables_tools_for_the_next_inference(self):
+        budget = InvestigationBudget(
+            "test", InvestigationBudgetSettings(mode="enforce", max_mcp_calls=1)
+        )
+        budget.start()
+        cache = InvestigationToolCache("test", budget)
+        patch_result = json.dumps({"sha": "29b8c7e", "files": [{"patch": "diff"}]})
+        fetch = AsyncMock(return_value=(patch_result, True))
+        arguments = {"sha": "29b8c7e"}
+        self.assertEqual(await cache.call("get_commit", arguments, fetch), patch_result)
+        self.assertEqual(await cache.call("get_commit", arguments, fetch), patch_result)
+        self.assertIn("预算", await cache.call("get_file_contents", {"path": "example.py"}, fetch))
+        fetch.assert_awaited_once()
+        self.assertEqual(budget.patch_commits, {"29b8c7e"})
+
+        context = LLMContext(
+            messages=[{"role": "tool", "tool_call_id": "diff", "content": patch_result}]
+        )
+        frame = LLMContextFrame(context)
+        budget.prepare_response(frame)
+        budget.prepare_response(frame)
+        self.assertEqual(context.tool_choice, "none")
+        evidence, instructions = context.get_messages()
+        self.assertEqual(evidence["content"], patch_result)
+        self.assertIn("已核实和仍缺失", instructions["content"])
+
+    async def test_parallel_uncached_queries_cannot_overspend(self):
+        budget = InvestigationBudget(
+            "test", InvestigationBudgetSettings(mode="enforce", max_mcp_calls=1)
+        )
+        budget.start()
+        cache = InvestigationToolCache("test", budget)
+        started = asyncio.Event()
+        finish = asyncio.Event()
+
+        async def fetch():
+            started.set()
+            await finish.wait()
+            return "result", True
+
+        first = asyncio.create_task(cache.call("get_commit", {"sha": "A"}, fetch))
+        try:
+            await asyncio.wait_for(started.wait(), timeout=2)
+            rejected = AsyncMock()
+            self.assertIn("预算", await cache.call("get_commit", {"sha": "B"}, rejected))
+            rejected.assert_not_awaited()
+        finally:
+            finish.set()
+            self.assertEqual(await first, "result")
+
+    async def test_research_deadline_returns_control_for_summary_with_tool_still_running(self):
+        budget = InvestigationBudget("test", InvestigationBudgetSettings(mode="enforce"))
+        budget.start()
+        budget.research_deadline = asyncio.get_running_loop().time() + 0.025
+        cache = InvestigationToolCache("test", budget)
+        stopped = asyncio.Event()
+
+        async def fetch():
+            try:
+                await asyncio.Future()
+            finally:
+                stopped.set()
+
+        self.assertIn(
+            "取证窗口内未返回",
+            await asyncio.wait_for(cache.call("list_commits", {}, fetch), timeout=2),
+        )
+        self.assertTrue(stopped.is_set())
+        context = LLMContext()
+        budget.prepare_response(LLMContextFrame(context))
+        self.assertEqual(context.tool_choice, "none")
+        self.assertEqual(len(context.get_messages()), 1)
+
+
 class TestInvestigationDelivery(IsolatedAsyncioTestCase):
     async def test_cancel_discards_old_results(self):
         await self.check_invalidation("cancel")
 
     async def test_replace_allows_only_new_result(self):
         await self.check_invalidation("replace")
+
+    async def test_successful_delegate_reuses_existing_spoken_confirmation(self):
+        for spoke in (True, False):
+            with self.subTest(spoke=spoke):
+                context = LLMContext()
+                aggregator = InvestigationAggregator(context, lambda _: True)
+                frontend = SimpleNamespace(
+                    create_task=lambda coroutine, name: asyncio.create_task(coroutine, name=name)
+                )
+                manager = InvestigationManager(
+                    frontend, aggregator, SimpleNamespace(run=AsyncMock())
+                )
+                callback = AsyncMock()
+                await aggregator.observe_llm_output(None, LLMFullResponseStartFrame())
+                if spoke:
+                    await aggregator.observe_llm_output(None, LLMTextFrame("我这就去查一下。"))
+                await aggregator.observe_llm_output(
+                    None,
+                    FunctionCallsStartedFrame(
+                        [FunctionCallFromLLM("delegate", "one", {}, context)]
+                    ),
+                )
+                await manager.delegate(
+                    SimpleNamespace(
+                        arguments={"operation": "start", "request": "查仓库"},
+                        tool_call_id="one",
+                        result_callback=callback,
+                        pipeline_worker=None,
+                    )
+                )
+                await manager._current.task
+                if spoke:
+                    callback.assert_awaited_once_with(
+                        {"status": "delegated", "version": 1},
+                        properties=FunctionCallResultProperties(run_llm=False),
+                    )
+                else:
+                    callback.assert_awaited_once_with({"status": "delegated", "version": 1})
 
     async def check_invalidation(self, operation):
         context = LLMContext()
@@ -241,14 +410,14 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
             create_task=lambda coroutine, name: asyncio.create_task(coroutine, name=name),
             cancel_task=AsyncMock(),
         )
-        manager = InvestigationManager(frontend, aggregator, lambda _task_id: None)
-        manager._run = AsyncMock()
+        manager = InvestigationManager(frontend, aggregator, SimpleNamespace(run=AsyncMock()))
 
         async def delegate(action, request=""):
             reply = AsyncMock()
             await manager.delegate(
                 SimpleNamespace(
                     arguments={"operation": action, "request": request},
+                    tool_call_id=action,
                     result_callback=reply,
                     pipeline_worker=None,
                 )
@@ -299,6 +468,50 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
     async def output(self, frame):
         with patch.object(LLMAssistantAggregator, "process_frame", new_callable=AsyncMock):
             await self.aggregator.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    async def test_reused_confirmation_releases_result_after_audio_and_receipt(self):
+        for receipt_first in (True, False):
+            with self.subTest(receipt_first=receipt_first):
+                self.aggregator.queue_frame.reset_mock()
+                turn = self.aggregator.start_user_input()
+                await self.aggregator.finish_user_input(turn, has_reply=True)
+                await self.aggregator.observe_llm_output(None, LLMFullResponseStartFrame())
+                await self.aggregator.observe_llm_output(None, LLMTextFrame("我这就去查一下。"))
+                await self.aggregator.observe_llm_output(
+                    None,
+                    FunctionCallsStartedFrame(
+                        [FunctionCallFromLLM("delegate", "ack", {}, self.context)]
+                    ),
+                )
+                end = LLMFullResponseEndFrame()
+                await self.aggregator.observe_llm_output(None, end)
+                await self.aggregator._handle_llm_messages_append(self.result)
+                properties = FunctionCallResultProperties(run_llm=False)
+                receipt = FunctionCallResultFrame("delegate", "ack", {}, {}, properties=properties)
+                first, second = (receipt, end) if receipt_first else (end, receipt)
+                await self.output(first)
+                await self.output(
+                    FunctionCallResultFrame("delegate", "old", {}, {}, properties=properties)
+                )
+                self.aggregator.queue_frame.assert_not_awaited()
+                await self.output(second)
+                self.aggregator.queue_frame.assert_awaited_once_with(self.result)
+
+    async def test_unspoken_text_or_sibling_tool_keeps_the_followup(self):
+        await self.aggregator.observe_llm_output(None, LLMFullResponseStartFrame())
+        hidden = LLMTextFrame("我去查一下。")
+        hidden.skip_tts = True
+        await self.aggregator.observe_llm_output(None, hidden)
+        delegate = FunctionCallFromLLM("delegate", "ack", {}, self.context)
+        await self.aggregator.observe_llm_output(None, FunctionCallsStartedFrame([delegate]))
+        self.assertFalse(self.aggregator.can_reuse_confirmation("ack"))
+
+        await self.aggregator.observe_llm_output(None, LLMTextFrame("我这就去查一下。"))
+        another_call = FunctionCallFromLLM("get_current_time", "time", {}, self.context)
+        await self.aggregator.observe_llm_output(
+            None, FunctionCallsStartedFrame([delegate, another_call])
+        )
+        self.assertFalse(self.aggregator.can_reuse_confirmation("ack"))
 
     async def llm_reply_end(self, *, tool_call=False):
         await self.aggregator.observe_llm_output(None, LLMFullResponseStartFrame())
@@ -441,6 +654,203 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
         self.assertEqual(self.context.get_messages(), [])
 
 
+class TestInvestigationForegroundHandoff(IsolatedAsyncioTestCase):
+    def setUp(self):
+        self.context = LLMContext()
+        self.current_version = 1
+        self.aggregator = InvestigationAggregator(
+            self.context, lambda version: version == self.current_version
+        )
+        self.aggregator.queue_frame = AsyncMock()
+        self.aggregator.push_frame = AsyncMock()
+        self.result = InvestigationResultFrame(
+            messages=[{"role": "developer", "content": "Investigation conclusion"}],
+            run_llm=True,
+            version=1,
+            origin_turn=0,
+        )
+
+    async def process(self, frame):
+        await self.aggregator.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+    async def start_with_held_result(self):
+        turn = self.aggregator.start_user_input()
+        await self.process(UserStartedSpeakingFrame())
+        await self.process(self.result)
+        self.aggregator.queue_frame.assert_not_awaited()
+        return turn
+
+    def inference_frames(self):
+        return [
+            call.args[0]
+            for call in self.aggregator.push_frame.await_args_list
+            if isinstance(call.args[0], LLMContextFrame)
+        ]
+
+    async def test_empty_turn_ending_before_stop_waits_and_delivers_once(self):
+        turn = await self.start_with_held_result()
+        await self.aggregator.finish_user_input(turn, has_reply=False)
+        self.aggregator.queue_frame.assert_not_awaited()
+        self.assertEqual(self.context.get_messages(), [])
+
+        await self.process(UserStoppedSpeakingFrame())
+        self.aggregator.queue_frame.assert_awaited_once_with(self.result)
+        await self.process(UserStoppedSpeakingFrame())
+        await self.process(self.result)
+        await self.process(UserStoppedSpeakingFrame())
+
+        self.aggregator.queue_frame.assert_awaited_once_with(self.result)
+        self.assertEqual(self.context.get_messages(), self.result.messages)
+        self.assertEqual(len(self.inference_frames()), 1)
+
+    async def test_stop_arriving_before_empty_turn_ends_waits_for_turn_end(self):
+        turn = await self.start_with_held_result()
+        await self.process(UserStoppedSpeakingFrame())
+        self.aggregator.queue_frame.assert_not_awaited()
+
+        await self.aggregator.finish_user_input(turn, has_reply=False)
+        self.aggregator.queue_frame.assert_awaited_once_with(self.result)
+        await self.process(self.result)
+        self.assertEqual(len(self.inference_frames()), 1)
+
+    async def test_result_arriving_between_turn_end_and_stop_stays_outside_context(self):
+        turn = self.aggregator.start_user_input()
+        await self.process(UserStartedSpeakingFrame())
+        await self.aggregator.finish_user_input(turn, has_reply=False)
+        await self.process(self.result)
+        self.assertEqual(self.context.get_messages(), [])
+        self.assertEqual(self.inference_frames(), [])
+
+        await self.process(UserStoppedSpeakingFrame())
+        self.aggregator.queue_frame.assert_awaited_once_with(self.result)
+        await self.process(self.result)
+        self.assertEqual(len(self.inference_frames()), 1)
+
+    async def test_cancel_while_waiting_for_stop_discards_result(self):
+        turn = await self.start_with_held_result()
+        await self.aggregator.finish_user_input(turn, has_reply=False)
+        self.current_version = None
+        self.aggregator.discard_result(self.result.version)
+        await self.process(UserStoppedSpeakingFrame())
+        self.aggregator.queue_frame.assert_not_awaited()
+        self.assertEqual(self.context.get_messages(), [])
+        self.assertEqual(self.inference_frames(), [])
+
+    async def test_replacement_while_waiting_for_stop_delivers_only_current_result(self):
+        turn = await self.start_with_held_result()
+        await self.aggregator.finish_user_input(turn, has_reply=False)
+        self.current_version = 2
+        self.aggregator.discard_result(self.result.version)
+        replacement = InvestigationResultFrame(
+            messages=[{"role": "developer", "content": "Replacement conclusion"}],
+            run_llm=True,
+            version=2,
+            origin_turn=turn,
+        )
+        await self.process(replacement)
+        await self.process(self.result)
+        self.assertEqual(self.context.get_messages(), [])
+
+        await self.process(UserStoppedSpeakingFrame())
+        self.aggregator.queue_frame.assert_awaited_once_with(replacement)
+        await self.process(replacement)
+        self.assertEqual(self.context.get_messages(), replacement.messages)
+        self.assertEqual(len(self.inference_frames()), 1)
+
+    async def test_stop_with_pending_foreground_reply_waits_until_playout_ends(self):
+        turn = await self.start_with_held_result()
+        await self.aggregator.finish_user_input(turn, has_reply=True)
+        await self.process(UserStoppedSpeakingFrame())
+        self.aggregator.queue_frame.assert_not_awaited()
+
+        start = LLMFullResponseStartFrame()
+        await self.aggregator.observe_llm_output(None, start)
+        await self.process(start)
+        await self.process(BotStartedSpeakingFrame())
+        end = LLMFullResponseEndFrame()
+        await self.aggregator.observe_llm_output(None, end)
+        await self.process(end)
+        self.aggregator.queue_frame.assert_not_awaited()
+        self.assertEqual(self.context.get_messages(), [])
+
+        await self.process(BotStoppedSpeakingFrame())
+        self.aggregator.queue_frame.assert_awaited_once_with(self.result)
+        await self.process(self.result)
+        self.assertEqual(len(self.inference_frames()), 1)
+
+
+class TestInvestigationEmptyTurnPipeline(IsolatedAsyncioTestCase):
+    async def test_interim_only_turn_resumes_report_after_delayed_stop(self):
+        @dataclass
+        class ReleaseStop(Frame):
+            pass
+
+        class DelayedUserStop(FrameProcessor):
+            stopped_frame: UserStoppedSpeakingFrame | None = None
+            messages_before_release = None
+
+            async def process_frame(self, frame, direction):
+                await super().process_frame(frame, direction)
+                if isinstance(frame, UserStoppedSpeakingFrame):
+                    self.stopped_frame = frame
+                elif isinstance(frame, ReleaseStop):
+                    self.messages_before_release = list(context.get_messages())
+                    if self.stopped_frame is not None:
+                        await self.push_frame(self.stopped_frame, direction)
+                else:
+                    await self.push_frame(frame, direction)
+
+        context = LLMContext()
+        assistant = InvestigationAggregator(context, lambda version: version == 1)
+        user = InvestigationUserAggregator(
+            context,
+            LLMUserAggregatorParams(
+                user_turn_strategies=ExternalUserTurnStrategies(),
+                user_turn_stop_timeout=0.15,
+            ),
+            assistant,
+        )
+        delayed_stop = DelayedUserStop()
+        result = InvestigationResultFrame(
+            messages=[{"role": "developer", "content": "Investigation conclusion"}],
+            run_llm=True,
+            version=1,
+            origin_turn=0,
+        )
+        stopped_turns = []
+
+        @user.event_handler("on_user_turn_started")
+        async def on_turn_started(aggregator, strategy):
+            await assistant.queue_frame(result)
+
+        @user.event_handler("on_user_turn_stopped")
+        async def on_turn_stopped(aggregator, strategy, message):
+            stopped_turns.append((strategy, message.content))
+
+        down, up = await run_test(
+            Pipeline([user, delayed_stop, assistant]),
+            frames_to_send=[
+                BotStartedSpeakingFrame(),
+                BotStoppedSpeakingFrame(),
+                ProposedUserStartedSpeakingFrame(),
+                InterimTranscriptionFrame("你", "user", time_now_iso8601()),
+                VADUserStoppedSpeakingFrame(),
+                SleepFrame(sleep=0.4),
+                ReleaseStop(),
+                SleepFrame(sleep=0.05),
+            ],
+        )
+        self.assertEqual(stopped_turns, [(None, "")])
+        self.assertEqual(delayed_stop.messages_before_release, [])
+        self.assertEqual(self.context_messages(up), [result.messages])
+        self.assertEqual(self.context_messages(down), [])
+
+    def context_messages(self, frames):
+        return [
+            frame.context.get_messages() for frame in frames if isinstance(frame, LLMContextFrame)
+        ]
+
+
 class TestInvestigationStreaming(IsolatedAsyncioTestCase):
     async def test_only_supported_sentence_is_eligible_before_backend_idle(self):
         for cited, enabled in [(True, True), (False, True), (True, False)]:
@@ -452,11 +862,11 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
             llm=SimpleNamespace(add_event_handler=Mock()), name="test", cancel=AsyncMock()
         )
         aggregator = SimpleNamespace(queue_frame=AsyncMock(), update_speech=AsyncMock())
+        create_backend = Mock(return_value=backend)
         manager = InvestigationManager(
             SimpleNamespace(push_frame=AsyncMock()),
             aggregator,
-            lambda _: backend,
-            stream_reports=enabled,
+            InvestigationHarness(create_backend, stream_reports=enabled),
         )
         investigation = manager._current = Investigation(1, task_id="test", origin_turn=2)
         commit = "29b8c7e" + "a" * 33
@@ -492,10 +902,12 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
         session.__aiter__ = Mock(side_effect=events)
         session.send = AsyncMock()
         with patch(
-            "examples.voice.volcengine_investigations._BackendSession", return_value=session
+            "examples.voice.volcengine_investigation_harness._BackendSession", return_value=session
         ):
             await manager._run(SimpleNamespace(add_workers=AsyncMock()), investigation, "查提交")
 
+        self.assertIsInstance(create_backend.call_args.args[0], InvestigationToolCache)
+        backend.cancel.assert_awaited_once_with(reason="investigation finished")
         aggregator.queue_frame.assert_awaited_once()
         result = aggregator.queue_frame.await_args.args[0]
         if cited and enabled:
@@ -505,3 +917,86 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
         else:
             self.assertIsNone(result.speech)
             self.assertEqual(result.spoken_text, first + tail)
+
+
+class TestInvestigationHarnessLifecycle(IsolatedAsyncioTestCase):
+    async def test_cancellation_closes_worker_and_clears_outstanding_tool(self):
+        backend = SimpleNamespace(
+            llm=SimpleNamespace(add_event_handler=Mock()), name="test", cancel=AsyncMock()
+        )
+        running = asyncio.Event()
+        tool = BackendToolCall("in_progress", "get_commit", "call-1")
+
+        async def events():
+            yield tool
+            running.set()
+            await asyncio.Future()
+
+        session = Mock()
+        session.__aenter__ = AsyncMock(return_value=session)
+        session.__aexit__ = AsyncMock(return_value=False)
+        session.__aiter__ = Mock(side_effect=events)
+        session.send = AsyncMock()
+        emit = AsyncMock()
+        parent = SimpleNamespace(add_workers=AsyncMock())
+        harness = InvestigationHarness(lambda _: backend)
+        with patch(
+            "examples.voice.volcengine_investigation_harness._BackendSession", return_value=session
+        ):
+            task = asyncio.create_task(
+                harness.run(
+                    parent,
+                    "读取提交",
+                    task_id="test",
+                    version=1,
+                    is_current=lambda: True,
+                    emit=emit,
+                )
+            )
+            try:
+                await asyncio.wait_for(running.wait(), timeout=2)
+            finally:
+                task.cancel()
+            with self.assertRaises(asyncio.CancelledError):
+                await task
+
+        parent.add_workers.assert_awaited_once_with(backend, watch=False)
+        session.send.assert_awaited_once_with("读取提交")
+        session.__aexit__.assert_awaited_once()
+        backend.cancel.assert_awaited_once_with(reason="investigation finished")
+        self.assertEqual(
+            [call.args[0] for call in emit.await_args_list],
+            [tool, BackendToolCall("cancelled", "get_commit", "call-1")],
+        )
+
+    async def test_invalidated_harness_callback_cannot_queue_late_speech_or_result(self):
+        entered = asyncio.Event()
+        released = asyncio.Event()
+        aggregator = SimpleNamespace(queue_frame=AsyncMock(), discard_result=Mock())
+        frontend = SimpleNamespace(push_frame=AsyncMock())
+
+        async def run(_parent, _request, *, task_id, version, is_current, emit):
+            self.assertEqual((task_id, version), ("old", 1))
+            self.assertTrue(is_current())
+            entered.set()
+            await released.wait()
+            self.assertFalse(is_current())
+            await emit(InvestigationSpeech(deque(["迟到的首句。"])))
+            await emit(InvestigationConclusion("迟到的旧结论。"))
+            await emit(BackendToolCall("cancelled", "get_commit", "call-1"))
+
+        manager = InvestigationManager(frontend, aggregator, SimpleNamespace(run=run))
+        investigation = manager._current = Investigation(1, task_id="old", origin_turn=1)
+        task = asyncio.create_task(manager._run(None, investigation, "查旧仓库"))
+        try:
+            await asyncio.wait_for(entered.wait(), timeout=2)
+            self.assertEqual(manager.invalidate("replace"), 1)
+            manager._current = Investigation(2, task_id="new", origin_turn=2)
+        finally:
+            released.set()
+            await task
+
+        aggregator.discard_result.assert_called_once_with(1)
+        aggregator.queue_frame.assert_not_awaited()
+        frontend.push_frame.assert_awaited_once()
+        self.assertEqual(frontend.push_frame.await_args.args[0].tool_call_id, "call-1")

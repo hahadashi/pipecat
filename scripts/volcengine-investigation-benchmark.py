@@ -55,6 +55,14 @@ def summarize(events, expected_commit):
     delivered_event = next((entry for entry in events if entry["event"] == "delivered"), {})
     cited_commits = ready_event.get("cited_patch_commits")
     reuse_enabled = time_of("tool_dedup_enabled") is not None
+    budget = next((entry for entry in events if entry["event"] == "research_budget_configured"), {})
+    summary = next((entry for entry in events if entry["event"] == "research_summary_started"), {})
+    observed_summary = next(
+        (entry for entry in events if entry["event"] == "research_summary_observed"), {}
+    )
+    decisions = Counter(
+        entry["decision"] for entry in events if entry["event"] == "research_tool_decision"
+    )
     return {
         "task_id": events[0]["task_id"] if events else None,
         "outcome": ready_event.get("outcome"),
@@ -71,6 +79,25 @@ def summarize(events, expected_commit):
         "mcp_calls": (
             sum(entry["event"] == "mcp_call_started" for entry in events) if reuse_enabled else None
         ),
+        "mcp_calls_after_expected_patch": (
+            sum(
+                entry["event"] == "mcp_call_started" and entry["time_ns"] > patch
+                for entry in events
+            )
+            if patch is not None and reuse_enabled
+            else None
+        ),
+        "closeout_mode": budget.get("mode"),
+        "max_mcp_calls": budget.get("max_mcp_calls"),
+        "summary_reserve_secs": budget.get("summary_reserve_secs"),
+        "budget_blocked_calls": decisions["block"],
+        "budget_would_block_calls": decisions["would_block"],
+        "budget_timed_out_calls": sum(
+            entry["event"] == "research_tool_deadline" for entry in events
+        ),
+        "budget_summary_reason": summary.get("reason"),
+        "budget_observed_summary_reason": observed_summary.get("reason"),
+        "budget_summary_to_ready_ms": elapsed(summary.get("time_ns"), ready),
         "tool_reuses": (
             sum(entry["event"] == "tool_reused" for entry in events) if reuse_enabled else None
         ),
