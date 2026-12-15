@@ -14,6 +14,7 @@ next-env.d.ts
 local.properties
 *.log
 /log/
+/docs/voice-studio
 *.lock
 smart_turn_audio_log
 #*#
