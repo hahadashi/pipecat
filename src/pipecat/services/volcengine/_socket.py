@@ -9,7 +9,7 @@ from websockets.asyncio.client import connect
 _SUPPORTS_PROXY = "proxy" in signature(connect).parameters
 
 
-async def connect_voice(path: str, headers: dict[str, str]):
+async def connect_voice(path: str, headers: dict[str, str], *, ping_timeout: float | None = 20):
     """Connect directly or through an explicitly configured voice proxy."""
     proxy = os.getenv("VOLCENGINE_VOICE_PROXY") or None
     if proxy and not _SUPPORTS_PROXY:
@@ -20,5 +20,6 @@ async def connect_voice(path: str, headers: dict[str, str]):
         additional_headers=headers,
         open_timeout=10,
         close_timeout=2,
+        ping_timeout=ping_timeout,
         **options,
     )

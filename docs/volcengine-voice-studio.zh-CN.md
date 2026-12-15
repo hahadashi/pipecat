@@ -79,12 +79,20 @@ Mac 上运行 SmallWebRTC、Python 管道、Silero VAD 和本地时钟工具。�
 | 阶段 | 当前实现 |
 | --- | --- |
 | 1. 委派与版本 | `start` 和 `replace` 传入完整调查目标和仓库信息。`start` 遇到仍在运行的调查会返回 `investigation_in_progress`。`replace` 先让旧版本失效，再启动新版本。`cancel` 和通话断开会使当前版本失效，并请求取消仍在运行的任务。 |
-| 2. 前台交付 | 从用户开口起，调查结论暂存于前台 `LLMContext` 之外。用户说完后的推理、工具链和回复输出期间继续暂存。回复完成后，仍有效的结论写入前台上下文并触发一次汇报。旧版本在回传前和写入上下文前各校验一次。 |
+| 2. 前台交付 | 从用户开口起，调查结论暂存于前台 `LLMContext` 之外。用户说完后的推理、工具链和回复输出期间继续暂存。回复完成后，仍在委派轮次的口语结论可直接进入 TTS。如果用户已进入新话轮，按现有逻辑写入前台上下文，结合新对话触发汇报。 |
 | 3. 首帧后停播 | 如果调查汇报已送出第一帧，新开口会按普通回复规则清空该段剩余音频。用户继续问时间会得到新回复，已经被打断的调查音频不会自动接着播。阶段 2 管理仍待写入上下文的结论，阶段 3 管理已经开始输出的声音。 |
 
 每次调查由服务进程内独立的 Pipecat `BackendLLMWorker` 执行。它通过原生后端事件通道接收本次调查请求和回传输出，使用独立 `LLMContext` 和只读的 `list_commits`、`get_commit`、`get_file_contents`，并复用服务端已准备的 MCP 连接。工具过程可以先显示在工作台。后台执行进入 `BackendIdle` 时，管理器取最后一条标记为可播报的结论，通过带调查版本的消息交给前台助手聚合器。待交付期间，用户取消或改查会丢弃旧结论。若用户只是插问时间，则等时间回复结束后汇报仍有效的结论。
 
 后台单次工具调用超时为 30 秒，整个调查的执行窗口为 90 秒。单个补充查询超时后，已经取得的结果仍留在后台任务上下文，模型可以继续归纳已有证据并说明未核实的部分。整个调查超时或执行失败时，当前版本会返回未完成提示。
+
+调查单项代码改动时，后台模型优先读取请求中明确指定的提交。若该 SHA 是历史截止点且对应改动与问题无关，会沿历史继续筛选。没有指定 SHA 时，先列出候选提交并读取最相关的 diff。模型能引用提交和关键改动、解释它怎样回答原问题时，就直接总结。只有关键证据缺失或互相矛盾时，才追加查询。用户明确要求比较多项改动时，按要求覆盖调查范围。
+
+每次后台调查单独缓存只读 GitHub 工具的成功文本结果。工具名和完整参数相同的调用可以复用，参数对象的字段顺序不影响匹配。并发请求同一个结果时，后到的调用先等前一个结束。失败、取消或仅返回下载回执的结果可以再次查询。每次开始或改查都创建独立缓存。
+
+后台的口语稿可以与前台确认语同时生成。模型以 `>>` 开始最终回复，首句有完整的中文句末标点，并且其中的提交 SHA 能匹配实际收到的 diff 时，就可以提前交付这一句。TTS 接收前再次校验任务版本、话轮和前台状态。后续完整句子继续写入同一个火山 TTS 会话，后台结束时提交最后剩余的文字并结束文本输入。
+
+首句提前交付的条件未满足时，等待完整结论并使用原有的交付路径。若用户已开启新话轮，尚未进入 TTS 的首句候选让位给完整结论，按前台上下文路径交付。直接汇报在收到至少 500 ms 的 PCM 后开始输出，合成正常结束时会立即放行不足 500 ms 的短音频。汇报显示在一个助手气泡中，已开始播报的音频沿用首帧后的打断规则。
 
 ## 本地运行
 
@@ -127,9 +135,12 @@ mkdir -p log
 | 「TTS 首包」 | 从首段文字发往豆包 TTS，到第一包 PCM 返回。会话建立和等待首段可合成文本发生在计时开始前。 |
 | `cloud_speech_stop` → `asr_final` | 通过日志时间戳比较收到云端判停和收到定稿的间隔。 |
 | `llm_first_text` → `tts_first_audio` | 用来定位出字后到首包的开销，包括句子聚合、连接建立和合成。 |
+| `volcengine_tts ... event=startup_buffer_release` | 记录开播前实际攒到的 PCM 时长，以及从收到首包到缓冲放行的额外等待。 |
+| `smallwebrtc_audio ... event=tts_playout_underrun` | 服务端音轨已经开始发送语音，队列见底至少 50 ms 后恢复供给。 |
+| `volcengine_tts ... event=synthesis_end` | `completed` 表示是否收到豆包合成完成事件。`last_audio_age_ms` 是结束时距离最后一包音频的时间，`audio_ms` 是累计收到的音频时长，`max_packet_gap_ms` 是本次 PCM 包的最大到达间隔。断连时记录本地与对端的关闭码、原因和关闭发起方。 |
 | `started_playout_discarded` | 服务端已送出首帧，随后因打断清理本地旧音频。结合 `playout_start`、`playout_stop` 排查，实际扬声器停声时间需要在浏览器侧测量。 |
 | `accepted`、`invalidated` | 后台调查的接收和失效事件。同一通话里按 `version` 追踪改查和取消。 |
-| `result_held`、`result_dropped`、`result_delivered` | 结论暂存、丢弃或放行写入前台上下文。确认实际生成和开始送音还需看后续 LLM、TTS 和播放日志。 |
+| `result_held`、`result_dropped`、`result_delivered` | 结论暂存、丢弃或放行。放行日志的 `mode` 区分直接送 TTS 和触发前台模型汇报。实际出声还要看 TTS 和播放日志。 |
 
 ```sh
 rg 'voice_timing|investigation version=|Volcengine ASR send failed|MCP startup failed|MCP tools ready' \
@@ -139,6 +150,7 @@ rg 'voice_timing|investigation version=|Volcengine ASR send failed|MCP startup f
 - 有本地停顿、迟迟没有 `cloud_speech_stop` 时，先检查输入里是否混进回声或旁人讲话。
 - 有 `cloud_speech_stop`、迟迟没有 `asr_final` 时，重点查看云端收尾和定稿。没有定稿的空话轮也需要结合当时的输入判断。
 - 有定稿但没有出字或音频时，依次检查 `llm_input`、`llm_first_text`、`tts_first_audio` 和 `playout_start`。
+- 豆包 TTS 连接继续发送 WebSocket 心跳，并以 15 秒的消息接收超时判断连接是否还能输送数据。
 - 若豆包连接失败并报 `gaierror`，先验证 `openspeech.bytedance.com` 能否从服务进程所在环境解析，以及显式代理端口是否正在监听。
 
 ### 采集后台调查基线
@@ -155,7 +167,11 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
   --offer-url http://127.0.0.1:7876/api/offer --log log/pipecat-investigation-benchmark.log --runs 3
 ```
 
-脚本通过 RTVI 发送固定文本，调用真实方舟和 GitHub MCP。每批输出 `log/investigation-benchmarks/<批次>/runs.jsonl`，包括目标提交的 diff 到达时间、工具调用次数、后台结论就绪时间和前台交付等待。`first_candidate_output_ms` 是第一段可汇报文本回传的时间，`delivery=delivered` 对应写入前台上下文。批次报告只记录比较所需字段。
+脚本通过 RTVI 发送固定文本，调用真实方舟和 GitHub MCP。每批输出 `log/investigation-benchmarks/<批次>/runs.jsonl`，包括目标提交的 diff 到达时间、工具调用次数、后台结论就绪时间和前台交付等待。`tool_calls_after_expected_patch` 统计目标 diff 到达后的追加调用，`expected_patch_cited` 检查后台结论是否引用了实际取回 diff 的目标提交。`first_report_sentence_ms` 记录通过证据匹配的首句何时生成，`first_candidate_output_ms` 记录完整口语稿的首次回传。`delivery_mode` 区分首句流式交付 `prepared_stream`、全文直接交付 `prepared_text` 和写入前台上下文 `foreground_llm`。
+
+对照时可在启动命令中设置 `VOLCENGINE_STREAM_INVESTIGATION_REPORT=0`，用相同提示词、模型和开播缓冲等待全文。脚本以 `confirmation_to_report_ms` 记录确认语结束到服务端开始汇报的延时，同时记录汇报期间 ≥50 ms 的播放队列空档次数、累计时长和 TTS 是否正常结束。`ready_to_delivery_ms` 为负时，表示交付已在完整口语稿就绪前启动。
+
+`tool_calls` 统计模型发起的调用，`mcp_calls` 统计执行器实际发起的 MCP 调用尝试，`tool_reuses` 统计成功结果的复用次数。
 
 ## 验证记录
 
@@ -169,13 +185,11 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 
 ## 后续优化
 
-### 下一步优化后台调查收尾
+### 后台调查待优化项
 
-一次实测调查耗时约 81 秒，期间发起 21 次 GitHub 工具调用，相关提交 `59e951d` 的改动在较早阶段已经拿到。下面两项仍待实现，先按「证据充分就结束」缩短调查，再压缩重复查询。
+一次早期实测调查耗时约 81 秒，期间发起 21 次 GitHub 工具调用，相关提交 `59e951d` 的改动在较早阶段已经拿到。当前先通过后台模型提示词执行收尾条件，后续继续观察补查频率。
 
-1. **明确收尾条件**。对「最近一次相关改动是怎么实现的」这类问题，拿到提交 SHA、相关 diff，并能解释改动与用户问题的关系时就生成结论。关键证据缺失或互相矛盾时才追加查询。补充查询失败时继续利用已有证据，并说明没能核实的部分。
-2. **在单次调查内复用成功结果**。按工具名和完整参数识别等价请求，包括仓库、提交或分支、路径以及查询粒度。先从后台上下文中利用已有结果，必要时再加同一调查版本内的结果复用。改查开启新版本，跨通话持久记忆和多任务并发留待后续设计。
-3. **用相同问题复测**。记录工具调用总数、重复调用数、首次拿到有效证据的时间、后台结论就绪时间，并单独记录 `result_held` 到 `result_delivered` 的前台等待。对照汇报是否仍提供对应的提交和改动依据。
+继续用相同问题记录工具调用、结果复用、结论就绪和前台交付等待，并核对汇报是否能讲清楚实际改动。根据复测结果评估是否需要给最终总结单独留出时间。
 
 ### 其他待优化项
 

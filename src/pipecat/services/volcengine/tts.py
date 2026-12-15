@@ -4,13 +4,14 @@ import asyncio
 import json
 from collections.abc import AsyncGenerator
 from contextlib import suppress
-from dataclasses import dataclass
+from dataclasses import dataclass, field
 from io import BytesIO
 from time import monotonic_ns
 from uuid import uuid4
 
+from loguru import logger
 from websockets.asyncio.client import ClientConnection
-from websockets.exceptions import WebSocketException
+from websockets.exceptions import ConnectionClosed, WebSocketException
 
 from pipecat.frames.frames import CancelFrame, EndFrame, Frame, InterruptionFrame, TTSAudioRawFrame
 from pipecat.processors.frame_processor import FrameDirection
@@ -28,6 +29,7 @@ _SESSION_STARTED = 150
 _SESSION_FINISHED = 152
 _AUDIO = 352
 LOCAL_PLAYOUT_INTERRUPTED = "volcengine_tts_local_playout_interrupted"
+STARTUP_BUFFERED_AUDIO = "volcengine_tts_startup_buffered_audio"
 
 
 def _field(data: bytes) -> bytes:
@@ -74,7 +76,11 @@ class _Synthesis:
     receiver: asyncio.Task | None = None
     finishing: bool = False
     first_text_sent_at: int | None = None
-    received_audio: bool = False
+    opened_at: int = field(default_factory=monotonic_ns)
+    last_audio_at: int | None = None
+    audio_bytes: int = 0
+    startup_buffer_bytes: int = 0
+    max_packet_gap_ms: float = 0.0
 
 
 class VolcengineTTSService(TTSService):
@@ -103,8 +109,15 @@ class VolcengineTTSService(TTSService):
                 "X-Api-Resource-Id": "seed-tts-2.0",
                 "X-Api-Connect-Id": str(uuid4()),
             },
+            # Long syntheses can continue sending PCM without replying to WebSocket pings.
+            # Each receive still has a deadline in _receive().
+            ping_timeout=None,
         )
-        session = _Synthesis(socket, str(uuid4()))
+        session = _Synthesis(
+            socket,
+            str(uuid4()),
+            startup_buffer_bytes=self._startup_buffer_ms(context_id) * 2 * self.sample_rate // 1000,
+        )
         try:
             await _send(socket, _START_CONNECTION)
             if (await _receive(socket))[0] != _CONNECTION_STARTED:
@@ -131,7 +144,36 @@ class VolcengineTTSService(TTSService):
         session.receiver = self.create_task(self._receive_audio(context_id, session))
         return session
 
+    def _startup_buffer_ms(self, context_id: str) -> int:
+        """Return how much synthesized speech to collect before playback for this context."""
+        return 0
+
     async def _receive_audio(self, context_id: str, session: _Synthesis):
+        buffered: list[TTSAudioRawFrame] = []
+        buffering = session.startup_buffer_bytes > 0
+        first_audio_at = None
+
+        async def release_buffer(reason: str):
+            nonlocal buffering
+            buffering = False
+            if first_audio_at is None:
+                return
+            logger.info(
+                "volcengine_tts context={} event=startup_buffer_release reason={} "
+                "audio_ms={} tts_first_packet_ms={} first_packet_wait_ms={}",
+                context_id,
+                reason,
+                round(session.audio_bytes * 1000 / (2 * self.sample_rate)),
+                buffered[0].metadata.get("volcengine_tts_first_audio_ms"),
+                round((monotonic_ns() - first_audio_at) / 1_000_000),
+            )
+            buffered[0].metadata[STARTUP_BUFFERED_AUDIO] = True
+            for audio_frame in buffered:
+                if self._sessions.get(context_id) is not session:
+                    break
+                await self.append_to_audio_context(context_id, audio_frame)
+            buffered.clear()
+
         try:
             while self._sessions.get(context_id) is session:
                 event, session_id, payload = await _receive(session.socket)
@@ -141,17 +183,35 @@ class VolcengineTTSService(TTSService):
                 ):
                     continue
                 if event == _SESSION_FINISHED:
+                    if buffered:
+                        await release_buffer("synthesis_completed")
+                    self._log_synthesis_end(context_id, session)
                     break
                 if event == _AUDIO and payload:
+                    received_at = monotonic_ns()
                     frame = TTSAudioRawFrame(payload, self.sample_rate, 1, context_id=context_id)
-                    if not session.received_audio and session.first_text_sent_at is not None:
+                    if session.last_audio_at is None and session.first_text_sent_at is not None:
                         frame.metadata["volcengine_tts_first_audio_ms"] = round(
-                            (monotonic_ns() - session.first_text_sent_at) / 1_000_000
+                            (received_at - session.first_text_sent_at) / 1_000_000
                         )
-                    session.received_audio = True
-                    await self.append_to_audio_context(context_id, frame)
+                    if session.last_audio_at is not None:
+                        session.max_packet_gap_ms = max(
+                            session.max_packet_gap_ms,
+                            (received_at - session.last_audio_at) / 1_000_000,
+                        )
+                    else:
+                        first_audio_at = received_at
+                    session.last_audio_at = received_at
+                    session.audio_bytes += len(payload)
+                    if buffering:
+                        buffered.append(frame)
+                        if session.audio_bytes >= session.startup_buffer_bytes:
+                            await release_buffer("threshold")
+                    else:
+                        await self.append_to_audio_context(context_id, frame)
         except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
             if self._sessions.get(context_id) is session:
+                self._log_synthesis_end(context_id, session, exc)
                 await self.push_error(
                     error_msg=f"Volcengine TTS receive failed: {type(exc).__name__}"
                 )
@@ -160,6 +220,44 @@ class VolcengineTTSService(TTSService):
                 self._sessions.pop(context_id)
                 await self.remove_audio_context(context_id)
             await session.socket.close()
+
+    def _log_synthesis_end(
+        self, context_id: str, session: _Synthesis, failure: Exception | None = None
+    ):
+        """Record delivery and close details while the synthesis connection is still available."""
+        sent = received = initiator = None
+        if isinstance(failure, ConnectionClosed):
+            sent, received = failure.sent, failure.rcvd
+            if received is not None and (sent is None or failure.rcvd_then_sent):
+                initiator = "peer"
+            elif sent is not None:
+                initiator = "local"
+            else:
+                initiator = "unknown"
+
+        last_audio_ms = (
+            round((monotonic_ns() - session.last_audio_at) / 1_000_000)
+            if session.last_audio_at is not None
+            else None
+        )
+        logger.log(
+            "WARNING" if failure else "INFO",
+            "volcengine_tts context={} event=synthesis_end completed={} error={} "
+            "elapsed_ms={} last_audio_age_ms={} audio_ms={} max_packet_gap_ms={} close_initiator={} "
+            "sent_code={} sent_reason={!r} received_code={} received_reason={!r}",
+            context_id,
+            failure is None,
+            type(failure).__name__ if failure else None,
+            round((monotonic_ns() - session.opened_at) / 1_000_000),
+            last_audio_ms,
+            round(session.audio_bytes * 1000 / (2 * self.sample_rate)),
+            round(session.max_packet_gap_ms),
+            initiator,
+            sent.code if sent else None,
+            sent.reason if sent else None,
+            received.code if received else None,
+            received.reason if received else None,
+        )
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
         """Submit text to the synthesis session for this reply."""

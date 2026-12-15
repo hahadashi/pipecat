@@ -25,9 +25,13 @@ from dotenv import load_dotenv
 from loguru import logger
 from mcp import StdioServerParameters
 from mcp.client.session_group import StreamableHttpParameters
+from mcp.types import TextContent
 from volcengine_investigations import (
+    INVESTIGATION_REPORT_TEXT_TYPE,
     InvestigationAggregator,
     InvestigationManager,
+    InvestigationToolCache,
+    InvestigationTTS,
     InvestigationUserAggregator,
 )
 
@@ -36,14 +40,17 @@ from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
 from pipecat.audio.vad.silero import SileroVADAnalyzer
 from pipecat.frames.frames import (
+    AggregatedTextFrame,
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
+    Frame,
     InterruptionFrame,
     LLMContextFrame,
     LLMTextFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
     TTSSpeakFrame,
+    TTSTextFrame,
     UserStoppedSpeakingFrame,
     VADUserStartedSpeakingFrame,
     VADUserStoppedSpeakingFrame,
@@ -68,7 +75,11 @@ from pipecat.services.llm_service import FunctionCallParams
 from pipecat.services.mcp_service import MCPClient
 from pipecat.services.openai.llm import OpenAILLMService
 from pipecat.services.volcengine.stt import VolcengineSTTService
-from pipecat.services.volcengine.tts import LOCAL_PLAYOUT_INTERRUPTED, VolcengineTTSService
+from pipecat.services.volcengine.tts import (
+    LOCAL_PLAYOUT_INTERRUPTED,
+    STARTUP_BUFFERED_AUDIO,
+    VolcengineTTSService,
+)
 from pipecat.transports.base_transport import BaseTransport
 from pipecat.transports.smallwebrtc.transport import SmallWebRTCOutputTransport
 from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
@@ -167,10 +178,24 @@ class VoiceTimingObserver(BaseObserver):
         elif isinstance(frame, LLMTextFrame) and frame.text.strip() and self._first_text is None:
             self._first_text = now
             self._log("llm_first_text", now, self._llm_request)
+        elif (
+            isinstance(frame, AggregatedTextFrame)
+            and not isinstance(frame, TTSTextFrame)
+            and frame.text_type == INVESTIGATION_REPORT_TEXT_TYPE
+        ):
+            self._llm_request = self._reply_speech_end = None
+            self._first_text = now
+            self._first_audio = self._tts_first_audio_ms = None
+            self._log("report_text_to_tts", now)
         elif isinstance(frame, TTSAudioRawFrame) and self._first_audio is None:
             self._first_audio = now
             self._tts_first_audio_ms = frame.metadata.get("volcengine_tts_first_audio_ms")
-            self._log("tts_first_audio", now, self._first_text)
+            event = (
+                "tts_buffered_audio_released"
+                if frame.metadata.get(STARTUP_BUFFERED_AUDIO)
+                else "tts_first_audio"
+            )
+            self._log(event, now, self._first_text)
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._log("playout_start", now, self._first_audio)
             speech_end, self._reply_speech_end = self._reply_speech_end, None
@@ -225,14 +250,16 @@ async def run_bot(
             "调用 delegate 时，开始调查用 operation=start，改查目标用 replace，"
             "取消调查或用户不想听其结果时用 cancel。"
             "start 和 replace 的 request 都写明完整调查目标、GitHub 仓库和用户最新要求。"
-            "以工具返回状态为准，简短确认。收到调查结果时忠实汇报一次。"
+            "先调用 delegate，工具调用前不要播报确认或进度。以工具返回状态为准。"
+            "成功提交或改查时只说一句简短确认，例如「好，我去查一下」。"
+            "无需复述任务或承诺汇报细节。收到调查结果时忠实汇报一次。"
             "时间、网页搜索和单次 GitHub 查询直接使用前台已有工具。"
             "用户问别的事情时正常回答，保留后台调查。"
         )
 
     voice_key = os.environ["VOLCENGINE_VOICE_API_KEY"]
     stt = VolcengineSTTService(api_key=voice_key)
-    tts = VolcengineTTSService(api_key=voice_key, speaker=os.environ["VOLCENGINE_TTS_SPEAKER"])
+    speaker = os.environ["VOLCENGINE_TTS_SPEAKER"]
     llm = OpenAILLMService(
         api_key=os.environ["ARK_API_KEY"],
         base_url=ARK_URL,
@@ -264,7 +291,7 @@ async def run_bot(
             timeout_secs=30,
         )
 
-    def create_backend() -> BackendLLMWorker:
+    def create_backend(task_id: str) -> BackendLLMWorker:
         assert backend_tools is not None
         return BackendLLMWorker(
             llm=OpenAILLMService(
@@ -275,15 +302,29 @@ async def run_bot(
                     model=ARK_MODEL,
                     system_instruction=(
                         "你是后台 GitHub 只读调查助手。默认仓库是 hahadashi/pipecat。"
-                        "调查最近代码改动时，先列出最多六条提交，再使用返回的 SHA 读取相关提交的改动。"
-                        "用实际读到的文件、改动或提交标题支持结论。"
-                        "补充查询超时或失败时，优先基于已拿到的证据汇报，简短说明未能核实的部分。"
-                        "进度只写内部备注。调查完成或失败时才输出给用户的简短中文结论。"
+                        "调查一项代码改动时，读取候选提交要直接用 get_commit(detail=full_patch)，"
+                        "首次不指定 perPage，避免先读统计或只取少量文件再查一次。"
+                        "如果请求指定了提交 SHA，第一步只查这一条，等结果回来后再决定是否列提交历史。"
+                        "若 SHA 是历史截止点，只有该提交与问题相关时才把它作为答案，否则沿它向前查。"
+                        "没有明确 SHA 时，先列出最多六条提交，从最可能相关的一条开始读 diff。"
+                        "每次拿到结果先判断能否回答原问题。对于一项代码改动，确认相关提交、读到对应 "
+                        "diff、能说明关键改动如何产生用户问到的行为，就立即结束工具调用。"
+                        "在最终结论中给出对应的 SHA、文件或函数，以及实际改动。"
+                        "只有影响答案的关键证据缺失或相互矛盾时才继续查，且仅查询缺失的部分。"
+                        "例如 diff 已说明行为时，不再读取整份文件、测试或另一条提交来重复确认。"
+                        "用户明确要求比较多个提交或核实其他部分时，仍按要求覆盖这些范围。"
+                        "补充查询超时或失败时，如果已有证据能回答一部分，直接总结该部分并指出未核实之处。"
+                        "没有可靠证据时说明原因。进度只写内部备注。最终回复用 >> 开头，"
+                        "直接写给语音用户听的中文口语，默认两到三句，保留关键依据。"
+                        "第一句直接回答核心问题，包含已核实的提交 SHA，用中文句号结束。"
+                        "后续句子再解释文件、函数和细节。"
+                        "不用 Markdown 或代码块。写出结论后结束工具调用。"
                     ),
                     extra={"extra_body": {"thinking": {"type": "disabled"}}},
                 ),
             ),
             context=LLMContext(tools=backend_tools),
+            app_resources=InvestigationToolCache(task_id),
         )
 
     context = LLMContext(tools=tools)
@@ -298,12 +339,24 @@ async def run_bot(
         def is_current(version: int) -> bool:
             return investigation is not None and investigation.is_current(version)
 
-        assistant_aggregator = InvestigationAggregator(context, is_current)
+        async def queue_investigation_speech(frame: Frame):
+            await tts.queue_frame(frame)
+
+        assistant_aggregator = InvestigationAggregator(
+            context, is_current, queue_investigation_speech
+        )
+        tts = InvestigationTTS(assistant_aggregator, api_key=voice_key, speaker=speaker)
         user_aggregator = InvestigationUserAggregator(context, user_params, assistant_aggregator)
         llm.add_event_handler("on_before_push_frame", assistant_aggregator.observe_llm_output)
-        investigation = InvestigationManager(llm, assistant_aggregator, create_backend)
+        investigation = InvestigationManager(
+            llm,
+            assistant_aggregator,
+            create_backend,
+            stream_reports=os.getenv("VOLCENGINE_STREAM_INVESTIGATION_REPORT", "1") == "1",
+        )
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
     else:
+        tts = VolcengineTTSService(api_key=voice_key, speaker=speaker)
         user_aggregator = LLMUserAggregator(context, params=user_params)
         assistant_aggregator = LLMAssistantAggregator(context, _realtime_service_mode=False)
 
@@ -380,6 +433,31 @@ def managed_mcp_tool(tool: FunctionSchema) -> FunctionSchema:
     return FunctionSchema(tool.name, tool.description, tool.properties, tool.required, call_tool)
 
 
+class InvestigationMCPClient(MCPClient):
+    """Expose an investigation handler that can distinguish success from MCP errors."""
+
+    async def call_for_investigation(self, params: FunctionCallParams) -> None:
+        """Return the usual MCP text and reuse complete successful results within the worker."""
+        name, arguments = params.function_name, params.arguments
+        cache: InvestigationToolCache = params.app_resources
+
+        async def fetch() -> tuple[str, bool]:
+            results, error = await self._run_tool(name, arguments)
+            text = self._results_text(name, results)
+            response = self._tool_output(name, text, error)
+            reusable = (
+                error is None
+                and results is not None
+                and not getattr(results, "is_error", getattr(results, "isError", True))
+                and bool(text.strip())
+                # A text receipt can accompany an embedded file that the model cannot see.
+                and all(isinstance(content, TextContent) for content in results.content)
+            )
+            return response, reusable
+
+        await params.result_callback(await cache.call(name, arguments, fetch))
+
+
 @asynccontextmanager
 async def load_tools():
     clock = StdioServerParameters(
@@ -421,7 +499,7 @@ async def load_tools():
         backend_tools = None
         github_token = os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN")
         if github_token:
-            github = MCPClient(
+            github = InvestigationMCPClient(
                 server_params=StreamableHttpParameters(
                     url="https://api.githubcopilot.com/mcp/",
                     headers={
@@ -452,14 +530,21 @@ async def load_tools():
                         if tool.name in GITHUB_BACKEND_TOOLS
                     ]
                     if {tool.name for tool in research_tools} == set(GITHUB_BACKEND_TOOLS):
-                        backend_tools = ToolsSchema(standard_tools=research_tools)
+                        backend_tools = ToolsSchema(
+                            standard_tools=[
+                                FunctionSchema(
+                                    tool.name,
+                                    tool.description,
+                                    tool.properties,
+                                    tool.required,
+                                    github.call_for_investigation,
+                                )
+                                for tool in research_tools
+                            ]
+                        )
         if enable_backend and backend_tools is None:
             logger.warning("Backend Agent is unavailable because its GitHub tools did not load.")
         tools = ToolsSchema(standard_tools=[managed_mcp_tool(t) for t in tools.standard_tools])
-        if backend_tools is not None:
-            backend_tools = ToolsSchema(
-                standard_tools=[managed_mcp_tool(t) for t in backend_tools.standard_tools]
-            )
         yield tools, backend_tools
 
 

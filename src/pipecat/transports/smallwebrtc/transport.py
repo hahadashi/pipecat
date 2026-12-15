@@ -123,6 +123,7 @@ class RawAudioTrack(AudioStreamTrack):
         self._start = time.time()
         self._chunk_queue: deque[tuple[bytes, asyncio.Future[bool] | None, bool]] = deque()
         self._tts_audio_started = False
+        self._tts_gap_started_at: float | None = None
 
     def add_audio_bytes(self, audio_bytes: bytes, *, interruptible_tts: bool = False):
         """Add audio bytes to the buffer for transmission.
@@ -153,6 +154,7 @@ class RawAudioTrack(AudioStreamTrack):
     def finish_tts_playback(self):
         """Clear the started state at the end of the audio currently playing."""
         self._tts_audio_started = False
+        self._tts_gap_started_at = None
 
     def discard_started_tts(self) -> bool:
         """Drop unsent TTS chunks only after the track has yielded the first one."""
@@ -190,12 +192,23 @@ class RawAudioTrack(AudioStreamTrack):
             if wait > 0:
                 await asyncio.sleep(wait)
 
+        if not self._chunk_queue and self._tts_audio_started and self._tts_gap_started_at is None:
+            self._tts_gap_started_at = time.monotonic()
         while not self._chunk_queue and not self._auto_silence:
             await asyncio.sleep(0.005)
         if self._chunk_queue:
             chunk, future, interruptible_tts = self._chunk_queue.popleft()
             if interruptible_tts:
+                if self._tts_gap_started_at is not None:
+                    gap_ms = round((time.monotonic() - self._tts_gap_started_at) * 1000)
+                    if gap_ms >= 50:
+                        logger.info(
+                            "smallwebrtc_audio track={} event=tts_playout_underrun gap_ms={}",
+                            self.id,
+                            gap_ms,
+                        )
                 self._tts_audio_started = True
+            self._tts_gap_started_at = None
             if future and not future.done():
                 future.set_result(True)
         else:

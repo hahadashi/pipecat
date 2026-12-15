@@ -175,6 +175,10 @@ function receive({type, data}) {
       pending = null;
     }
   } else if (type === "bot-output" && data?.text && data.spoken_status === "new") {
+    if (data.output_type === "investigation-report") {
+      assistant = null;
+      awaitingAssistantTurn = false;
+    }
     assistant ??= addMessage("助手");
     assistant.textContent += data.text;
   }

@@ -9,6 +9,7 @@
 import argparse
 import asyncio
 import json
+import re
 import subprocess
 from collections import Counter
 from datetime import UTC, datetime
@@ -50,22 +51,86 @@ def summarize(events, expected_commit):
     )
     calls = [entry for entry in events if entry["event"] == "tool_called"]
     unique_calls = {(entry["tool"], entry["key"]) for entry in calls}
+    ready_event = next((entry for entry in events if entry["event"] == "ready"), {})
+    delivered_event = next((entry for entry in events if entry["event"] == "delivered"), {})
+    cited_commits = ready_event.get("cited_patch_commits")
+    reuse_enabled = time_of("tool_dedup_enabled") is not None
     return {
         "task_id": events[0]["task_id"] if events else None,
-        "outcome": next((entry["outcome"] for entry in events if entry["event"] == "ready"), None),
+        "outcome": ready_event.get("outcome"),
         "delivery": next(
             (entry["event"] for entry in events if entry["event"] in {"delivered", "dropped"}), None
         ),
+        "delivery_mode": delivered_event.get("mode"),
         "tool_calls": len(calls),
+        "tool_calls_after_expected_patch": (
+            sum(entry["time_ns"] > patch for entry in calls) if patch is not None else None
+        ),
         "tool_calls_by_name": dict(Counter(entry["tool"] for entry in calls)),
         "repeated_calls": len(calls) - len(unique_calls),
+        "mcp_calls": (
+            sum(entry["event"] == "mcp_call_started" for entry in events) if reuse_enabled else None
+        ),
+        "tool_reuses": (
+            sum(entry["event"] == "tool_reused" for entry in events) if reuse_enabled else None
+        ),
         "cancelled_tools": sum(entry["event"] == "tool_cancelled" for entry in events),
         "first_expected_patch_ms": elapsed(started, patch),
+        "expected_patch_cited": (
+            any(expected_commit.startswith(commit) for commit in cited_commits)
+            if cited_commits is not None
+            else None
+        ),
         "first_candidate_output_ms": elapsed(started, time_of("candidate_output")),
+        "first_report_sentence_ms": elapsed(started, time_of("first_report_sentence_ready")),
         "result_ready_ms": elapsed(started, ready),
         "expected_patch_to_ready_ms": elapsed(patch, ready),
         "ready_to_delivery_ms": elapsed(ready, time_of("delivered")),
         "was_held": time_of("held") is not None,
+    }
+
+
+def playout_summary(log_path, offset):
+    """Measure confirmation and report playout in the dedicated server log."""
+    confirmation_end = report_start = report_end = None
+    synthesis_completed = None
+    report_pending = False
+    gaps = []
+    with log_path.open("rb") as log:
+        log.seek(offset)
+        for raw_line in log:
+            line = raw_line.decode(errors="replace")
+            if "event=accepted operation=" in line:
+                confirmation_end = None
+            elif "event=report_text_to_tts " in line:
+                report_pending = True
+            elif "voice_timing " in line and "event=playout_start " in line and report_pending:
+                report_start = datetime.fromisoformat(line[:23])
+            elif "voice_timing " in line and "event=playout_stop " in line:
+                if report_start is not None:
+                    report_end = datetime.fromisoformat(line[:23])
+                    break
+                confirmation_end = datetime.fromisoformat(line[:23])
+            elif report_pending and "event=synthesis_end " in line:
+                synthesis_completed = "completed=True" in line
+            elif report_start is not None and (
+                gap := re.search(r"event=tts_playout_underrun gap_ms=(\d+)", line)
+            ):
+                gaps.append(int(gap[1]))
+    return {
+        "confirmation_to_report_ms": (
+            round((report_start - confirmation_end).total_seconds() * 1000)
+            if confirmation_end is not None and report_start is not None
+            else None
+        ),
+        "report_playout_ms": (
+            round((report_end - report_start).total_seconds() * 1000)
+            if report_end is not None
+            else None
+        ),
+        "report_queue_gaps": len(gaps) if report_start is not None else None,
+        "report_queue_gap_ms": sum(gaps) if report_start is not None else None,
+        "report_synthesis_completed": synthesis_completed,
     }
 
 
@@ -90,7 +155,9 @@ async def follow_run(log_path, events):
                 task_id = entry["task_id"]
             if entry["task_id"] == task_id:
                 events.append(entry)
-                if entry["event"] in {"delivered", "dropped"}:
+                if entry["event"] == "dropped":
+                    return
+                if {"ready", "delivered"} <= {event["event"] for event in events}:
                     return
 
 
@@ -100,6 +167,8 @@ async def run_once(offer_url, log_path, events):
     sink = MediaBlackhole()
     channel = peer.createDataChannel("data")
     ready = asyncio.Event()
+    prepared_report_played = asyncio.Event()
+    prepared_report_seen = False
 
     def send(message_type, data):
         channel.send(
@@ -112,12 +181,22 @@ async def run_once(offer_url, log_path, events):
 
     @channel.on("message")
     def on_message(message):
+        nonlocal prepared_report_seen
         try:
-            data = json.loads(message)
+            event = json.loads(message)
         except ValueError:
             return
-        if isinstance(data, dict) and data.get("type") == "bot-ready":
+        if not isinstance(event, dict):
+            return
+        event_type = event.get("type")
+        if event_type == "bot-ready":
             ready.set()
+        elif event_type == "bot-output":
+            data = event.get("data") or {}
+            if data.get("output_type") == "investigation-report" and data.get("text"):
+                prepared_report_seen = True
+        elif event_type == "bot-stopped-speaking" and prepared_report_seen:
+            prepared_report_played.set()
 
     @peer.on("track")
     async def on_track(track):
@@ -138,6 +217,9 @@ async def run_once(offer_url, log_path, events):
             await ready.wait()
         send("send-text", {"content": PROMPT})
         await asyncio.wait_for(watcher, timeout=125)
+        delivered = next((entry for entry in events if entry["event"] == "delivered"), {})
+        if delivered.get("mode") in {"prepared_text", "prepared_stream"}:
+            await asyncio.wait_for(prepared_report_played.wait(), timeout=125)
     finally:
         if not watcher.done():
             watcher.cancel()
@@ -168,6 +250,7 @@ async def run_batch(args, output, git_revision, working_tree_dirty):
     failures = 0
     with output.open("w", encoding="utf-8") as report:
         for index in range(1, args.runs + 1):
+            log_offset = args.log.stat().st_size
             events = []
             error = None
             try:
@@ -184,8 +267,14 @@ async def run_batch(args, output, git_revision, working_tree_dirty):
                 "cutoff_commit": PINNED_COMMIT,
                 "error": error,
                 **summarize(events, PINNED_COMMIT),
+                **playout_summary(args.log, log_offset),
             }
-            if error or row["outcome"] != "answer" or row["first_expected_patch_ms"] is None:
+            if (
+                error
+                or row["outcome"] != "answer"
+                or row["first_expected_patch_ms"] is None
+                or row["expected_patch_cited"] is False
+            ):
                 failures += 1
             line = json.dumps(row)
             print(line, file=report, flush=True)

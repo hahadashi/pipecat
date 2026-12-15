@@ -35,9 +35,10 @@ And the `MediaStreamError` handling in
 import asyncio
 import fractions
 import json
+import time
 import unittest
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, MagicMock
+from unittest.mock import AsyncMock, MagicMock, patch
 
 import numpy as np
 import pytest
@@ -534,6 +535,28 @@ class TestDroppedOutputTrack(unittest.IsolatedAsyncioTestCase):
 
 
 class TestStartedTTSInterruption(unittest.IsolatedAsyncioTestCase):
+    async def test_report_playout_underrun_when_speech_resumes(self):
+        track = RawAudioTrack(16000)
+        pcm = b"\x01\x00" * 160
+        clock = SimpleNamespace(time=time.time, monotonic=MagicMock(side_effect=[10.0, 10.075]))
+        try:
+            with (
+                patch("pipecat.transports.smallwebrtc.transport.time", clock),
+                patch("pipecat.transports.smallwebrtc.transport.logger") as logger,
+            ):
+                track.add_audio_bytes(pcm, interruptible_tts=True)
+                await track.recv()
+                await track.recv()
+                logger.info.assert_not_called()
+                track.add_audio_bytes(pcm, interruptible_tts=True)
+                await track.recv()
+                assert logger.info.call_args.args[0].endswith(
+                    "event=tts_playout_underrun gap_ms={}"
+                )
+                assert logger.info.call_args.args[-1] == 75
+        finally:
+            track.stop()
+
     async def test_audio_waiting_for_its_first_frame_is_left_to_normal_interruption(self):
         track = RawAudioTrack(16_000)
         audio = track.add_audio_bytes(b"\x01\x00" * 320, interruptible_tts=True)
