@@ -1,0 +1,344 @@
+#
+# Copyright (c) 2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Regression cases for Voice Studio follow-up selection."""
+
+import asyncio
+import json
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, patch
+
+import pytest
+
+from examples.voice.volcengine_github_research import GITHUB_RESEARCH
+from examples.voice.volcengine_investigations import (
+    InvestigationAggregator,
+    InvestigationManager,
+    InvestigationUserAggregator,
+)
+from pipecat.frames.frames import FunctionCallResultFrame, LLMMessagesAppendFrame
+from pipecat.processors.aggregators.llm_context import LLMContext
+from pipecat.processors.aggregators.llm_response_universal import (
+    LLMAssistantAggregator,
+    LLMUserAggregator,
+    LLMUserAggregatorParams,
+)
+from pipecat.processors.frame_processor import FrameDirection
+
+A = "6a8875a4870c973e24347d473ca52548df917d01"
+B = "78588c0ebb110eb5aec59cf784f92efd5b120154"
+LIST = "第一笔 6a8875a，环境变量整理。第二笔 78588c0，Brave MCP 优化。"
+ROWS = [
+    {"sha": sha, "commit": {"message": title}}
+    for sha, title in [(A, "环境变量整理"), (B, "Brave MCP 优化"), ("d" * 40, "其他提交")]
+]
+
+
+class Call:
+    def __init__(self):
+        context = LLMContext()
+        self.out = InvestigationAggregator(
+            context, lambda version: self.manager.is_current(version)
+        )
+        self.user = InvestigationUserAggregator(context, LLMUserAggregatorParams(), self.out)
+        self.worker = SimpleNamespace(definition=GITHUB_RESEARCH, run=AsyncMock())
+        self.frontend = SimpleNamespace(
+            create_task=lambda coro, name: asyncio.create_task(coro), cancel_task=AsyncMock()
+        )
+        self.manager = InvestigationManager(
+            self.frontend, self.out, {"github_research": self.worker}
+        )
+
+    async def say(self, text):
+        with patch.object(LLMUserAggregator, "push_context_frame", AsyncMock()):
+            await self.user._handle_llm_messages_append(
+                LLMMessagesAppendFrame(messages=[{"role": "user", "content": text}], run_llm=True)
+            )
+
+    async def introduce(self, text=LIST):
+        await self.say("列出最近两笔提交")
+        with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
+            await self.out.process_frame(
+                FunctionCallResultFrame(
+                    "list_commits",
+                    "list",
+                    {"owner": "hahadashi", "repo": "pipecat"},
+                    json.dumps(ROWS),
+                ),
+                FrameDirection.DOWNSTREAM,
+            )
+        with patch.object(
+            LLMAssistantAggregator, "_add_aggregation_to_context", AsyncMock(return_value=text)
+        ):
+            await self.out._add_aggregation_to_context()
+
+    async def delegate(
+        self, request="深入分析 hahadashi/pipecat 提交 " + A, operation="replace", **arguments
+    ):
+        receipt = AsyncMock()
+        await self.manager.delegate(
+            SimpleNamespace(
+                arguments=dict(request=request, operation=operation, **arguments),
+                result_callback=receipt,
+                tool_call_id="test",
+                pipeline_worker=None,
+            )
+        )
+        await asyncio.sleep(0)
+        return receipt.await_args.args[0]["status"]
+
+
+@pytest.mark.asyncio
+async def test_replay_unqualified_reference_never_accepts_guessed_sha():
+    call = Call()
+    await call.introduce()
+    await call.say("帮我深入分析一下那一笔。")
+    assert await call.delegate() == "clarification_required"
+    call.worker.run.assert_not_called()
+    assert call.manager._current is None
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "utterance,sha",
+    [
+        ("第一笔", A),
+        ("第一条", A),
+        ("前者", A),
+        ("后者", B),
+        ("第二笔", B),
+        ("MCP 那一笔", B),
+        ("环境变量那笔", A),
+        ("78588c0", B),
+    ],
+)
+async def test_clarify_then_confirm(utterance, sha):
+    call = Call()
+    await call.introduce()
+    await call.say("帮我深入分析一下那一笔。")
+    assert await call.delegate(selection_type="new_query") == "clarification_required"
+    await call.say(utterance)
+    assert (
+        await call.delegate(request="继续调查", target_ids=[sha[:7]], selection_evidence=utterance)
+        == "delegated"
+    )
+    assert sha in call.worker.run.await_args.args[1]
+    assert not call.manager.targets["github_research"].pending
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "utterance,request_text,extra",
+    [
+        ("分析那笔", "调查" + A, {"selection_type": "new_query"}),
+        ("分析第二笔", "调查" + A, {"target_ids": [B]}),
+        ("分析第二笔", "调查" + B, {"target_ids": [A]}),
+        ("分析第二笔", "调查" + B, {"selection_evidence": "第一笔"}),
+        ("分析第二笔", "调查 other/demo " + B, {}),
+        ("分析第三笔", "调查" + "d" * 40, {}),
+        ("对比这两笔", "调查" + A, {}),
+        ("分析那一笔", "调查" + B, {"selection_evidence": "那一笔"}),
+        ("分析第二笔", "调查" + B, {"target_ids": ["d" * 40]}),
+        ("分析第二笔", "调查" + B, {"target_ids": ["xyz"]}),
+    ],
+)
+async def test_invalid_reference_preserves_current_task(utterance, request_text, extra):
+    call = Call()
+    assert await call.delegate() == "delegated"
+    original = call.manager._current
+    await call.introduce()
+    await call.say(utterance)
+    assert await call.delegate(request=request_text, **extra) == "clarification_required"
+    assert call.manager._current is original
+    call.worker.run.assert_awaited_once()
+    call.frontend.cancel_task.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_single_visible_target_remains_after_clock_question():
+    call = Call()
+    await call.introduce("刚刚的改动是 78588c0。")
+    await call.say("现在几点了")
+    await call.say("深入分析一下刚才那笔")
+    assert await call.delegate(request="看看具体代码", selection_type="reference") == "delegated"
+    assert B in call.worker.run.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_order_comes_from_presented_commits_not_tool_order():
+    call = Call()
+    await call.introduce("第一笔 78588c0，第二笔 6a8875a。")
+    await call.say("分析第一笔")
+    assert await call.delegate(request="调查" + B) == "delegated"
+    await call.say("对比这两笔")
+    assert (
+        await call.delegate(
+            request=f"比较 {B} 和 {A}", target_ids=[A, B], selection_type="multiple"
+        )
+        == "delegated"
+    )
+
+
+@pytest.mark.asyncio
+async def test_preserve_result_until_disambiguation_or_dismissal():
+    from examples.voice.volcengine_investigations import InvestigationResultFrame
+
+    call = Call()
+    assert await call.delegate() == "delegated"
+    await call.introduce()
+    await call.say("帮我分析那一笔")
+    call.out._waiting_for_reply = False
+    frame = InvestigationResultFrame(version=1, messages=[], origin_turn=0)
+    await call.out._handle_llm_messages_append(frame)
+    assert call.out._pending_result is frame
+    await call.say("上海几点了")
+    call.out._waiting_for_reply = False
+    await call.out._queue_pending_result()
+    assert call.out._pending_result is frame
+    await call.say("算了")
+    call.out._waiting_for_reply = False
+    with patch.object(call.out, "queue_frame", AsyncMock()) as queue:
+        await call.out._queue_pending_result()
+        queue.assert_awaited_once_with(frame)
+    assert call.manager.is_current(1)
+
+
+@pytest.mark.asyncio
+async def test_new_query_is_not_bound_to_old_candidates():
+    call = Call()
+    await call.introduce()
+    await call.say("请分析最近一次语音打断的代码改动")
+    assert (
+        await call.delegate(request="调查语音打断改动", selection_type="new_query") == "delegated"
+    )
+    assert A not in call.worker.run.await_args.args[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "text", ["打开那笔的细节看看。", "分析那一笔", "改查那一笔", "帮我深入分析一下那一笔。"]
+)
+async def test_bare_pointer_closes_tool_access_before_inference(text):
+    call = Call()
+    await call.introduce()
+    await call.say(text)
+    target = call.manager.targets["github_research"]
+    assert target.pending and target.ask_now
+    assert "只用一句话" in call.manager.routing_state()
+    await call.say("现在几点？")
+    assert target.pending and not target.ask_now
+    await call.say("第二笔")
+    assert target.pending and not target.ask_now
+    assert await call.delegate(request="深入分析第二笔", selection_evidence="第二笔") == "delegated"
+    assert B in call.worker.run.await_args.args[1]
+    assert not target.pending
+
+
+@pytest.mark.asyncio
+async def test_interrupted_worker_survives_guess_until_valid_replacement():
+    call = Call()
+    wait = asyncio.Event()
+
+    async def block(*a, **kw):
+        await wait.wait()
+
+    call.worker.run.side_effect = block
+    await call.delegate()
+    first = call.manager._current
+    try:
+        await call.introduce()
+        await call.say("帮我分析那一笔")
+        assert await call.delegate() == "clarification_required"
+        assert call.manager.is_current(1)
+        assert not first.task.done()
+        call.frontend.cancel_task.assert_not_called()
+        await call.say("第二笔")
+        call.worker.run.side_effect = None
+        assert await call.delegate(request="调查" + B) == "delegated"
+        call.frontend.cancel_task.assert_awaited_once_with(first.task)
+        assert call.manager.is_current(2)
+    finally:
+        wait.set()
+        await first.task
+
+
+@pytest.mark.asyncio
+async def test_pending_selection_is_session_local_and_cancel_clears_delivery_hold():
+    first = Call()
+    await first.introduce()
+    await first.say("分析那一笔")
+    other = Call()
+    assert not other.manager.targets["github_research"].candidates
+    assert await other.delegate() == "delegated"
+    await first.say("取消后台任务")
+    assert await first.delegate(operation="cancel") == "no_investigation"
+    assert not first.manager.targets["github_research"].pending
+
+
+@pytest.mark.asyncio
+async def test_title_only_presentation_uses_only_verified_matches():
+    call = Call()
+    await call.introduce("第一笔是环境变量整理，第二笔是 Brave MCP 优化。")
+    await call.say("深入分析那一笔")
+    assert await call.delegate() == "clarification_required"
+    assert len(call.manager.targets["github_research"].candidates) == 2
+
+
+@pytest.mark.asyncio
+async def test_reused_history_rebuilds_choices_without_another_list_call():
+    call = Call()
+    await call.introduce("MCP 那笔是 78588c0。")
+    await call.say("然后深入分析最近一次 MCP 优化")
+    assert await call.delegate(request="调查" + B) == "delegated"
+    await call.say("演出最近两笔提交。")
+    with patch.object(
+        LLMAssistantAggregator, "_add_aggregation_to_context", AsyncMock(return_value=LIST)
+    ):
+        await call.out._add_aggregation_to_context()
+    await call.say("帮我深入分析一下那一笔。")
+    assert await call.delegate() == "clarification_required"
+    assert call.manager.is_current(1)
+
+
+@pytest.mark.asyncio
+async def test_switch_repository_forgets_verified_ids():
+    call = Call()
+    await call.introduce()
+    await call.say("切换仓库到 other/demo")
+    target = call.manager.targets["github_research"]
+    target.observe_reply(LIST)
+    assert not target.candidates
+
+
+@pytest.mark.asyncio
+async def test_clarification_followed_by_replacement_discards_held_result():
+    from examples.voice.volcengine_investigations import InvestigationResultFrame
+
+    call = Call()
+    assert await call.delegate() == "delegated"
+    await call.introduce()
+    await call.say("深入分析那一笔")
+    frame = InvestigationResultFrame(version=1, messages=[], origin_turn=0)
+    await call.out._handle_llm_messages_append(frame)
+    assert call.out._pending_result is frame
+    await call.say("第二笔")
+    assert await call.delegate(request="核对" + B) == "delegated"
+    assert call.out._pending_result is None
+    assert call.manager.is_current(2)
+
+
+@pytest.mark.asyncio
+async def test_distinctive_followup_after_weather_question():
+    call = Call()
+    await call.introduce()
+    await call.say("最近深圳天气如何")
+    await call.say("帮我深入分析 MCP 那一笔")
+    assert await call.delegate(request="分析" + A) == "clarification_required"
+    await call.say("MCP 那一笔")
+    assert (
+        await call.delegate(request="分析" + B, selection_type="semantic", selection_evidence="MCP")
+        == "delegated"
+    )

@@ -130,3 +130,9 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 比较首句策略时，固定提示词、模型和开播缓冲，设置 `VOLCENGINE_STREAM_INVESTIGATION_REPORT=0` 等待全文，与默认值 `1` 对照。比较收尾策略时，固定 MCP 次数上限与总结时间，分别运行 `observe` 和 `enforce`。切换环境变量后重新启动专用实例。检查 `budget_would_block_calls`、`budget_blocked_calls`、`budget_summary_reason` 和 `budget_summary_to_ready_ms`，同时核对汇报与实际取得的证据。
 
 **判读边界**　`outcome=answer` 表示有后台文本，`delivery=delivered` 表示前台放行。即使 `error` 为空也要检查 `report_synthesis_completed`，并核对播放或中断事件。当前脚本只对直接汇报路径额外等待播报，前台重述路径可能缺少播放观测。缺失数据标为未验证。相关样本见[进度记录](PROGRESS.md#实测与复现记录)。
+
+## 前台路由回归
+
+在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 24 个固定样本调用真实方舟模型，可能产生费用，不执行模型提出的工具调用。
+
+[路由脚本](../../scripts/volcengine-routing-benchmark.py) 输出首轮选择和首个文本或工具增量的耗时。追问使用预设历史和模拟提交记录，检查是否携带目标以及能否通过委派校验。`clarification_gate` 表示目标校验要求澄清。问句匹配只能粗略判断澄清。结果不衡量实际调查质量、语音延迟或播报成功率。

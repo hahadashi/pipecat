@@ -171,6 +171,8 @@ class InvestigationToolCache:
         # Keep the fetch inside the tool's own timeout and cancellation scope.
         async with self._locks.setdefault(key, asyncio.Lock()):
             cached = key in self._results
+            if self._budget and not cached:
+                self._budget.policy.expect_tool_result(name, arguments)
             if self._budget and self._budget.tool_decision(name, arguments, cached=cached):
                 return "本次查询未执行，调查取证预算已用完。请用此前取得的证据总结。"
             if cached:
@@ -189,10 +191,10 @@ class InvestigationToolCache:
                     return "查询在取证窗口内未返回。请用此前取得的证据总结并说明缺失项。"
             else:
                 result, reusable = await fetch()
+            if self._budget:
+                self._budget.policy.observe_tool_result(name, arguments, result)
             if reusable:
                 self._results[key] = result
-                if self._budget:
-                    self._budget.policy.observe_tool_result(name, arguments, result)
             return result
 
 
@@ -284,6 +286,7 @@ class InvestigationHarness:
         if not is_current():
             return
         policy = self.definition.create_evidence_policy()
+        policy.begin_request(request)
         budget = InvestigationBudget(task_id, self._budget_settings, policy)
         backend = self._create_backend(InvestigationToolCache(task_id, budget), self.definition)
         calls: dict[str, BackendToolCall] = {}
@@ -318,6 +321,7 @@ class InvestigationHarness:
                 sentences = draft.feed(frame.text)
                 if not sentences:
                     return
+                sentences = [policy.review_text(part, final=False) for part in sentences]
                 if report is None:
                     sentence = sentences[0]
                     if not policy.can_stream_first_sentence(sentence):
@@ -345,7 +349,7 @@ class InvestigationHarness:
             if report is None or report.finished:
                 return report is not None and report.accepted
             if complete and report.accepted and (remaining := draft.remaining_text()):
-                report.sentences.append(remaining)
+                report.sentences.append(policy.review_text(remaining, final=False))
             elif failed and report.accepted:
                 report.sentences.append("其余细节这次没能完整汇报。")
             report.finished = True
@@ -398,6 +402,8 @@ class InvestigationHarness:
                     elif isinstance(event, BackendError):
                         break
                     elif isinstance(event, BackendIdle):
+                        if result:
+                            result = policy.review_text(result, final=True)
                         log_benchmark_event(
                             task_id,
                             "ready",

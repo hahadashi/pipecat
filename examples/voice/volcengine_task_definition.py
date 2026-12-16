@@ -6,13 +6,30 @@
 
 """Task configuration and per-run evidence hooks for background investigations."""
 
-from collections.abc import Callable, Mapping
+from collections.abc import Callable, Iterable, Mapping
 from dataclasses import dataclass
 from typing import Any
+
+from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+
+if __package__:
+    from .volcengine_target_context import TargetContext
+else:
+    from volcengine_target_context import TargetContext
 
 
 class EvidencePolicy:
     """Default to waiting for the complete answer and logging no tool arguments."""
+
+    def begin_request(self, request: str) -> None:
+        """Record explicit evidence requirements before any tool runs."""
+
+    def expect_tool_result(self, name: str, arguments: Mapping[str, Any]) -> None:
+        """Track requested evidence even when a query is cancelled or budget-blocked."""
+
+    def review_text(self, text: str, *, final: bool) -> str:
+        """Bound a streamed sentence or complete report to available evidence."""
+        return text
 
     def observe_tool_result(
         self, name: str, arguments: Mapping[str, Any], result: Any
@@ -50,4 +67,96 @@ class TaskDefinition:
     request_description: str
     system_prompt: str
     tool_names: tuple[str, ...]
+    source: str = ""
+    routing_instruction: str = ""
+    create_target_context: Callable[[], TargetContext] | None = None
     create_evidence_policy: Callable[[], EvidencePolicy] = EvidencePolicy
+
+
+@dataclass(frozen=True)
+class RegisteredTask:
+    """A task and its own allowlist of handlers from one discovered source."""
+
+    definition: TaskDefinition
+    tools: tuple[FunctionSchema, ...]
+
+
+def register_tasks(
+    definitions: Iterable[TaskDefinition],
+    sources: Mapping[str, Iterable[FunctionSchema]],
+    *,
+    enabled: bool,
+) -> dict[str, RegisteredTask]:
+    """Bind complete tool sets independently. Never substitute a same-named tool from another source."""
+    if not enabled:
+        return {}
+    available = {}
+    for source, tools in sources.items():
+        handlers = {}
+        for tool in tools:
+            if tool.name in handlers:
+                raise ValueError(f"Duplicate tool in {source}: {tool.name}")
+            if tool.handler is not None:
+                handlers[tool.name] = tool
+        available[source] = handlers
+    tasks = {}
+    for definition in definitions:
+        handlers = available.get(definition.source, {})
+        if not all(name in handlers for name in definition.tool_names):
+            continue
+        if definition.name in tasks:
+            raise ValueError(f"Duplicate task: {definition.name}")
+        tasks[definition.name] = RegisteredTask(
+            definition, tuple(handlers[name] for name in definition.tool_names)
+        )
+    return tasks
+
+
+def delegation_tool(tasks, handler) -> FunctionSchema:
+    """Expose only registered tasks. Cancelling the sole active task needs no type."""
+    definitions = [task.definition for task in tasks.values()]
+    if not definitions:
+        raise ValueError("No available investigation tasks")
+    selection = {}
+    if any(d.create_target_context for d in definitions):
+        selection = {
+            "selection_type": {
+                "type": "string",
+                "enum": ["new_query", "explicit", "reference", "semantic", "multiple"],
+                "description": "新查询、明确指定、引用、语义选择或多目标。",
+            },
+            "target_ids": {
+                "type": "array",
+                "items": {"type": "string"},
+                "description": "引用已展示目标时传入对应 ID 列表。",
+            },
+            "selection_evidence": {
+                "type": "string",
+                "description": "逐字引用本轮用户选择目标的原话，不要改写或猜测。新查询省略。",
+            },
+        }
+    return FunctionSchema(
+        name="delegate",
+        description=" ".join(d.description for d in definitions),
+        properties={
+            **selection,
+            "operation": {
+                "type": "string",
+                "enum": ["start", "replace", "cancel"],
+                "description": "开始新调查、替换旧调查、或取消当前调查。",
+            },
+            "task_type": {
+                "type": "string",
+                "enum": list(tasks),
+                "description": "开始或替换时选择任务类型。取消时省略。",
+            },
+            "request": {
+                "type": "string",
+                "description": definitions[0].request_description
+                if len(tasks) == 1
+                else " ".join(f"{d.name}：{d.request_description}" for d in definitions),
+            },
+        },
+        required=["operation"],
+        handler=handler,
+    )

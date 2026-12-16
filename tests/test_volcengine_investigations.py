@@ -378,7 +378,7 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
                     create_task=lambda coroutine, name: asyncio.create_task(coroutine, name=name)
                 )
                 manager = InvestigationManager(
-                    frontend, aggregator, SimpleNamespace(run=AsyncMock())
+                    frontend, aggregator, {"github_research": SimpleNamespace(run=AsyncMock())}
                 )
                 callback = AsyncMock()
                 await aggregator.observe_llm_output(None, LLMFullResponseStartFrame())
@@ -416,7 +416,9 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
             create_task=lambda coroutine, name: asyncio.create_task(coroutine, name=name),
             cancel_task=AsyncMock(),
         )
-        manager = InvestigationManager(frontend, aggregator, SimpleNamespace(run=AsyncMock()))
+        manager = InvestigationManager(
+            frontend, aggregator, {"github_research": SimpleNamespace(run=AsyncMock())}
+        )
 
         async def delegate(action, request=""):
             reply = AsyncMock()
@@ -863,7 +865,10 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
             with self.subTest(cited=cited, enabled=enabled):
                 await self.check_report_path(cited=cited, enabled=enabled)
 
-    async def check_report_path(self, *, cited, enabled):
+    async def test_missing_body_blocks_stream_and_limits_both_delivery_paths(self):
+        await self.check_report_path(cited=True, enabled=True, missing_body=True)
+
+    async def check_report_path(self, *, cited, enabled, missing_body=False):
         backend = SimpleNamespace(
             llm=SimpleNamespace(add_event_handler=Mock()), name="test", cancel=AsyncMock()
         )
@@ -872,12 +877,18 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
         manager = InvestigationManager(
             SimpleNamespace(push_frame=AsyncMock()),
             aggregator,
-            InvestigationHarness(create_backend, GITHUB_RESEARCH, stream_reports=enabled),
+            {
+                "github_research": InvestigationHarness(
+                    create_backend, GITHUB_RESEARCH, stream_reports=enabled
+                )
+            },
         )
-        investigation = manager._current = Investigation(1, task_id="test", origin_turn=2)
+        investigation = manager._current = Investigation(
+            1, task_type="github_research", task_id="test", origin_turn=2
+        )
         commit = "29b8c7e" + "a" * 33
         first = f"改动来自 {'29b8c7e' if cited else 'deadbee'}，它清理了待播音频。"
-        tail = "额外细节没有句号"
+        tail = "已核实完整源码。" if missing_body else "额外细节没有句号"
 
         async def events():
             yield BackendToolCall(
@@ -890,7 +901,7 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
             push = backend.llm.add_event_handler.call_args.args[1]
             await push(backend.llm, LLMFullResponseStartFrame())
             await push(backend.llm, LLMTextFrame(f">> {first}"))
-            if cited and enabled:
+            if cited and enabled and not missing_body:
                 aggregator.queue_frame.assert_awaited_once()
                 report = aggregator.queue_frame.await_args.args[0]
                 self.assertEqual(report.spoken_text, first)
@@ -910,19 +921,29 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
         with patch(
             "examples.voice.volcengine_investigation_harness._BackendSession", return_value=session
         ):
-            await manager._run(SimpleNamespace(add_workers=AsyncMock()), investigation, "查提交")
+            await manager._run(
+                SimpleNamespace(add_workers=AsyncMock()),
+                investigation,
+                "核实文件全文" if missing_body else "查提交",
+            )
 
         self.assertIsInstance(create_backend.call_args.args[0], InvestigationToolCache)
         backend.cancel.assert_awaited_once_with(reason="investigation finished")
         aggregator.queue_frame.assert_awaited_once()
         result = aggregator.queue_frame.await_args.args[0]
-        if cited and enabled:
+        if cited and enabled and not missing_body:
             aggregator.update_speech.assert_awaited_once_with(result)
             self.assertTrue(result.speech.finished)
             self.assertEqual(list(result.speech.sentences), [first, tail])
         else:
             self.assertIsNone(result.speech)
-            self.assertEqual(result.spoken_text, first + tail)
+            if missing_body:
+                for text in (result.spoken_text, result.messages[0]["content"]):
+                    self.assertIn(first, text)
+                    self.assertIn("没能核实", text)
+                    self.assertNotIn(tail, text)
+            else:
+                self.assertEqual(result.spoken_text, first + tail)
 
 
 class TestInvestigationHarnessLifecycle(IsolatedAsyncioTestCase):
@@ -991,8 +1012,12 @@ class TestInvestigationHarnessLifecycle(IsolatedAsyncioTestCase):
             await emit(InvestigationConclusion("迟到的旧结论。"))
             await emit(BackendToolCall("cancelled", "get_commit", "call-1"))
 
-        manager = InvestigationManager(frontend, aggregator, SimpleNamespace(run=run))
-        investigation = manager._current = Investigation(1, task_id="old", origin_turn=1)
+        manager = InvestigationManager(
+            frontend, aggregator, {"github_research": SimpleNamespace(run=run)}
+        )
+        investigation = manager._current = Investigation(
+            1, task_type="github_research", task_id="old", origin_turn=1
+        )
         task = asyncio.create_task(manager._run(None, investigation, "查旧仓库"))
         try:
             await asyncio.wait_for(entered.wait(), timeout=2)
@@ -1021,6 +1046,8 @@ class TestTaskDefinition(IsolatedAsyncioTestCase):
         ]:
             self.assertIsNone(policy.observe_tool_result(tool, args, value))
         self.assertFalse(policy.can_stream_first_sentence("提交 29b8c7e。"))
+        self.assertTrue(policy.report_metadata("")["file_gap"])
+        policy = GITHUB_RESEARCH.create_evidence_policy()
         for _ in range(2):
             self.assertEqual(
                 policy.observe_tool_result("get_commit", args, {"files": [{"patch": "diff"}]}),
@@ -1028,7 +1055,7 @@ class TestTaskDefinition(IsolatedAsyncioTestCase):
             )
         self.assertEqual(policy.budget_metadata(), {"patch_commits": ["29b8c7e"]})
         self.assertEqual(
-            policy.report_metadata("提交 29b8c7e。"), {"cited_patch_commits": ["29b8c7e"]}
+            policy.report_metadata("提交 29b8c7e。")["cited_patch_commits"], ["29b8c7e"]
         )
         self.assertTrue(policy.can_stream_first_sentence("提交 29b8c7e。"))
         self.assertFalse(
@@ -1057,7 +1084,7 @@ class TestTaskDefinition(IsolatedAsyncioTestCase):
         answer = "上海晴天。"
         create = Mock()
         harness = InvestigationHarness(create, definition)
-        manager = InvestigationManager(Mock(), Mock(), harness)
+        manager = InvestigationManager(Mock(), Mock(), {"weather": harness})
         tool = manager.tool()
         self.assertEqual(tool.description, definition.description)
         self.assertEqual(tool.properties["request"]["description"], definition.request_description)

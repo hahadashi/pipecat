@@ -196,13 +196,35 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 ## Harness 通用化方向
 
-**已实现。** 工作台复用 Pipecat 的后台 Worker。通用化阶段 1 将后台提示词、工具名单、委派描述和证据规则移到 GitHub 任务模块。Harness 仅通过任务定义创建策略，前台仍负责版本和语音交付。当前服务启动时用 GitHub 的三个只读工具是否齐全来决定能否委派。任务说明、后台提示词和首句的 SHA 检查也依赖 GitHub。Brave 已能单独供前台使用，尚不能承担后台委派。
+**已实现。** 按来源绑定已发现的处理函数，工具齐全的任务独立注册。前台看到一个带类型的 `delegate`，每种类型对应一个 Harness，每次运行创建单独的 Worker、证据策略与缓存。切换目标前先验证类型和请求，校验失败时原任务继续。
 
-**规划中。** 任务按可用工具独立注册。保留每通电话一项调查，先让 GitHub 和网页调查分别工作，再考虑一项调查使用多个来源。
+默认只启用 GitHub 调查所需的三种后台工具。Brave 仍用于前台搜索。离线测试通过本地时间 MCP 验证无 GitHub 的注册路径。
 
-这个划分允许更换数据来源时沿用原有的插话、取消和改查行为。验证通用性的关键场景是在没有 GitHub Token 时，仍能通过 Brave 委派网页调查。新任务还需要独立的工具发现与委派路由。
+下一阶段接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
 
-**待决策。** 委派接口、证据结构和多来源预算尚未确定。详见 [目标架构](HARNESS.md#3-规划中的职责划分) 与 [实施计划](PROGRESS.md#通用化实施计划)。上文描述的工具注册与语音交付行为以已实现版本为准。
+跨来源证据结构和预算尚未确定。详见 [目标架构](HARNESS.md#3-规划中的职责划分) 与 [实施计划](PROGRESS.md#通用化实施计划)。
+
+### 阶段 2 的前台决策流程
+
+前台系统提示词、工具说明和当前任务状态共同引导模型选择路径，不额外增加一次推理。用户需求决定回答深度，工具注册参数决定插话时是否取消。下图描述预期选择，模型仍可能误判。
+
+```mermaid
+flowchart TD
+    Q[用户请求与会话上下文] --> F{前台模型判断需求}
+    F -->|已有依据足够| A[直接简答]
+    F -->|单步查询| T[调用可用的前台工具]
+    T --> B[根据结果概述]
+    B -->|补查有价值且需等待| P[可选地询问是否深入]
+    P -->|用户明确要求继续| C{目标是否明确}
+    F -->|要求深入或追问细节| C
+    C -->|有歧义| D[简短澄清目标]
+    C -->|明确| V{程序校验任务及工具}
+    V -->|可用| H[委派并交给 Harness 执行]
+    V -->|不可用| N[说明能力限制和已知范围]
+    H --> R[检查证据和版本后交付]
+```
+
+前台模型决定何时深入并提取目标。程序根据可用工具限定任务范围，任务管理器校验版本和操作。Harness 管理后台执行、预算和证据，前台交付逻辑决定何时开口。详细场景见[路由与渐进式交互](HARNESS.md#阶段-2-的路由与渐进式交互)。
 
 ## 本地代码入口
 
@@ -210,7 +232,9 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 | --- | --- |
 | [volcengine-cascade.py](../../examples/voice/volcengine-cascade.py) | 服务组装、话轮策略、MCP 注册、时序事件上报。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付。 |
-| [volcengine_task_definition.py](../../examples/voice/volcengine_task_definition.py) | 通用任务定义、默认的证据与汇报策略。 |
+| [volcengine_target_context.py](../../examples/voice/volcengine_target_context.py) | 会话候选、已选目标与澄清状态。详见[委派前目标校验](HARNESS.md#阶段-21-的目标校验)。 |
+| [volcengine_task_definition.py](../../examples/voice/volcengine_task_definition.py) | 任务注册、委派参数与默认策略。 |
+| [volcengine_github_files.py](../../examples/voice/volcengine_github_files.py) | GitHub 文件回执、资源身份、正文和完整性校验。 |
 | [volcengine_github_research.py](../../examples/voice/volcengine_github_research.py) | GitHub 调查提示词、工具名单、补丁识别与 SHA 引用判断。 |
 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |
 | [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标和工具参数。 |
