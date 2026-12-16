@@ -29,7 +29,7 @@ flowchart TD
     Gate -->|需要前台重述的结论| Context
 ```
 
-Mac 上运行 SmallWebRTC、Python 管道、Silero VAD 和本地时钟工具。识别、文本推理和语音合成调用云 API。Pipecat 的 `PipelineWorker` 和 `WorkerRunner` 管理会话生命周期。前台用户与助手聚合器维护同一份 `LLMContext`，每次委派的后台 Agent 则有独立的上下文。浏览器用 RTVI 数据通道接收转写、发言状态、工具事件与时序指标。
+本机运行 SmallWebRTC、Python 管道、Silero VAD 和本地时钟工具。识别、文本推理和语音合成调用云 API。Pipecat 的 `PipelineWorker` 和 `WorkerRunner` 管理会话生命周期。前台用户与助手聚合器维护同一份 `LLMContext`，每次委派的后台 Agent 则有独立的上下文。浏览器用 RTVI 数据通道接收转写、发言状态、工具事件与时序指标。
 
 图中箭头同时表示音频、文本和控制事件。实际帧管道按输入、ASR、用户聚合器、前台 LLM、TTS、输出和助手聚合器的顺序连接。助手聚合器更新上下文后，只有需要新回复时才触发下一次推理。调查交付检查也在这个聚合器内执行。
 
@@ -77,6 +77,14 @@ Mac 上运行 SmallWebRTC、Python 管道、Silero VAD 和本地时钟工具。�
 使用同步注册的工具时，同一次模型回复中的调用默认并行，Pipecat 等同批调用结束后再触发后续推理。需要依赖前一步结果时，由模型分批调用。默认工具在打断时取消本地调用，远端请求是否真正停止取决于工具服务。工作台以调用 ID 关联状态，显示工具名和执行状态，并支持展开本次参数。GitHub MCP 查询的是远端仓库。
 
 前台 `list_commits` 用 Pipecat 原生异步工具机制注册，设置 `cancel_on_interruption=False`、`cancellable_by_llm=True`，单次超时 30 秒。用户插问其他问题时，查询可以继续，返回后由前台汇报。明确要求取消该查询时，前台模型可以调用 `cancel_list_commits`。可选的 `run_background_demo` 用同一套机制返回 20 秒后的测试口令。工具是否随打断取消由注册配置决定，使用哪个工具由前台模型根据提示词和对话决定。
+
+### Brave 的安装、启动和降级
+
+- [安装脚本](../../scripts/voice-studio/check-env.py) 在独立的 [mcp 目录](../../scripts/voice-studio/mcp/package.json) 执行 `npm ci`。提交依赖清单和锁文件，忽略 `node_modules`。npm 进程只需要系统路径、代理和证书配置，无需 API Key。
+- [配置模块](../../examples/voice/volcengine_brave.py) 校验本地版本，读取已安装包的 `bin` 入口。服务直接以参数数组运行 Node.js，固定 stdio 和 `brave_web_search` 白名单。Brave 2.2.0 会从当前目录读 `.env`，因此将子进程工作目录设为独立的 mcp 目录。不要将根目录的凭证文件复制到该目录。
+- 服务启动依次加载时间、Brave 和 GitHub。Brave 的握手与工具发现共用一个超时。初始化期间由临时退出栈管理连接，成功后将关闭回调交给服务生命周期。失败时只释放搜索连接。超时后立即发起清理，SDK 等待子进程退出的时间不阻塞其他工具加载。服务退出时等待已登记的清理任务。
+- 通话共用服务已预加载的连接。单次搜索超时只停止等待本次调用，保留连接。错误返回给模型时使用简短提示，原始搜索结果、代理地址和凭证不写入新增的计时日志。只有上游提供明确的认证、TLS 或限流信息才能细分原因，单独的 `fetch failed` 归为网络错误。
+- 工作台就绪等待上限仍为 90 秒。Brave 的启动超时只覆盖搜索，其他服务的预加载时间需要另行计算。
 
 ## 后台调查与结果交付
 
@@ -195,6 +203,7 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |
 | [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标和工具参数。 |
 | [volcengine-time-mcp.py](../../examples/voice/volcengine-time-mcp.py) | 本地只读时间查询。 |
+| [volcengine_brave.py](../../examples/voice/volcengine_brave.py) | 搜索入口解析、代理和证书隔离、超时配置。 |
 | [stt.py](../../src/pipecat/services/volcengine/stt.py) | ASR WebSocket 会话、音频上传、转写与话轮事件转换。 |
 | [tts.py](../../src/pipecat/services/volcengine/tts.py) | TTS 二进制协议、音频流、首包计时和取消。 |
 | [_socket.py](../../src/pipecat/services/volcengine/_socket.py) | 豆包语音 WS 连接和可选代理。 |

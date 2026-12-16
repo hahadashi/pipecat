@@ -1,6 +1,6 @@
 # 火山语音工作台 · 二次开发指南
 
-本项目在 Apple Silicon Mac 上运行 Pipecat 和浏览器工作台，通过火山引擎 API 完成中文实时语音对话。工作台支持多轮对话、插话停播、实时转写、逐轮延迟展示，以及本地时间、Brave 网页搜索和 GitHub 只读查询。启用后台 Agent 后，可以在通话中委派一项多步 GitHub 调查，同时继续和助手对话。
+本项目在本机运行 Pipecat 和浏览器工作台，通过火山引擎 API 完成中文实时语音对话。工作台支持多轮对话、插话停播、实时转写、逐轮延迟展示，以及本地时间、Brave 网页搜索和 GitHub 只读查询。启用后台 Agent 后，可以在通话中委派一项多步 GitHub 调查，同时继续和助手对话。
 
 | 想做什么 | 从哪里开始 |
 | --- | --- |
@@ -11,15 +11,18 @@
 
 ## 本地运行
 
-在 Pipecat 仓库根目录执行。开发和验证时使用 Python 3.12，浏览器页面由 Pipecat runner 提供。启用 Brave 时需要 Node.js 和 `npx`。
+在仓库根目录运行，推荐 Python 3.12。需要 Brave 搜索时再安装 Node.js 和 npm，推荐 Node.js 24.6 及以上的 24.x 版本。基础语音和时间工具不需要 Node.js。
 
-```sh
-python3.12 -m venv .venv
-.venv/bin/python -m pip install -e '.[runner,webrtc,mcp]'
-mkdir -p log
-```
+| 操作 | macOS | Windows PowerShell |
+| --- | --- | --- |
+| 首次安装或更新 Python 依赖 | `./scripts/voice-studio/setup-macos.sh` | `.\scripts\voice-studio\setup-windows.ps1` |
+| 单独安装或修复 Brave MCP | `./scripts/voice-studio/setup-macos.sh --brave-only` | `.\scripts\voice-studio\setup-windows.ps1 -BraveOnly` |
+| 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
+| 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-已有环境可直接使用安装了本仓库的解释器，替换下文的 `.venv/bin/python`。在仓库根目录的 `.env` 中填写前三项即可体验语音对话，其余按需启用。已有文件只编辑对应条目。基础配置见 [env.example](../../env.example)，额外开关见下表及[取证预算与收尾](DESIGN.md#取证预算与收尾)。
+安装会创建仓库内的 `.venv`，缺少 `.env` 时生成空白模板。填写前三个变量即可通话。启动脚本使用当前终端环境覆盖同名的 `.env` 配置，重启服务后生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+
+若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
 
 | 变量 | 用途 |
 | --- | --- |
@@ -27,17 +30,34 @@ mkdir -p log
 | `VOLCENGINE_VOICE_API_KEY` | 已开通 ASR 和 TTS 的豆包语音凭证。 |
 | `VOLCENGINE_TTS_SPEAKER` | 可用的豆包 TTS 2.0 音色 ID。 |
 | `VOLCENGINE_VOICE_PROXY` | 可选。仅用于豆包 ASR 和 TTS 的显式代理，使用代理需要 `websockets` 15 或更新版本。留空时直连。曾在本机使用 `http://127.0.0.1:7897` 解决域名解析问题，实际端口以本机代理配置为准。 |
-| `BRAVE_API_KEY` | 可选。Brave 网页搜索凭证。 |
+| `BRAVE_API_KEY` | 可选。Brave 网页搜索凭证。留空跳过搜索。 |
+| `BRAVE_PROXY` | 可选。仅供 Brave 的 npm 安装和 Node.js 搜索进程使用。填写完整的 HTTP 或 HTTPS 代理地址。 |
+| `BRAVE_USE_SYSTEM_CA` | 默认 `0`。设为 `1` 时额外信任系统证书库，保持 TLS 校验开启。 |
+| `BRAVE_EXTRA_CA_CERTS` | 可选。额外信任的 PEM 证书文件，使用绝对路径或相对仓库根目录的路径。 |
+| `BRAVE_MCP_STARTUP_TIMEOUT_SECS` | 默认 10 秒，包含握手和获取工具列表。超时后释放搜索客户端，继续启动。 |
+| `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，限制单次搜索请求。超时后向模型返回失败提示。 |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1`，并且 GitHub MCP 成功加载全部后台工具时，前台才会注册 `delegate`。 |
 | `VOLCENGINE_BACKGROUND_DEMO` | 默认关闭。设为 `1` 后可以单独测试原生异步工具。 |
 | `VOLCENGINE_STREAM_INVESTIGATION_REPORT` | 后台调查默认 `1`，允许首句提前送 TTS。设为 `0` 可对照等待全文的表现。 |
 
+### 办公网的 Brave 配置
+
+在受信任的办公代理环境下，可按实际要求配置以下变量。示例假设代理在本机 8080 端口，企业根证书已安装到系统。若系统使用远程代理，请填写真实主机地址。无需修改全局代理或关闭证书校验。
+
+```dotenv
+BRAVE_PROXY=http://127.0.0.1:8080
+BRAVE_USE_SYSTEM_CA=1
+```
+
+缺少依赖时先运行单独安装命令，再重启工作台。已安装依赖时，更换代理或证书后只需重启。GitHub MCP 使用 Python 的远端 HTTP 连接，独立配置凭证和网络。
+
 ### 启动与冒烟测试
 
-下面的命令读取 `.env`，把服务日志追加到 `log/`。如果要体验调查，启动前设置 `VOLCENGINE_BACKEND_AGENT=1` 和 GitHub 读取凭证。
+也可以绕过启动脚本，手动运行以下 macOS 命令。如果要体验调查，启动前设置 `VOLCENGINE_BACKEND_AGENT=1` 和 GitHub 读取凭证。
 
 ```sh
+mkdir -p log
 .venv/bin/python examples/voice/volcengine-cascade.py -t webrtc --host 127.0.0.1 --port 7860 \
   >> log/pipecat-volc-timing.log 2>&1
 ```
@@ -50,9 +70,10 @@ mkdir -p log
 | --- | --- |
 | “用一句话介绍一下你自己。” | 查看用户定稿、助手气泡、语音输出及本轮指标。 |
 | “上海现在几点？” | 工具行出现 `get_current_time`，展开能看到参数。 |
+| “请用网页搜索查一下中国国家图书馆的官方网站。” | 工具行出现 `brave_web_search`，日志有 `event=call_finished`，助手能播报结果。 |
 | “请调查我的 Pipecat 仓库，找出最近一次语音打断改动，用提交和代码解释待播音频是怎么清空的。” | 启用后台调查后，查看 `delegate` 和后续 GitHub 工具行。只出现开场白不足以确认后台可用。 |
 
-`Voice studio MCP tools ready` 表示预加载流程结束。若缺少某个工具，检查启动时的 `MCP startup failed`、`Backend Agent is unavailable` 和 `npx` 提示。GitHub 查询访问远端仓库，本地未推送的改动不会出现在结果中。
+`Voice studio MCP tools ready` 表示预加载流程结束。Brave 日志以 `voice_studio_mcp tool=brave` 开头。`startup_ready` 表示已发现搜索工具，实际调用要看 `call_finished` 或 `call_failed`。页面显示“已返回”只代表调用结束。遇到 `startup_failed` 先看 `stage`（配置、握手或获取工具列表）和 `reason`。缺少 Node.js 或本地入口时，安装 Node.js 后重新执行单独安装命令。网络失败时分别检查代理和证书。没有 Key 时不会启动搜索进程。GitHub 查询访问远端仓库，本地未推送的改动不会出现在结果中。
 
 ## 指标与排查
 
@@ -71,7 +92,7 @@ mkdir -p log
 | `result_held`、`result_dropped`、`result_delivered` | 结论暂存、丢弃或放行。放行日志的 `mode` 区分直接送 TTS 和触发前台模型汇报。实际出声还要看 TTS 和播放日志。 |
 
 ```sh
-rg 'voice_timing|investigation version=|investigation_benchmark|volcengine_tts|smallwebrtc_audio|Volcengine ASR|MCP startup failed|MCP tools ready' \
+rg 'voice_studio_mcp|voice_timing|investigation version=|investigation_benchmark|volcengine_tts|smallwebrtc_audio|Volcengine ASR|MCP startup failed|MCP tools ready' \
   log/pipecat-volc-timing.log
 ```
 

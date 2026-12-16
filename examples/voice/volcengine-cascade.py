@@ -11,16 +11,19 @@ webrtc and mcp extras, fill in the three Volcengine variables from env.example, 
 `python examples/voice/volcengine-cascade.py -t webrtc --host 127.0.0.1`.
 Redirect console output to log/pipecat-volc-timing.log to keep local diagnostics.
 Open http://127.0.0.1:7860/studio to connect.
+For optional Brave Search, run the platform setup script in scripts/voice-studio
+after setting BRAVE_API_KEY. See docs/voice-studio/README.md for proxy settings.
 """
 
 import asyncio
 import os
-import shutil
 import sys
 from collections.abc import Awaitable, Callable
 from contextlib import AsyncExitStack, asynccontextmanager
 from pathlib import Path
+from time import monotonic
 
+import volcengine_brave as brave
 from dotenv import load_dotenv
 from loguru import logger
 from mcp import StdioServerParameters
@@ -68,7 +71,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregator,
     LLMUserAggregatorParams,
 )
-from pipecat.processors.frame_processor import FrameDirection, FrameProcessor
+from pipecat.processors.frame_processor import FrameDirection
 from pipecat.processors.frameworks.rtvi.observer import (
     RTVIFunctionCallReportLevel,
     RTVIObserverParams,
@@ -445,6 +448,101 @@ def managed_mcp_tool(tool: FunctionSchema) -> FunctionSchema:
     return FunctionSchema(tool.name, tool.description, tool.properties, tool.required, call_tool)
 
 
+class BraveMCPClient(MCPClient):
+    """Bound each search independently of the shared stdio connection's lifetime."""
+
+    def __init__(self, *, server_params: StdioServerParameters):
+        """Limit the server to web search and validate the timeout before spawning Node."""
+        super().__init__(server_params=server_params, tools_filter=[brave.TOOL])
+        self._search_timeout = brave.timeout_seconds("BRAVE_MCP_CALL_TIMEOUT_SECS", 8)
+
+    async def _call_tool_text(self, function_name, arguments):
+        start = monotonic()
+        try:
+            async with asyncio.timeout(self._search_timeout):
+                result, error = await self._run_tool(function_name, arguments)
+        except TimeoutError:
+            reason = "timeout"
+        else:
+            text = (
+                "".join(item.text for item in result.content if isinstance(item, TextContent))
+                if result
+                else ""
+            )
+            if result and not result.is_error and not error and text.strip():
+                logger.info(
+                    "voice_studio_mcp tool=brave event=call_finished elapsed_ms={}",
+                    round((monotonic() - start) * 1000),
+                )
+                return text
+            reason = brave.failure_reason(error or text)
+
+        logger.warning(
+            "voice_studio_mcp tool=brave event=call_failed reason={} elapsed_ms={}",
+            reason,
+            round((monotonic() - start) * 1000),
+        )
+        return {
+            "timeout": "网页搜索超时，请稍后再试。",
+            "auth": "网页搜索服务鉴权失败。",
+            "no_results": "没有找到相关网页。",
+            "rate_limit": "网页搜索服务暂时限流。",
+        }.get(reason, "网页搜索暂时不可用，未能核实搜索结果。")
+
+
+async def load_brave_tools(stack: AsyncExitStack) -> list[FunctionSchema]:
+    """Transfer only a fully initialized search connection to the server lifespan."""
+    if not os.getenv("BRAVE_API_KEY", "").strip():
+        return []
+
+    start = monotonic()
+    logger.info("voice_studio_mcp tool=brave event=startup_begin")
+    stage = "config"
+    try:
+        node, entry = brave.node_entrypoint()
+        timeout = brave.timeout_seconds("BRAVE_MCP_STARTUP_TIMEOUT_SECS", 10)
+        # Brave's dotenv loader reads .env from cwd. Keep it away from the studio's secrets.
+        params = StdioServerParameters(
+            command=node,
+            args=[str(entry), "--transport", "stdio", "--enabled-tools", brave.TOOL],
+            cwd=brave.MCP_DIR,
+            env=brave.node_environment(os.environ),
+        )
+        async with AsyncExitStack() as startup:
+            client = BraveMCPClient(server_params=params)
+            startup.push_async_callback(client.close)
+            try:
+                async with asyncio.timeout(timeout):
+                    stage = "handshake"
+                    await client.start()
+                    stage = "list_tools"
+                    tools = await client.tools()
+            except TimeoutError:
+                # The SDK grants a stuck server time to exit after stdin closes. Start
+                # cleanup now, but only wait for it at shutdown, outside the ready path.
+                cleanup = asyncio.create_task(startup.pop_all().aclose(), name="brave-mcp-close")
+                stack.push_async_callback(asyncio.shield, cleanup)
+                raise
+            if not tools.standard_tools:
+                raise brave.BraveConfigError("tool_missing")
+            stack.push_async_callback(startup.pop_all().aclose)
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, brave.BraveConfigError) else type(exc).__name__
+        logger.warning(
+            "voice_studio_mcp tool=brave event=startup_failed stage={} reason={} elapsed_ms={}",
+            stage,
+            reason,
+            round((monotonic() - start) * 1000),
+        )
+        return []
+
+    logger.info(
+        "voice_studio_mcp tool=brave event=startup_ready elapsed_ms={}",
+        round((monotonic() - start) * 1000),
+    )
+    return tools.standard_tools
+
+
 class InvestigationMCPClient(MCPClient):
     """Expose an investigation handler that can distinguish success from MCP errors."""
 
@@ -479,34 +577,9 @@ async def load_tools():
     async with AsyncExitStack() as stack:
         clock_client = await stack.enter_async_context(MCPClient(server_params=clock))
         tools = await clock_client.tools()
-        brave_key = os.getenv("BRAVE_API_KEY")
-        if brave_key:
-            npx = shutil.which("npx")
-            if npx is None:
-                logger.warning("Brave Search MCP is unavailable because npx is missing.")
-            else:
-                brave = StdioServerParameters(
-                    command=npx,
-                    args=[
-                        "-y",
-                        "@brave/brave-search-mcp-server",
-                        "--transport",
-                        "stdio",
-                        "--enabled-tools",
-                        "brave_web_search",
-                    ],
-                    env={"BRAVE_API_KEY": brave_key},
-                )
-                brave_client = MCPClient(server_params=brave)
-                stack.push_async_callback(brave_client.close)
-                try:
-                    brave_tools = await brave_client.tools()
-                except Exception as exc:
-                    logger.warning("Brave Search MCP startup failed ({})", type(exc).__name__)
-                else:
-                    tools = ToolsSchema(
-                        standard_tools=tools.standard_tools + brave_tools.standard_tools
-                    )
+        search_tools = await load_brave_tools(stack)
+        if search_tools:
+            tools = ToolsSchema(standard_tools=[*tools.standard_tools, *search_tools])
         enable_backend = os.getenv("VOLCENGINE_BACKEND_AGENT") == "1"
         backend_tools = None
         github_token = os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN")

@@ -20,6 +20,7 @@ ENV_FILE = ROOT / ".env"
 LOG = ROOT / "log" / "pipecat-volc-timing.log"
 HOST = "127.0.0.1"
 SETUP = "setup-windows.ps1" if os.name == "nt" else "setup-macos.sh"
+BRAVE_SETUP = f"{SETUP} -BraveOnly" if os.name == "nt" else f"{SETUP} --brave-only"
 REQUIRED = ("VOLCENGINE_VOICE_API_KEY", "VOLCENGINE_TTS_SPEAKER", "ARK_API_KEY")
 
 
@@ -29,7 +30,7 @@ def setup():
         sys.exit(f"请通过 {SETUP} 安装到本仓库的 .venv。")
     if find_spec("pip") is None:
         subprocess.run([sys.executable, "-m", "ensurepip"], check=True)
-    packages = ["-e", ".[runner,webrtc,mcp]", "websockets>=15"]
+    packages = ["-e", ".[runner,webrtc,mcp]", "websockets>=15", "python-dotenv>=1.2"]
     if os.name == "nt":
         packages.append("tzdata")
     subprocess.run([sys.executable, "-m", "pip", "install", *packages], cwd=ROOT, check=True)
@@ -69,11 +70,33 @@ def read_environment():
 
     env = {k: v for k, v in dotenv_values(ENV_FILE, encoding="utf-8-sig").items() if v is not None}
     env.update(os.environ)
-    if env.get("BRAVE_API_KEY") and not shutil.which("npx", path=env.get("PATH")):
-        print("未找到 npx，Brave 搜索不可用。需要时请安装 Node.js。")
-    if env.get("VOLCENGINE_BACKEND_AGENT") == "1" and not env.get("GITHUB_PERSONAL_ACCESS_TOKEN"):
-        print("未配置 GITHUB_PERSONAL_ACCESS_TOKEN，后台 GitHub 调查不可用。")
     return env
+
+
+def install_brave(env):
+    """Install the pinned optional server without exposing service keys to npm."""
+    from volcengine_brave import MCP_DIR, BraveConfigError, node_entrypoint, node_environment
+
+    npm = shutil.which("npm")
+    if not npm or not shutil.which("node"):
+        raise BraveConfigError("node_or_npm_missing")
+    try:
+        result = subprocess.run(
+            [npm, "ci", "--ignore-scripts", "--no-audit", "--no-fund", "--prefer-offline"],
+            cwd=MCP_DIR,
+            env=node_environment(env, install=True),
+            timeout=120,
+            capture_output=True,
+        )
+    except subprocess.TimeoutExpired:
+        raise BraveConfigError("npm_timeout") from None
+    except OSError:
+        raise BraveConfigError("npm_unavailable") from None
+    if result.returncode:
+        # Raw npm diagnostics can include authenticated proxy URLs.
+        raise BraveConfigError("npm_install_failed")
+    node_entrypoint()
+    print("Brave MCP 本地依赖已安装。")
 
 
 def create_template():
@@ -83,7 +106,9 @@ def create_template():
             template.write(f"{key}=\n")
         template.write(
             "\n# Optional voice proxy and MCP tools\n"
-            "VOLCENGINE_VOICE_PROXY=\nBRAVE_API_KEY=\nGITHUB_PERSONAL_ACCESS_TOKEN=\n"
+            "VOLCENGINE_VOICE_PROXY=\nBRAVE_API_KEY=\nBRAVE_PROXY=\nBRAVE_USE_SYSTEM_CA=0\n"
+            "BRAVE_EXTRA_CA_CERTS=\nBRAVE_MCP_STARTUP_TIMEOUT_SECS=10\n"
+            "BRAVE_MCP_CALL_TIMEOUT_SECS=8\nGITHUB_PERSONAL_ACCESS_TOKEN=\n"
             "# Enable GitHub investigations with the following settings and a GitHub token.\n"
             "# VOLCENGINE_BACKEND_AGENT=1\n"
             "# VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE=enforce\n"
@@ -137,7 +162,13 @@ def launch(env, port, open_browser):
         server = subprocess.Popen(
             command,
             cwd=ROOT,
-            env={**env, "PYTHONUTF8": "1", "PYTHONIOENCODING": "utf-8"},
+            # The runner calls load_dotenv(override=True). Keep the validated shell overrides.
+            env={
+                **env,
+                "PYTHONUTF8": "1",
+                "PYTHONIOENCODING": "utf-8",
+                "PYTHON_DOTENV_DISABLED": "1",
+            },
             stdout=output,
             stderr=subprocess.STDOUT,
         )
@@ -181,9 +212,16 @@ def main():
     mode = parser.add_mutually_exclusive_group()
     mode.add_argument("--setup", action="store_true", help="Install dependencies into .venv")
     mode.add_argument("--start", action="store_true", help="Start the WebRTC service")
+    install = parser.add_mutually_exclusive_group()
+    install.add_argument(
+        "--brave-only", action="store_true", help="Install or repair only Brave MCP"
+    )
+    install.add_argument("--python-only", action="store_true", help="Skip optional Node.js setup")
     parser.add_argument("--port", type=int, default=7860)
     parser.add_argument("--no-browser", action="store_true")
     args = parser.parse_args()
+    if (args.brave_only or args.python_only) and not args.setup:
+        parser.error("--brave-only and --python-only require --setup")
     if not 1 <= args.port <= 65535:
         parser.error("端口范围为 1 到 65535")
     if sys.version_info < (3, 11):  # noqa: UP036 - bootstrap runs before installing the project
@@ -195,16 +233,38 @@ def main():
             os.environ.setdefault("SSL_CERT_FILE", "/etc/ssl/cert.pem")
             os.environ.setdefault("PIP_CERT", os.environ["SSL_CERT_FILE"])
 
-    if args.setup:
+    sys.path.insert(0, str(ENTRY.parent))
+    from volcengine_brave import BraveConfigError, node_entrypoint
+
+    if args.setup and not args.brave_only:
         setup()
-    if (args.setup or args.start) and not ENV_FILE.exists():
+    if (args.setup or args.start) and not args.brave_only and not ENV_FILE.exists():
         create_template()
     if args.setup:
-        print(f"依赖已安装。请确认 {ENV_FILE} 已配置，再启动工作台。")
+        if not args.python_only:
+            env = read_environment()
+            if args.brave_only or env.get("BRAVE_API_KEY", "").strip():
+                try:
+                    install_brave(env)
+                except BraveConfigError as exc:
+                    print(
+                        f"Brave MCP 安装失败（{exc}）。请检查 Node.js、npm、代理和证书，再运行 {BRAVE_SETUP}。"
+                    )
+                    if args.brave_only:
+                        return 1
+        if not args.brave_only:
+            print(f"Python 依赖已安装。请确认 {ENV_FILE} 已配置，再启动工作台。")
         return
     # Editable installs add src/ through a .pth file read on the next interpreter start.
     check_dependencies()
     env = read_environment()
+    if env.get("BRAVE_API_KEY", "").strip():
+        try:
+            node_entrypoint()
+        except BraveConfigError as exc:
+            print(f"Brave 搜索不可用（{exc}），请安装 Node.js 并运行 {BRAVE_SETUP}。")
+    if env.get("VOLCENGINE_BACKEND_AGENT") == "1" and not env.get("GITHUB_PERSONAL_ACCESS_TOKEN"):
+        print("未配置 GITHUB_PERSONAL_ACCESS_TOKEN，后台 GitHub 调查不可用。")
     missing = [key for key in REQUIRED if not env.get(key, "").strip()]
     if missing:
         sys.exit(f"请在 {ENV_FILE} 填写 {', '.join(missing)} 后运行启动脚本。")

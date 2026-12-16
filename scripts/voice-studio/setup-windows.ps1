@@ -1,10 +1,17 @@
-# Run once per checkout, and again after dependency changes.
-param([string]$Python = $env:PYTHON)
+# Usage: .\setup-windows.ps1 [-BraveOnly | -PythonOnly]
+param(
+    [string]$Python = $env:PYTHON,
+    [switch]$BraveOnly,
+    [switch]$PythonOnly
+)
 
 $ErrorActionPreference = 'Stop'
 $venv = Join-Path $PSScriptRoot '..\..\.venv'
 $runtime = Join-Path $venv 'Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) {
+    if ($BraveOnly) {
+        throw 'Run setup-windows.ps1 first to create the Python environment.'
+    }
     if ($Python) {
         & $Python -m venv $venv
     } elseif (Get-Command py.exe -ErrorAction SilentlyContinue) {
@@ -16,5 +23,8 @@ if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) {
     }
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
-& $runtime -B -X utf8 (Join-Path $PSScriptRoot 'check-env.py') --setup
+$options = @('--setup')
+if ($BraveOnly) { $options += '--brave-only' }
+if ($PythonOnly) { $options += '--python-only' }
+& $runtime -B -X utf8 (Join-Path $PSScriptRoot 'check-env.py') @options
 exit $LASTEXITCODE

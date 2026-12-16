@@ -6,6 +6,6 @@ umask 077
 here="$(cd "$(dirname "$0")" && pwd)"
 cd "$here/../.."
 if [[ ! -x .venv/bin/python ]]; then
-    "$here/setup-macos.sh"
+    "$here/setup-macos.sh" --python-only
 fi
 exec .venv/bin/python -B -X utf8 "$here/check-env.py" --start "$@"

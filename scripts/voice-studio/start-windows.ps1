@@ -7,7 +7,7 @@ param(
 $ErrorActionPreference = 'Stop'
 $runtime = Join-Path $PSScriptRoot '..\..\.venv\Scripts\python.exe'
 if (-not (Test-Path -LiteralPath $runtime -PathType Leaf)) {
-    & (Join-Path $PSScriptRoot 'setup-windows.ps1')
+    & (Join-Path $PSScriptRoot 'setup-windows.ps1') -PythonOnly
     if ($LASTEXITCODE -ne 0) { exit $LASTEXITCODE }
 }
 $options = @('--start', '--port', $Port)

@@ -1,0 +1,320 @@
+#
+# Copyright (c) 2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Offline deployment and lifecycle checks for Voice Studio's optional Brave search."""
+
+import asyncio
+import importlib.util
+import json
+import sys
+from contextlib import AsyncExitStack
+from pathlib import Path
+from types import SimpleNamespace
+from unittest.mock import AsyncMock, Mock, patch
+
+import pytest
+
+from examples.voice import volcengine_brave as brave
+
+ROOT = Path(__file__).resolve().parents[1]
+
+
+def load_module(path):
+    spec = importlib.util.spec_from_file_location(path.stem, path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+@pytest.fixture
+def studio(monkeypatch):
+    pytest.importorskip("mcp")
+    pytest.importorskip("aiortc")
+    monkeypatch.syspath_prepend(str(ROOT / "examples/voice"))
+    monkeypatch.setitem(sys.modules, "volcengine_brave", brave)
+    monkeypatch.setenv("BRAVE_API_KEY", "test-key")
+    monkeypatch.setenv("GITHUB_PERSONAL_ACCESS_TOKEN", "")
+    monkeypatch.setenv("VOLCENGINE_BACKEND_AGENT", "0")
+    for key in (
+        "BRAVE_PROXY",
+        "BRAVE_EXTRA_CA_CERTS",
+        "BRAVE_USE_SYSTEM_CA",
+        "BRAVE_MCP_STARTUP_TIMEOUT_SECS",
+        "BRAVE_MCP_CALL_TIMEOUT_SECS",
+    ):
+        monkeypatch.delenv(key, raising=False)
+    with patch("dotenv.load_dotenv", return_value=False):
+        return load_module(ROOT / "examples/voice/volcengine-cascade.py")
+
+
+def test_default_runtime_does_not_forward_other_settings():
+    config = {
+        "BRAVE_API_KEY": "search",
+        "ARK_API_KEY": "text",
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "github",
+        "VOLCENGINE_VOICE_API_KEY": "voice",
+        "VOLCENGINE_VOICE_PROXY": "http://voice",
+        "HTTPS_PROXY": "http://global",
+        "NODE_OPTIONS": "--inspect",
+        "NODE_TLS_REJECT_UNAUTHORIZED": "0",
+    }
+    assert brave.node_environment(config) == {"BRAVE_API_KEY": "search"}
+
+
+def test_proxy_and_ca_are_scoped_to_install_and_runtime(tmp_path, monkeypatch):
+    ca = tmp_path / "test ca.pem"
+    ca.touch()
+    proxy = "http://127.0.0.1:8080"
+    config = {
+        "BRAVE_API_KEY": "search",
+        "BRAVE_PROXY": proxy,
+        "BRAVE_EXTRA_CA_CERTS": str(ca),
+        "BRAVE_USE_SYSTEM_CA": "1",
+    }
+    monkeypatch.setenv("ARK_API_KEY", "private")
+    monkeypatch.setenv("BRAVE_API_KEY", "private")
+    install = brave.node_environment(config, install=True)
+    runtime = brave.node_environment(config)
+    for env in (install, runtime):
+        assert env["HTTP_PROXY"] == env["HTTPS_PROXY"] == proxy
+        assert env["NODE_USE_SYSTEM_CA"] == "1"
+        assert env["NODE_EXTRA_CA_CERTS"] == str(ca)
+        assert "ARK_API_KEY" not in env
+    assert "BRAVE_API_KEY" not in install
+    assert install["npm_config_https_proxy"] == install["npm_config_proxy"] == proxy
+    assert runtime["NODE_USE_ENV_PROXY"] == "1"
+    assert "npm_config_proxy" not in runtime
+
+
+@pytest.mark.parametrize("value", ["-1", "0", "inf", "nan", "secret"])
+def test_invalid_timeout_cannot_disable_the_limit(value, monkeypatch):
+    monkeypatch.setenv("BRAVE_MCP_STARTUP_TIMEOUT_SECS", value)
+    with pytest.raises(brave.BraveConfigError, match="^invalid_timeout$"):
+        brave.timeout_seconds("BRAVE_MCP_STARTUP_TIMEOUT_SECS", 10)
+
+
+def test_invalid_configuration_does_not_echo_credentials(tmp_path):
+    with pytest.raises(brave.BraveConfigError, match="^invalid_proxy$"):
+        brave.node_environment({"BRAVE_PROXY": "http://user:private@localhost:bad"}, install=True)
+    with pytest.raises(brave.BraveConfigError, match="^ca_file_missing$"):
+        brave.node_environment({"BRAVE_EXTRA_CA_CERTS": str(tmp_path / "missing")}, install=True)
+
+
+def test_entrypoint_follows_the_locked_bin_in_a_path_with_spaces(monkeypatch, tmp_path):
+    root = tmp_path / "语音 工具"
+    monkeypatch.setattr(brave, "MCP_DIR", root)
+    monkeypatch.setattr(brave.shutil, "which", lambda name: None)
+    with pytest.raises(brave.BraveConfigError, match="node_missing"):
+        brave.node_entrypoint()
+    monkeypatch.setattr(brave.shutil, "which", lambda name: "/Node JS/node")
+    with pytest.raises(brave.BraveConfigError, match="package_missing"):
+        brave.node_entrypoint()
+    package = root / "node_modules" / brave.PACKAGE
+    package.mkdir(parents=True)
+    (root / "package.json").write_text(json.dumps({"dependencies": {brave.PACKAGE: "2.2.0"}}))
+    manifest = {"version": "2.2.0", "bin": {"brave-search-mcp-server": "run.js"}}
+    (package / "package.json").write_text(json.dumps(manifest))
+    with pytest.raises(brave.BraveConfigError, match="entry_missing"):
+        brave.node_entrypoint()
+    (package / "run.js").touch()
+    assert brave.node_entrypoint() == ("/Node JS/node", (package / "run.js").resolve())
+    (package / "package.json").write_text(json.dumps({**manifest, "version": "1.0.0"}))
+    with pytest.raises(brave.BraveConfigError, match="version_mismatch"):
+        brave.node_entrypoint()
+
+
+@pytest.mark.parametrize(
+    "args,key,expected_calls,status",
+    [
+        (["--setup"], "", 0, None),
+        (["--setup", "--python-only"], "key", 0, None),
+        (["--setup"], "key", 1, None),
+        (["--setup", "--brave-only"], "", 1, 1),
+    ],
+)
+def test_optional_install_failure_and_explicit_repair(
+    args, key, expected_calls, status, monkeypatch, tmp_path, capsys
+):
+    script = load_module(ROOT / "scripts/voice-studio/check-env.py")
+    config = tmp_path / ".env"
+    config.write_text("BRAVE_API_KEY=" + key)
+    monkeypatch.setattr(script, "ENV_FILE", config)
+    monkeypatch.setitem(sys.modules, "volcengine_brave", brave)
+    monkeypatch.setattr(sys, "argv", ["check-env.py", *args])
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.delenv("BRAVE_API_KEY", raising=False)
+    monkeypatch.setattr(script, "setup", Mock())
+    monkeypatch.setattr(script.shutil, "which", lambda name: name)
+    failed = SimpleNamespace(returncode=1, stderr=b"http://private:password@localhost")
+    with patch.object(script.subprocess, "run", return_value=failed) as run:
+        assert script.main() == status
+        assert run.call_count == expected_calls
+        if expected_calls:
+            assert run.call_args.args[0][:2] == ["npm", "ci"]
+            assert "BRAVE_API_KEY" not in run.call_args.kwargs["env"]
+            assert run.call_args.kwargs["cwd"] == brave.MCP_DIR
+    assert "password" not in capsys.readouterr().out
+    assert config.read_text() == "BRAVE_API_KEY=" + key
+
+
+@pytest.mark.asyncio
+async def test_disabled_brave_does_not_require_node(studio, monkeypatch):
+    monkeypatch.delenv("BRAVE_API_KEY")
+    async with AsyncExitStack() as stack:
+        with patch.object(brave, "node_entrypoint") as resolve:
+            assert await studio.load_brave_tools(stack) == []
+            resolve.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["failure", "timeout", "empty", "success"])
+async def test_only_ready_search_clients_belong_to_the_service(studio, mode, monkeypatch):
+    monkeypatch.setattr(brave, "node_entrypoint", lambda: ("/Node JS/node", Path("brave path.js")))
+    monkeypatch.setenv("BRAVE_MCP_STARTUP_TIMEOUT_SECS", "0.02")
+    tool = SimpleNamespace(name=brave.TOOL)
+    client = Mock(start=AsyncMock(), close=AsyncMock())
+
+    async def tools():
+        if mode == "failure":
+            raise OSError
+        if mode == "timeout":
+            await asyncio.Event().wait()
+        return SimpleNamespace(standard_tools=[] if mode == "empty" else [tool])
+
+    client.tools = tools
+    with patch.object(studio, "BraveMCPClient", return_value=client) as make_client:
+        async with AsyncExitStack() as stack:
+            result = await studio.load_brave_tools(stack)
+            params = make_client.call_args.kwargs["server_params"]
+            assert params.command == "/Node JS/node"
+            assert params.args == [
+                "brave path.js",
+                "--transport",
+                "stdio",
+                "--enabled-tools",
+                brave.TOOL,
+            ]
+            assert params.cwd == brave.MCP_DIR
+            assert params.env == {"BRAVE_API_KEY": "test-key"}
+            assert result == ([tool] if mode == "success" else [])
+            if mode != "timeout":
+                assert client.close.await_count == (0 if mode == "success" else 1)
+        client.close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_search_timeout_and_errors_do_not_poison_subsequent_calls(studio, monkeypatch):
+    monkeypatch.setenv("BRAVE_MCP_CALL_TIMEOUT_SECS", "0.02")
+    client = studio.BraveMCPClient(server_params=studio.StdioServerParameters(command="node"))
+    assert client._tools_filter == [brave.TOOL]
+
+    def response(text, failed):
+        return SimpleNamespace(
+            content=[studio.TextContent(type="text", text=text)], is_error=failed
+        )
+
+    async def hang(*args):
+        await asyncio.Event().wait()
+
+    with patch.object(client, "_run_tool", side_effect=hang):
+        assert "超时" in await client._call_tool_text(brave.TOOL, {})
+    with patch.object(
+        client,
+        "_run_tool",
+        side_effect=[
+            (response("401 Unauthorized: secret", True), None),
+            (None, "fetch failed"),
+            (response("web results", False), None),
+        ],
+    ):
+        assert await client._call_tool_text(brave.TOOL, {}) == "网页搜索服务鉴权失败。"
+        assert "不可用" in await client._call_tool_text(brave.TOOL, {})
+        assert await client._call_tool_text(brave.TOOL, {}) == "web results"
+
+
+def test_service_keeps_explicit_empty_key_over_dotenv(monkeypatch, tmp_path):
+    script = load_module(ROOT / "scripts/voice-studio/check-env.py")
+    config = tmp_path / ".env"
+    config.write_text("BRAVE_API_KEY=from-file")
+    monkeypatch.setattr(script, "ENV_FILE", config)
+    monkeypatch.setattr(script, "LOG", tmp_path / "service.log")
+    monkeypatch.setenv("BRAVE_API_KEY", "")
+    with (
+        patch.object(script.subprocess, "Popen") as launch,
+        patch.object(script, "studio_ready", return_value=True),
+    ):
+        script.launch(script.read_environment(), 7860, False)
+    env = launch.call_args.kwargs["env"]
+    assert env["BRAVE_API_KEY"] == ""
+    assert env["PYTHON_DOTENV_DISABLED"] == "1"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("block_on", ["initialize", "tools/list"])
+async def test_stuck_stdio_process_exits_while_clock_stays_usable(
+    studio, monkeypatch, tmp_path, block_on
+):
+    # Accept stdin until the SDK closes it, without replying to the selected request.
+    entry = tmp_path / "slow server.py"
+    entry.write_text(
+        """
+import json, sys
+from pathlib import Path
+
+for line in sys.stdin:
+    request = json.loads(line)
+    if request.get("method") == "BLOCK_ON":
+        Path("blocked").touch()
+    elif request.get("method") == "initialize":
+        result = {"protocolVersion": request["params"]["protocolVersion"],
+                  "capabilities":{"tools":{}}, "serverInfo":{"name":"fake","version":"1"}}
+        print(json.dumps({"jsonrpc":"2.0","id":request["id"],"result":result}), flush=True)
+Path("closed").touch()
+""".replace("BLOCK_ON", block_on),
+        encoding="utf-8",
+    )
+    monkeypatch.setattr(brave, "MCP_DIR", tmp_path)
+    monkeypatch.setattr(brave, "node_entrypoint", lambda: (sys.executable, entry))
+    monkeypatch.setenv("BRAVE_MCP_STARTUP_TIMEOUT_SECS", "1")
+    async with asyncio.timeout(15), studio.load_tools() as (tools, _):
+        assert (tmp_path / "blocked").is_file()
+        assert [tool.name for tool in tools.standard_tools] == ["get_current_time"]
+        # The session owner releases a cancelled handshake in its own task.
+        async with asyncio.timeout(5):
+            while not (tmp_path / "closed").is_file():
+                await asyncio.sleep(0.02)
+        received = AsyncMock()
+        await tools.standard_tools[0].handler(
+            SimpleNamespace(
+                function_name="get_current_time",
+                arguments={"timezone": "Asia/Shanghai"},
+                tool_call_id="clock",
+                result_callback=received,
+            )
+        )
+        assert json.loads(received.await_args.args[0])["timezone"] == "Asia/Shanghai"
+
+
+@pytest.mark.asyncio
+async def test_cleanup_grace_period_does_not_extend_startup_timeout(studio, monkeypatch):
+    monkeypatch.setattr(brave, "node_entrypoint", lambda: ("node", Path("server.js")))
+    monkeypatch.setenv("BRAVE_MCP_STARTUP_TIMEOUT_SECS", "0.02")
+    closing = asyncio.Event()
+    release = asyncio.Event()
+
+    async def close():
+        closing.set()
+        await release.wait()
+
+    client = Mock(start=AsyncMock(), tools=asyncio.Event().wait, close=close)
+    with patch.object(studio, "BraveMCPClient", return_value=client):
+        async with AsyncExitStack() as stack:
+            try:
+                async with asyncio.timeout(1):
+                    assert await studio.load_brave_tools(stack) == []
+                    await closing.wait()
+            finally:
+                release.set()

@@ -1,0 +1,7 @@
+{
+  "name": "voice-studio-mcp",
+  "private": true,
+  "dependencies": {
+    "@brave/brave-search-mcp-server": "2.2.0"
+  }
+}
