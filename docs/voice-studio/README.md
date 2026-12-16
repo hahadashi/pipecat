@@ -1,0 +1,111 @@
+# 火山语音工作台 · 二次开发指南
+
+本项目在 Apple Silicon Mac 上运行 Pipecat 和浏览器工作台，通过火山引擎 API 完成中文实时语音对话。工作台支持多轮对话、插话停播、实时转写、逐轮延迟展示，以及本地时间、Brave 网页搜索和 GitHub 只读查询。启用后台 Agent 后，可以在通话中委派一项多步 GitHub 调查，同时继续和助手对话。
+
+| 想做什么 | 从哪里开始 |
+| --- | --- |
+| 在本机通话、定位延迟、采集对照数据 | [本地运行](#本地运行) · [指标与排查](#指标与排查) · [采集后台调查基线](#采集后台调查基线) |
+| 开始开发或交接任务 | [AGENTS.md](AGENTS.md) · 开发约束、回归命令、提交前检查 |
+| 理解一次打断或委派如何执行 | [DESIGN.md](DESIGN.md) · 管道、上下文、交付时序和代码入口 |
+| 确认版本、已验证行为和待办 | [PROGRESS.md](PROGRESS.md) · 里程碑、风险和验收场景 |
+
+## 本地运行
+
+在 Pipecat 仓库根目录执行。开发和验证时使用 Python 3.12，浏览器页面由 Pipecat runner 提供。启用 Brave 时需要 Node.js 和 `npx`。
+
+```sh
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -e '.[runner,webrtc,mcp]'
+mkdir -p log
+```
+
+已有环境可直接使用安装了本仓库的解释器，替换下文的 `.venv/bin/python`。在仓库根目录的 `.env` 中填写前三项即可体验语音对话，其余按需启用。已有文件只编辑对应条目。基础配置见 [env.example](../../env.example)，额外开关见下表及[取证预算与收尾](DESIGN.md#取证预算与收尾)。
+
+| 变量 | 用途 |
+| --- | --- |
+| `ARK_API_KEY` | 火山方舟文本模型凭证。 |
+| `VOLCENGINE_VOICE_API_KEY` | 已开通 ASR 和 TTS 的豆包语音凭证。 |
+| `VOLCENGINE_TTS_SPEAKER` | 可用的豆包 TTS 2.0 音色 ID。 |
+| `VOLCENGINE_VOICE_PROXY` | 可选。仅用于豆包 ASR 和 TTS 的显式代理，使用代理需要 `websockets` 15 或更新版本。留空时直连。曾在本机使用 `http://127.0.0.1:7897` 解决域名解析问题，实际端口以本机代理配置为准。 |
+| `BRAVE_API_KEY` | 可选。Brave 网页搜索凭证。 |
+| `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
+| `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1`，并且 GitHub MCP 成功加载全部后台工具时，前台才会注册 `delegate`。 |
+| `VOLCENGINE_BACKGROUND_DEMO` | 默认关闭。设为 `1` 后可以单独测试原生异步工具。 |
+| `VOLCENGINE_STREAM_INVESTIGATION_REPORT` | 后台调查默认 `1`，允许首句提前送 TTS。设为 `0` 可对照等待全文的表现。 |
+
+### 启动与冒烟测试
+
+下面的命令读取 `.env`，把服务日志追加到 `log/`。如果要体验调查，启动前设置 `VOLCENGINE_BACKEND_AGENT=1` 和 GitHub 读取凭证。
+
+```sh
+.venv/bin/python examples/voice/volcengine-cascade.py -t webrtc --host 127.0.0.1 --port 7860 \
+  >> log/pipecat-volc-timing.log 2>&1
+```
+
+打开 `http://127.0.0.1:7860/studio`，点「开始通话」并允许使用麦克风。Pipecat 自带调试页在 `/client/`。`.env` 和根目录 `log/` 已加入 Git 忽略规则。调试日志可能包含转写和工具调用上下文。
+
+使用上述命令启动时，服务启动阶段会发现并加载 MCP 工具。后续通话共用连接。按启动日志中的 `Preparing voice studio MCP tools` 和 `Voice studio MCP tools ready` 可以确认预加载进度。每通电话在客户端连接后直接合成「你好，可以开始说了」，开场白跳过前台 LLM。
+
+| 试说一句 | 观察点 |
+| --- | --- |
+| “用一句话介绍一下你自己。” | 查看用户定稿、助手气泡、语音输出及本轮指标。 |
+| “上海现在几点？” | 工具行出现 `get_current_time`，展开能看到参数。 |
+| “请调查我的 Pipecat 仓库，找出最近一次语音打断改动，用提交和代码解释待播音频是怎么清空的。” | 启用后台调查后，查看 `delegate` 和后续 GitHub 工具行。只出现开场白不足以确认后台可用。 |
+
+`Voice studio MCP tools ready` 表示预加载流程结束。若缺少某个工具，检查启动时的 `MCP startup failed`、`Backend Agent is unavailable` 和 `npx` 提示。GitHub 查询访问远端仓库，本地未推送的改动不会出现在结果中。
+
+## 指标与排查
+
+| 指标或事件 | 口径 |
+| --- | --- |
+| 工作台「接话」 | 本地 VAD 确认停顿，减去确认停顿所需的静音时间，到服务端开始送出回复音频。属于近似值，浏览器播放缓冲和实际扬声器出声时间在该测量范围之外。 |
+| 「LLM 首文本」 | 从这轮的模型输入到首段可见文本。如果模型先调用工具再输出正文，这项也包含等待工具和再次推理的时间。 |
+| 「TTS 首包」 | 从首段文字发往豆包 TTS，到第一包 PCM 返回。会话建立和等待首段可合成文本发生在计时开始前。 |
+| `cloud_speech_stop` → `asr_final` | 通过日志时间戳比较收到云端判停和收到定稿的间隔。 |
+| `llm_first_text` → `tts_first_audio` | 普通回复从出字到首帧音频进入管道，包括句子聚合、连接建立和合成。直接汇报另看 `report_text_to_tts` 与 `tts_buffered_audio_released`。 |
+| `volcengine_tts ... event=startup_buffer_release` | 记录开播前实际攒到的 PCM 时长，以及从收到首包到缓冲放行的额外等待。 |
+| `smallwebrtc_audio ... event=tts_playout_underrun` | 服务端音轨已经开始发送语音，队列见底至少 50 ms 后恢复供给。 |
+| `volcengine_tts ... event=synthesis_end` | `completed` 表示是否收到豆包合成完成事件。`last_audio_age_ms` 是结束时距离最后一包音频的时间，`audio_ms` 是累计收到的音频时长，`max_packet_gap_ms` 是本次 PCM 包的最大到达间隔。断连时记录本地与对端的关闭码、原因和关闭发起方。 |
+| `started_playout_discarded` | 服务端已送出首帧，随后因打断清理本地旧音频。结合 `playout_start`、`playout_stop` 排查，实际扬声器停声时间需要在浏览器侧测量。 |
+| `accepted`、`invalidated` | 后台调查的接收和失效事件。同一通话内按 `version` 追踪改查和取消，跨通话用 `investigation_benchmark` 中的 `task_id` 区分。 |
+| `result_held`、`result_dropped`、`result_delivered` | 结论暂存、丢弃或放行。放行日志的 `mode` 区分直接送 TTS 和触发前台模型汇报。实际出声还要看 TTS 和播放日志。 |
+
+```sh
+rg 'voice_timing|investigation version=|investigation_benchmark|volcengine_tts|smallwebrtc_audio|Volcengine ASR|MCP startup failed|MCP tools ready' \
+  log/pipecat-volc-timing.log
+```
+
+- 有本地停顿、迟迟没有 `cloud_speech_stop` 时，先检查输入里是否混进回声或旁人讲话。
+- 有 `cloud_speech_stop`、迟迟没有 `asr_final` 时，重点查看云端收尾和定稿。空定稿也可能产生 `turn_end`，但没有 `asr_final`。仅凭界面临时字幕无法证明文本进入了前台模型。
+- 有定稿但没有出字或音频时，依次检查 `llm_input`、`llm_first_text`、`tts_first_audio` 和 `playout_start`。
+- 只有 `result_delivered` 没有声音时，先看 `mode`。`foreground_llm` 需要后续 `llm_input`，`prepared_stream` 和 `prepared_text` 看 `report_text_to_tts`。再查 `synthesis_end`、`playout_start`、`playout_stop` 和打断事件。
+- 豆包 TTS 连接继续发送 WebSocket 心跳，并以 15 秒的消息接收超时判断连接是否还能输送数据。
+- 若豆包连接失败并报 `gaierror`，先验证 `openspeech.bytedance.com` 能否从服务进程所在环境解析，以及显式代理端口是否正在监听。
+
+## 采集后台调查基线
+
+单独启动一个启用了 `VOLCENGINE_BACKEND_AGENT=1` 的服务实例。测试期间这个实例只接收基线脚本发起的会话。将服务输出重定向到单独的日志文件，再在另一个终端运行脚本。下面示例使用端口 `7876`。
+
+```sh
+VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py \
+  -t webrtc --host 127.0.0.1 --port 7876 >> log/pipecat-investigation-benchmark.log 2>&1
+```
+
+```sh
+.venv/bin/python scripts/volcengine-investigation-benchmark.py \
+  --offer-url http://127.0.0.1:7876/api/offer --log log/pipecat-investigation-benchmark.log --runs 3
+```
+
+[基准脚本](../../scripts/volcengine-investigation-benchmark.py) 通过 RTVI 发送固定文本，以 `29b8c7e7` 为历史截止点。它会调用方舟、GitHub MCP 和语音合成，可能产生费用。文本注入跳过了麦克风和 ASR，不能用来验收开口与判停。每批输出 `log/investigation-benchmarks/<批次>/runs.jsonl`。
+
+| 要回答的问题 | 如何读一条记录 |
+| --- | --- |
+| 调用了几次工具？ | `tool_calls` 统计模型发起的调用，`mcp_calls` 统计实际 MCP 请求尝试，`tool_reuses` 统计成功结果复用。 |
+| 拿到目标补丁后还查了什么？ | 从 `first_expected_patch_ms` 定位补丁到达时间。比较 `tool_calls_after_expected_patch` 和 `mcp_calls_after_expected_patch`，再用 `expected_patch_cited` 检查是否引用了目标提交。 |
+| 第一声为什么来得晚？ | 对齐首句 `first_report_sentence_ms`、首份口语稿 `first_candidate_output_ms` 和调查就绪 `result_ready_ms`。这些值从调查受理开始计时。`confirmation_to_report_ms` 从确认语结束算到服务端开始汇报。 |
+| 是否在等待前台？ | `delivery_mode` 区分[三种交付方式](DESIGN.md#首帧前后的处理)。`ready_to_delivery_ms` 为负表示完整口语稿就绪前已启动交付，正值表示就绪后才放行。 |
+| 中途是否断流？ | `report_queue_gaps` 和 `report_queue_gap_ms` 记录汇报期间至少 50 ms 的队列空档次数与总时长。结合 `report_synthesis_completed`、打断记录和客户端听感判断原因。 |
+
+比较首句策略时，固定提示词、模型和开播缓冲，设置 `VOLCENGINE_STREAM_INVESTIGATION_REPORT=0` 等待全文，与默认值 `1` 对照。比较收尾策略时，固定 MCP 次数上限与总结时间，分别运行 `observe` 和 `enforce`。切换环境变量后重新启动专用实例。检查 `budget_would_block_calls`、`budget_blocked_calls`、`budget_summary_reason` 和 `budget_summary_to_ready_ms`，同时核对汇报与实际取得的证据。
+
+**判读边界**　`outcome=answer` 表示有后台文本，`delivery=delivered` 表示前台放行。即使 `error` 为空也要检查 `report_synthesis_completed`，并核对播放或中断事件。当前脚本只对直接汇报路径额外等待播报，前台重述路径可能缺少播放观测。缺失数据标为未验证。相关样本见[进度记录](PROGRESS.md#实测与复现记录)。

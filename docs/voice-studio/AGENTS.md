@@ -1,0 +1,54 @@
+# 火山语音工作台 · 二次开发约定
+
+本文件面向维护火山语音工作台的开发者和编码助手。Pipecat 通用开发规范见[仓库根目录 AGENTS.md](../../AGENTS.md)。本文件放在 `docs/voice-studio/`，编辑 `examples/`、`src/` 或 `tests/` 时，目录级指令发现机制可能不会自动加载它。交接相关任务时可直接引用本文件。
+
+## 接手任务
+
+1. 阅读 [PROGRESS.md](PROGRESS.md) 了解哪些行为已验证，哪些是待办。用 `git status --short` 和 `git log -1 --oneline` 区分当前工作区与已提交版本。分析实测日志时另查服务启动时间和对应代码版本。
+2. 从 [DESIGN.md 的代码索引](DESIGN.md#本地代码入口) 找到负责该行为的组件。核对启动时的开关、模型、工具注册和本次通话实际路径。
+3. 运行、日志和基准命令见 [README.md](README.md)。排查通话问题先对齐时间、会话和调查 ID，保留既有日志及本地未提交改动。
+
+## 修改边界
+
+| 涉及的行为 | 首选修改位置 | 需要保持的约定 |
+| --- | --- | --- |
+| 提示词、工具名单、服务组装、页面 | [examples/voice](../../examples/voice) 中的 `volcengine-*` 和 `volcengine_*` 文件 | 可选工具缺失时保留基本语音对话。GitHub 维持只读和前后台独立工具名单。 |
+| 调查受理、取消、改查、交付 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 一通电话一项当前调查。旧版本先失效再取消，迟到的结果不能触发旧汇报。 |
+| 取证、缓存、预算、Worker 回收 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 每次调查使用独立上下文和缓存。只复用同一调查里工具名和参数都相同的成功结果。 |
+| 云端协议、音频与中断 | [火山语音适配器](../../src/pipecat/services/volcengine) | 保留云端开口、临时转写、最终转写和话轮结束之间的区别。 |
+| 原生聚合器、MCP、WebRTC | [Pipecat 核心](../../src/pipecat) | 涉及通用行为时，同时验证未开启后台调查的路径和对应原生测试，避免把工作台的业务判断写入通用框架。 |
+
+## 交互约定
+
+- **前台优先。** 保持帧处理快速。耗时工作使用 Pipecat 管理的任务和 Worker。确认语与后台调查可以并行，前台占用期间只准备汇报文本，不抢先合成汇报音频。
+- **区分停播和取消。** 云端开口触发话轮和打断。送出首帧后清空该段剩余音频，不自动续播。插问时间可以保留仍在执行的调查。取消和改查要求作废旧版本。
+- **区分调查和原生工具。** `delegate` 与前台异步 `list_commits` 各有回传路径。改动停说或推理触发逻辑时，两条路径分别测试，检查遗漏及重复汇报。
+- **保留证据边界。** 区分下载回执、文件正文、提交补丁和实际测试结果。工具返回成功或 SHA 命中只能说明部分事实。报告缺失项目，避免把未核实内容写成结论。
+- **分开记录状态。** 结论就绪、交付放行、收到合成首包、服务端发送首帧、正常播完分别取证。离线测试记录帧或事件，真实通话补充听感和页面表现。
+
+## 离线回归
+
+在仓库根目录执行。沿用[本地运行环境](README.md#本地运行)即可。测试环境还需要 `pytest` 和 `pytest-asyncio`，已有仓库开发依赖时可跳过安装。
+
+```sh
+.venv/bin/python -m pip install pytest pytest-asyncio
+```
+
+下列命令清空仓库默认的并行参数，单进程运行，不依赖真实 API 凭证。
+
+```sh
+.venv/bin/python -B -m pytest -o addopts='' -p no:cacheprovider -q \
+  tests/test_volcengine_investigations.py tests/test_volcengine_tts.py \
+  tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
+  tests/test_context_aggregators_universal.py
+```
+
+- 调查交付回归重点看 [TestInvestigationForegroundHandoff 和 TestInvestigationEmptyTurnPipeline](../../tests/test_volcengine_investigations.py)。用 `run_test()` 构造先后顺序，断言写入内容、推理帧次数和失效版本行为。
+- 修改判停、MCP 或传输层时，按影响范围补跑 [test_user_turn_controller.py](../../tests/test_user_turn_controller.py)、[test_mcp_service.py](../../tests/test_mcp_service.py) 或 [test_smallwebrtc_transport.py](../../tests/test_smallwebrtc_transport.py)。记录跳过和失败的测试。
+- 涉及实际语音、代理、模型或远端 MCP 时，参考[语音验收场景](PROGRESS.md#语音验收场景)和[真实服务基准](README.md#采集后台调查基线)。记录测试输入、运行版本、模式、样本量和计时起止点。脚本发送文本时无法验证 ASR。
+
+## 文档与提交
+
+- 配置、启动和排查变更写入 [README.md](README.md)，架构和行为决策写入 [DESIGN.md](DESIGN.md)，验证证据、风险、验收条件和下一步写入 [PROGRESS.md](PROGRESS.md)。长期开发约定维护在本文件。
+- 密钥放在根目录 `.env`，原始日志和基准数据放在 `log/`。两者均由 [Git 忽略规则](../../.gitignore) 排除。文档只保留脱敏摘要，不提交凭证、私人录音和完整对话。
+- 提交说明使用中文，写清改动范围和行为。提交前检查 `git status --short` 和 `git diff --check`，同时留意新增文件。推送前核对远端，个人 fork 为 `origin`，原生仓库为 `upstream`。

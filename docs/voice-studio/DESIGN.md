@@ -1,0 +1,206 @@
+# 火山语音工作台 · 技术方案与架构决策
+
+[运行指南](README.md) · [开发约束](AGENTS.md) · [验证与待办](PROGRESS.md)
+
+工作台选择三阶段级联。ASR 负责听写和提供开口信号，文本模型负责对话和选择工具，TTS 负责合成。用户说话时，前台优先响应新话轮，后台调查可以继续。调查能否继续执行、结论能否交给前台、音频能否继续播放分别判断。
+
+## 总体架构
+
+```mermaid
+flowchart TD
+    Mic["浏览器麦克风"] --> In["SmallWebRTC 输入"]
+    In --> STT["豆包实时 ASR"]
+    STT --> User["用户聚合器"]
+    User --> Context["前台 LLMContext"]
+    Context --> LLM["方舟 DeepSeek"]
+    LLM --> TTS["豆包双向流式 TTS"]
+    TTS --> Out["SmallWebRTC 输出"]
+    Out --> Speaker["浏览器播放"]
+    Out --> Assistant["助手聚合器"]
+    Assistant --> Context
+    LLM <-->|前台工具| MCP["时间 / Brave / GitHub 只读 MCP"]
+    LLM -->|delegate| Manager["InvestigationManager"]
+    Manager --> Harness["InvestigationHarness"]
+    Harness --> Worker["BackendLLMWorker 和独立上下文"]
+    Worker <-->|只读 GitHub 子集| MCP
+    Worker -->|工具和汇报事件| Harness
+    Harness -->|经管理器附加版本和话轮| Gate["助手聚合器检查交付条件"]
+    Gate -->|同一话轮的口语稿| TTS
+    Gate -->|需要前台重述的结论| Context
+```
+
+Mac 上运行 SmallWebRTC、Python 管道、Silero VAD 和本地时钟工具。识别、文本推理和语音合成调用云 API。Pipecat 的 `PipelineWorker` 和 `WorkerRunner` 管理会话生命周期。前台用户与助手聚合器维护同一份 `LLMContext`，每次委派的后台 Agent 则有独立的上下文。浏览器用 RTVI 数据通道接收转写、发言状态、工具事件与时序指标。
+
+图中箭头同时表示音频、文本和控制事件。实际帧管道按输入、ASR、用户聚合器、前台 LLM、TTS、输出和助手聚合器的顺序连接。助手聚合器更新上下文后，只有需要新回复时才触发下一次推理。调查交付检查也在这个聚合器内执行。
+
+早期比较过 LiveKit Server、LiveKit Agents、AmphionLive 和 Realtime-Venus。当前选用 Pipecat 的显式帧管道，方便分别替换 ASR、LLM 和 TTS。SmallWebRTC 足以覆盖单机浏览器体验，LiveKit Server 可以等到需要房间或更多客户端时再评估。
+
+| 阶段 | 服务和协议 | 当前配置 |
+| --- | --- | --- |
+| ASR | 豆包实时识别，JSON WebSocket | `seed-asr-realtime-2.0`，16 kHz PCM，`delay=low`，`server_vad`，静音阈值 800 ms。 |
+| LLM | 火山方舟，北京区 OpenAI 兼容 Chat Completions | `deepseek-v4-1-flash-economy-261017`，流式输出，深度思考关闭。 |
+| TTS | 豆包双向流式合成，二进制 WebSocket | `seed-tts-2.0` 资源，配置 2.0 音色，24 kHz PCM，每次助手回复一个合成会话。 |
+
+接口参考　[豆包实时 ASR](https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition?lang=zh) · [豆包双向 TTS](https://docs.volcengine.com/docs/doubao-voice/bidirectional-streaming-text-to-speech-websocket?lang=zh) · [方舟 OpenAI 兼容接入](https://docs.volcengine.com/docs/ark/compatible-with-openai-sdk?lang=zh) · [DeepSeek 模型说明](https://console.volcengine.com/ark/region%3Acn-beijing/docs/deepseek-v4-1-flash)
+
+## 开口、打断和判停
+
+| 事件 | 当前行为 |
+| --- | --- |
+| `input_audio_buffer.speech_started` | 豆包检测到语音段开始。ASR 适配器发出 `ProposedUserStartedSpeakingFrame`，Pipecat 开启用户话轮并广播 `InterruptionFrame`。云端开口事件可以早于任何文字。 |
+| `conversation.item.input_audio_transcription.partial` | 变成 `InterimTranscriptionFrame`，用于实时字幕。 |
+| `input_audio_buffer.speech_stopped` | 记录云端判停时间。 |
+| `conversation.item.input_audio_transcription.completed` | 有文字时先发送定稿帧。即使转写为空也会发出 `ProposedUserStoppedSpeakingFrame`。只有有效定稿才作为用户文本进入 LLM 上下文。 |
+
+工作台使用 `ExternalUserTurnStrategies`，由豆包的 `speech_started` 统一触发开口和打断。本地 Silero 继续运行，用于记录语音起止和估算接话延迟。它的停说事件也会影响框架的超时判断。当前开口策略没有文本门槛，因此咳嗽、回声或旁人讲话仍可能误触发。豆包的 800 ms 控制云端静音判停，收到判停后还要等待定稿。Pipecat 也保留默认 5 秒的兜底检查，满足话轮已开启、框架判断用户不再说话且没有等待中的判停决策时才结束话轮。
+
+**停播以服务端送出第一帧为界。** 如果 SmallWebRTC 的音轨已从 `RawAudioTrack.recv()` 送出本次回复的首帧语音，收到云端开口后立即清理本地可打断的旧音频队列，包括输出传输层和 WebRTC 音轨中仍未发出的帧。随后到达的同批旧音频也会被丢弃。仍可取消的 TTS 会话在后台发送 `CancelSession`，本地停播无需等待远端确认。首帧尚未送出时沿用 Pipecat 常规打断流程。待交付结论与已进入 TTS 的结论处于不同状态，详见[首帧前后的处理](#首帧前后的处理)。
+
+普通回复和调查汇报使用同一套停播规则。已发出的音频可能在浏览器缓冲里留下一小段尾音。已开始播放并被打断的音频会清空，之后没有自动续播。停播和后台调查取消是两个动作，调查是否继续由前台后续是否执行 `delegate` 的 `replace` 或 `cancel` 决定。
+
+工作台在用户开口后的下一次 `bot-llm-started` 切换助手气泡。同一轮工具调用后的补充推理沿用本轮气泡，打断前迟到的字幕仍归上一条回复。
+
+浏览器以 `echoCancellation: true` 和 `noiseSuppression: true` 请求麦克风轨道。回声消除的实际效果受浏览器、音量和设备影响，可用音轨的 `getSettings()` 核实生效配置。
+
+## 文本与合成如何流动
+
+方舟持续返回文本增量。Pipecat 当前使用默认的 `SENTENCE` 聚合策略，确认句子边界后用 TTS `TaskRequest` 送出文本。多句回复可以边生成边合成，短回复的剩余文字会在 LLM 回复结束时刷新。普通回复收到 PCM 即交给输出端，文本送完后发送 `FinishSession` 并收取尾部音频。这样保留了逐句合成的断句效果，也引入了等待首句和建立合成会话的时间。
+
+## MCP 工具
+
+| 工具 | 接入方式 | 示例问法 |
+| --- | --- | --- |
+| `get_current_time` | 本地 stdio MCP Server，使用 IANA 时区，默认 `Asia/Shanghai`。 | 上海现在几点？ |
+| `brave_web_search` | 配置 Key 后，通过官方 Brave Search MCP 的 stdio 入口加载网页搜索。 | 帮我搜一下中国国家图书馆的官网。 |
+| `list_commits`、`list_issues`、`issue_read`、`list_pull_requests`、`pull_request_read`、`get_file_contents` | 配置 Token 后，通过 GitHub 官方 Streamable HTTP MCP 连接，开启只读并限制工具名单。 | 我的 Pipecat 仓库最近三次提交改了什么？ |
+
+使用同步注册的工具时，同一次模型回复中的调用默认并行，Pipecat 等同批调用结束后再触发后续推理。需要依赖前一步结果时，由模型分批调用。默认工具在打断时取消本地调用，远端请求是否真正停止取决于工具服务。工作台以调用 ID 关联状态，显示工具名和执行状态，并支持展开本次参数。GitHub MCP 查询的是远端仓库。
+
+前台 `list_commits` 用 Pipecat 原生异步工具机制注册，设置 `cancel_on_interruption=False`、`cancellable_by_llm=True`，单次超时 30 秒。用户插问其他问题时，查询可以继续，返回后由前台汇报。明确要求取消该查询时，前台模型可以调用 `cancel_list_commits`。可选的 `run_background_demo` 用同一套机制返回 20 秒后的测试口令。工具是否随打断取消由注册配置决定，使用哪个工具由前台模型根据提示词和对话决定。
+
+## 后台调查与结果交付
+
+时间、搜索和单步仓库查询通常交给前台工具。需要列提交、阅读相关改动、交叉核对并归纳证据时，前台模型可以调用 `delegate`。模型依据请求语义和上下文选择路径，「后台」一词只是语义线索。每通电话同时只保留一项调查，一项调查内部可以调用多个工具。
+
+| 阶段 | 当前实现 |
+| --- | --- |
+| 1. 委派与版本 | `start` 和 `replace` 传入完整调查目标和仓库信息。`start` 遇到仍在运行的调查会返回 `investigation_in_progress`。`replace` 先让旧版本失效，再启动新版本。`cancel` 和通话断开会使当前版本失效，并请求取消仍在运行的任务。 |
+| 2. 前台交付 | 从用户开口起，调查结论暂存于前台 `LLMContext` 之外。用户说完后的推理、工具链和回复输出期间继续暂存。回复完成后，仍在委派轮次的口语结论可直接进入 TTS。如果用户已进入新话轮，按现有逻辑写入前台上下文，结合新对话触发汇报。 |
+| 3. 首帧后停播 | 如果调查汇报已送出第一帧，新开口会按普通回复规则清空该段剩余音频。用户继续问时间会得到新回复，已经被打断的调查音频不会自动接着播。 |
+
+### 上下文和回传通道
+
+| 组件 | 拥有的状态 | 决策与输出 |
+| --- | --- | --- |
+| 前台 LLM 和用户聚合器 | 通话上下文、当前用户话轮 | 选择直接回答、前台工具或 `delegate`。委派时写清仓库、调查目标和用户要求。 |
+| `InvestigationManager` | 当前调查、`version`、`task_id`、`origin_turn` | 受理、失效、取消和替换。将工具事件发回工作台，将候选口语稿或结论交给助手聚合器。 |
+| `InvestigationHarness` | 每次调查的预算、缓存、在途工具和候选汇报 | 管理 Worker 生命周期、限制取证、观察流式文本并在结束时回收资源。 |
+| `BackendLLMWorker` | 本次调查的独立 `LLMContext` | 根据调查请求及实际返回的工具结果决定下一步，生成可播报的结论。 |
+| `InvestigationAggregator` 和 `InvestigationTTS` | 当前话轮、前台回复、待交付结论、合成上下文 | 在前台空闲时重新校验版本，选择直接合成或交给前台模型重述。 |
+
+后台 Worker 在服务进程内运行。每次委派创建独立上下文和缓存，共用服务端预加载的 MCP 连接。后台只可用 `list_commits`、`get_commit`、`get_file_contents`。Harness 通过 Pipecat 后端会话发送请求，接收 `BackendToolCall`、`BackendOutput` 和 `BackendIdle` 等事件。工具进度可以先显示，完整汇报取最后一条可播报且非思考内容的输出。原始工具历史留在后台。
+
+同一通电话里，`version` 判断调查是否有效，`origin_turn` 判断是否仍处于发起调查的话轮。插问时间只改变话轮，改查会使旧版本失效。`task_id` 用于跨日志关联一次调查，`tool_call_id` 标识单个工具调用。语音管道各模块没有共用一个全局轮次 ID。
+
+### 交付时序
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant F as 前台对话
+    participant B as 后台调查
+    participant G as 助手聚合器
+    participant T as TTS 与输出
+    U->>F: 调查最近一次打断改动
+    F->>B: delegate 提交调查目标
+    B-->>F: 返回受理状态和版本
+    par 前台确认
+        F->>T: 好，我去查一下
+        T-->>G: 确认结束或被打断
+    and 后台取证
+        B->>B: 查询 GitHub 并生成口语稿
+        B-->>G: 首句候选或完整结论
+    and 监听用户
+        opt 汇报放行前用户插话
+            U->>F: 开口
+            F->>G: 暂停交付，等待新话轮处理
+        end
+    end
+    alt 确认播完且仍是原话轮
+        G->>T: 有效口语稿直接合成
+    else 插问时间
+        F->>T: 先播报时间
+        T-->>G: 前台回复结束
+        G->>F: 将有效的完整结论写入上下文
+        F->>T: 结合新对话汇报
+    else 只有临时转写
+        F->>G: 话轮结束且助手侧处理停说
+        G->>F: 重新检查并交付有效的完整结论
+        F->>T: 汇报一次
+    else 用户取消或改查
+        F->>B: 使旧版本失效，取消旧执行
+        G->>G: 丢弃旧结论
+    end
+```
+
+图中展示汇报候选先于插话处理结束到达的情况。前台可以立即处理新问题或执行取消。如果后台稍后才产生结果，仍按到达时的版本和话轮检查。
+
+- **确认语**　成功委派时，如果同一回复已经输出可播文字且只有这一项调用，受理回执使用 `run_llm=False`。等回执和前台回复均处理完再放行，避免重复确认。其他工具还需要模型处理时保留后续推理。
+- **暂存**　用户开口立即暂停交付。等待 ASR 定稿、前台推理、工具返回和前台播报期间，结论留在前台上下文之外，避免取消意图尚未处理就触发旧汇报。后台取证和撰稿仍可继续。
+- **空话轮**　用户侧结束话轮和助手侧收到 `UserStoppedSpeakingFrame` 可能先后到达。跨话轮的结论需等助手侧也不再认为用户正在讲话。两个时点都重新检查待交付项，取出后先清空暂存位再重新排队，防止重复交付。此检查仅覆盖调查结果，普通异步工具走原生聚合器。
+- **版本失效**　先清除当前版本及暂存结果，再请求取消执行。已排队的结论在处理和进入 TTS 时重新核验。任务已执行完仍可能有待交付结论，不能靠后台任务是否结束判断能否播报。
+
+## 调查取证
+
+后台单次工具调用超时为 30 秒，整个调查的执行窗口为 90 秒。单个补充查询超时后，已经取得的结果仍留在后台任务上下文，模型可以继续归纳已有证据并说明未核实的部分。整个调查超时或执行失败时，当前版本会返回未完成提示。若流式汇报已被 TTS 接收，则尽量在同一次汇报中说明剩余细节未完成。
+
+后台模型根据提示词决定取证顺序和证据是否充分。调查单项代码改动时，后台模型优先读取请求中明确指定的提交。若该 SHA 是历史截止点且对应改动与问题无关，会沿历史继续筛选。没有指定 SHA 时，先列出候选提交并读取最相关的 diff。模型能引用提交和关键改动、解释它怎样回答原问题时，就直接总结。只有关键证据缺失或互相矛盾时，才追加查询。用户明确要求比较多项改动时，按要求覆盖调查范围。
+
+每次后台调查单独缓存只读 GitHub 工具的成功文本结果。工具名和完整参数相同的调用可以复用，参数对象的字段顺序不影响匹配。并发请求同一个结果时，后到的调用先等前一个结束。失败、取消或带有嵌入资源的下载回执没有进入缓存，后续调用可再查。每次开始或改查都创建独立缓存。
+
+### 取证预算与收尾
+
+Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余调用次数和剩余取证时间。默认 `observe` 模式只记录触发预算的时点。启用 `enforce` 后，每次真正发出的 MCP 请求占用一个名额，任务内缓存命中直接复用。正在执行的查询达到取证截止时间时，会以未核实结束。到达次数或时间上限后，下一次模型推理使用已有工具结果。Harness 将 `tool_choice` 设为 `none`，提示模型区分已核实内容和证据缺口。
+
+| 环境变量 | 默认值 | 用途 |
+| --- | --- | --- |
+| `VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE` | `observe` | `observe` 记录预算决策，`enforce` 执行预算和收尾。 |
+| `VOLCENGINE_INVESTIGATION_MAX_MCP_CALLS` | `6` | 每项调查可发起的 MCP 请求次数。 |
+| `VOLCENGINE_INVESTIGATION_SUMMARY_RESERVE_SECS` | `20` | 默认取证窗口为 90 − 20 = 70 秒。取值大于 0 且小于 90。 |
+
+预算约束与回答质量分开判断。`observe` 仍受总执行窗口和单次工具超时约束。`enforce` 可限制外发请求并给下一次推理安排收尾，已经开始的模型推理仍可能占用预留时间。一次 `get_commit` 中至少有一个文件带非空 patch，程序就可以记录该提交。SHA 匹配能说明引用了哪个提交，无法证明每个文件的正文都已读取。证据缺口见[待办与验收标准](PROGRESS.md#待办与验收标准)。
+
+## 首句流式汇报
+
+确认语播放期间，后台可以提前准备汇报文本。模型以 `>>` 开始最终回复且没有未完成的工具调用时，Harness 尝试提取首句。句子需以中文句末标点 `。`、`！` 或 `？` 结束，且包含能唯一匹配已收到补丁的 7 至 40 位提交 SHA。开启流式汇报后，满足条件的首句可以在 `BackendIdle` 之前进入交付检查。关闭此开关仍记录首句就绪时间，便于做对照。TTS 接收前再次校验任务版本、话轮和前台状态。后续完整句子继续写入同一个火山 TTS 会话，后台结束时提交最后剩余的文字并结束文本输入。
+
+首句提前交付的条件未满足时，等待完整结论并使用原有的交付路径。若用户已开启新话轮，尚未进入 TTS 的首句候选让位给完整结论，按前台上下文路径交付。直接汇报在收到至少 500 ms 的 PCM 后开始输出，合成正常结束时会立即放行不足 500 ms 的短音频。汇报显示在一个助手气泡中，已开始播报的音频沿用首帧后的打断规则。
+
+### 首帧前后的处理
+
+| 交付方式 | 触发点 | 下一步 |
+| --- | --- | --- |
+| `prepared_stream` | 同一话轮的首句候选在流式汇报结束前获准合成 | 首句进入 TTS，后续句子在同一会话追加。 |
+| `prepared_text` | 有完整口语稿且发起话轮未改变 | 全稿按句送入同一个合成会话。 |
+| `foreground_llm` | 已经换轮，或没有可直接播报的口语稿 | 写入完整结论并请求前台推理，再按普通回复合成。 |
+
+`result_delivered` 记录交付放行。直接汇报在 TTS 接收时就能记录该事件，此后还有建连、接收 PCM、缓冲和 WebRTC 取帧。500 ms 表示已合成音频的时长，实际等待时间取决于供给速度。若在 TTS 接收后、音轨送出首帧前插话，当前实现可能已把结论视为交付。这个窗口的保留与撤销行为仍需独立验证。已送首帧后沿用立即打断、不自动续播的约定。
+
+## 本地代码入口
+
+| 文件 | 职责 |
+| --- | --- |
+| [volcengine-cascade.py](../../examples/voice/volcengine-cascade.py) | 服务组装、话轮策略、MCP 注册、时序事件上报。 |
+| [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付。 |
+| [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |
+| [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标和工具参数。 |
+| [volcengine-time-mcp.py](../../examples/voice/volcengine-time-mcp.py) | 本地只读时间查询。 |
+| [stt.py](../../src/pipecat/services/volcengine/stt.py) | ASR WebSocket 会话、音频上传、转写与话轮事件转换。 |
+| [tts.py](../../src/pipecat/services/volcengine/tts.py) | TTS 二进制协议、音频流、首包计时和取消。 |
+| [_socket.py](../../src/pipecat/services/volcengine/_socket.py) | 豆包语音 WS 连接和可选代理。 |
+| [mcp_service.py](../../src/pipecat/services/mcp_service.py) | Pipecat MCP 工具发现和调用。 |
+| [SmallWebRTC transport.py](../../src/pipecat/transports/smallwebrtc/transport.py) | 服务端音轨首帧状态与待发送语音清理。 |
+| [llm_response_universal.py](../../src/pipecat/processors/aggregators/llm_response_universal.py) | 原生用户与助手聚合器、工具结果和推理触发。 |
+| [user_turn_controller.py](../../src/pipecat/turns/user_turn_controller.py) | 话轮状态和判停兜底条件。 |
+| [backend_llm_worker.py](../../src/pipecat/workers/llm/backend_llm_worker.py) | Pipecat 后台会话与 Worker 事件。 |
+| [volcengine-investigation-benchmark.py](../../scripts/volcengine-investigation-benchmark.py) | 固定问题、事件对齐和指标汇总。 |
