@@ -2,7 +2,7 @@
 
 [整体架构](DESIGN.md) · [开发约束](AGENTS.md) · [实施进度](PROGRESS.md#待办与验收标准)
 
-**状态：方案草案，代码基线为 `6a8875a48`。** 当前只有 GitHub 支持后台调查。Brave 已支持前台搜索。本文的任务定义、动态路由和跨来源调查均未实现。
+**通用化阶段 1 已实现。** 应用目前只注册 GitHub 后台调查，Brave 仍用于前台搜索。动态注册、路由和跨来源调查尚未实现。
 
 ## 1. 目标与边界
 
@@ -30,8 +30,8 @@ flowchart LR
 | 位置 | 当前行为 | 影响 |
 | --- | --- | --- |
 | [服务组装与工具发现](../../examples/voice/volcengine-cascade.py) | 启用后台开关且 GitHub 同时提供 `list_commits`、`get_commit`、`get_file_contents` 才注册委派。后台提示词规定查提交和读补丁的顺序。 | 单独加载 Brave 无法发起后台调查。 |
-| [委派与任务管理](../../examples/voice/volcengine_investigations.py) | `delegate` 的说明要求 GitHub 仓库。管理器处理版本、取消、确认语和回传。 | 任务描述需要解耦，版本管理可以沿用。 |
-| [执行与证据](../../examples/voice/volcengine_investigation_harness.py) | 预算对象保存 `patch_commits`，缓存和工具事件均可记录补丁。提前汇报的首句必须引用匹配的 SHA。 | 单纯替换工具列表仍会让网页调研受 GitHub 规则约束。 |
+| [委派与任务管理](../../examples/voice/volcengine_investigations.py) | `delegate` 从当前任务定义读取描述和请求说明。管理器处理版本、取消、确认语和回传。 | 入口仍只接受一类任务。 |
+| [执行与证据](../../examples/voice/volcengine_investigation_harness.py) | 每次执行创建独立策略，策略处理证据、首句条件和日志字段。 | GitHub 策略检查 SHA，其他任务可定义自己的条件。 |
 | [工作台](../../examples/voice/volcengine-studio.html)与[基准脚本](../../scripts/volcengine-investigation-benchmark.py) | 工具展示按名称分类，基准场景使用固定仓库与提交。 | 新任务需要独立识别和评价，避免把网页搜索计入 GitHub 指标。 |
 
 SHA 校验仅影响首句提前放行。完整结论仍可能通过原路径交付。历史样本中，模型看到了下载回执，未收到嵌入资源里的正文，却声称读完源码。详见[实测记录](PROGRESS.md#实测与复现记录)。
@@ -66,9 +66,13 @@ flowchart TD
 | 任务定义 | 声明所需工具、业务提示词、证据提取和汇报规则。规则判断客观条件，模型判断语义相关性。 |
 | 前台交付与 TTS | 处理说话状态、版本、插问、合成和打断。后台完成时仍需检查当前是否适合开口。 |
 
-## 4. 任务定义草案
+## 4. 任务定义与证据策略
 
-`TaskDefinition` 是拟议的配置边界。下表中的类型名仅用于说明，当前 `delegate` 只接受 `operation` 和 `request`。
+[TaskDefinition](../../examples/voice/volcengine_task_definition.py) 固定任务名、委派与请求说明、后台提示词、工具名和证据策略工厂。启动时应用根据 [GITHUB_RESEARCH](../../examples/voice/volcengine_github_research.py) 选择工具。每次运行都创建新的 `EvidencePolicy`、预算、缓存和 Worker。默认策略等待完整结论，工具目标字段默认为空。
+
+缓存拿到可复用结果时先调用 `observe_tool_result`，让模型输出首句前就能看到证据状态。Worker 回传最终工具事件时再次调用该方法并发布基准事件。策略应能重复处理同一结果。GitHub 策略使用集合记录 SHA，保留 `patch_received`、`patch_commits` 和 `cited_patch_commits` 指标。
+
+下表右栏为规划。当前 `delegate` 只接受 `operation` 和 `request`，任务名仅供程序内部使用。
 
 | 定义项 | `github_research` | `web_research` |
 | --- | --- | --- |

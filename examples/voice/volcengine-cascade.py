@@ -29,6 +29,11 @@ from loguru import logger
 from mcp import StdioServerParameters
 from mcp.client.session_group import StreamableHttpParameters
 from mcp.types import TextContent
+from volcengine_github_research import (
+    GITHUB_DELEGATION_INSTRUCTION,
+    GITHUB_READ_TOOLS,
+    GITHUB_RESEARCH,
+)
 from volcengine_investigation_harness import (
     InvestigationBudgetSettings,
     InvestigationHarness,
@@ -41,6 +46,7 @@ from volcengine_investigations import (
     InvestigationTTS,
     InvestigationUserAggregator,
 )
+from volcengine_task_definition import TaskDefinition
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
@@ -96,17 +102,6 @@ from pipecat.workers.runner import WorkerRunner
 load_dotenv()
 
 
-GITHUB_READ_TOOLS = (
-    "get_file_contents",
-    "issue_read",
-    "list_commits",
-    "list_issues",
-    "list_pull_requests",
-    "pull_request_read",
-)
-
-
-GITHUB_BACKEND_TOOLS = ("list_commits", "get_commit", "get_file_contents")
 ARK_MODEL = "deepseek-v4-1-flash-economy-261017"
 ARK_URL = "https://ark.cn-beijing.volces.com/api/v3"
 
@@ -250,19 +245,7 @@ async def run_bot(
             "用户明确要求取消查询时，调用 cancel_list_commits。"
         )
 
-    backend_instruction = ""
-    if backend_tools is not None:
-        backend_instruction = (
-            "多步仓库调查、需要读改动给依据的问题交给后台 Agent。"
-            "调用 delegate 时，开始调查用 operation=start，改查目标用 replace，"
-            "取消调查或用户不想听其结果时用 cancel。"
-            "start 和 replace 的 request 都写明完整调查目标、GitHub 仓库和用户最新要求。"
-            "先调用 delegate，工具调用前不要播报确认或进度。以工具返回状态为准。"
-            "成功提交或改查时只说一句简短确认，例如「好，我去查一下」。"
-            "无需复述任务或承诺汇报细节。收到调查结果时忠实汇报一次。"
-            "时间、网页搜索和单次 GitHub 查询直接使用前台已有工具。"
-            "用户问别的事情时正常回答，保留后台调查。"
-        )
+    backend_instruction = GITHUB_DELEGATION_INSTRUCTION if backend_tools is not None else ""
 
     voice_key = os.environ["VOLCENGINE_VOICE_API_KEY"]
     stt = VolcengineSTTService(api_key=voice_key)
@@ -298,7 +281,9 @@ async def run_bot(
             timeout_secs=30,
         )
 
-    def create_backend(tool_cache: InvestigationToolCache) -> BackendLLMWorker:
+    def create_backend(
+        tool_cache: InvestigationToolCache, definition: TaskDefinition
+    ) -> BackendLLMWorker:
         assert backend_tools is not None
         return BackendLLMWorker(
             llm=OpenAILLMService(
@@ -307,26 +292,7 @@ async def run_bot(
                 function_call_timeout_secs=30,
                 settings=OpenAILLMService.Settings(
                     model=ARK_MODEL,
-                    system_instruction=(
-                        "你是后台 GitHub 只读调查助手。默认仓库是 hahadashi/pipecat。"
-                        "调查一项代码改动时，读取候选提交要直接用 get_commit(detail=full_patch)，"
-                        "首次不指定 perPage，避免先读统计或只取少量文件再查一次。"
-                        "如果请求指定了提交 SHA，第一步只查这一条，等结果回来后再决定是否列提交历史。"
-                        "若 SHA 是历史截止点，只有该提交与问题相关时才把它作为答案，否则沿它向前查。"
-                        "没有明确 SHA 时，先列出最多六条提交，从最可能相关的一条开始读 diff。"
-                        "每次拿到结果先判断能否回答原问题。对于一项代码改动，确认相关提交、读到对应 "
-                        "diff、能说明关键改动如何产生用户问到的行为，就立即结束工具调用。"
-                        "在最终结论中给出对应的 SHA、文件或函数，以及实际改动。"
-                        "只有影响答案的关键证据缺失或相互矛盾时才继续查，且仅查询缺失的部分。"
-                        "例如 diff 已说明行为时，不再读取整份文件、测试或另一条提交来重复确认。"
-                        "用户明确要求比较多个提交或核实其他部分时，仍按要求覆盖这些范围。"
-                        "补充查询超时或失败时，如果已有证据能回答一部分，直接总结该部分并指出未核实之处。"
-                        "没有可靠证据时说明原因。进度只写内部备注。最终回复用 >> 开头，"
-                        "直接写给语音用户听的中文口语，默认两到三句，保留关键依据。"
-                        "第一句直接回答核心问题，包含已核实的提交 SHA，用中文句号结束。"
-                        "后续句子再解释文件、函数和细节。"
-                        "不用 Markdown 或代码块。写出结论后结束工具调用。"
-                    ),
+                    system_instruction=definition.system_prompt,
                     extra={"extra_body": {"thinking": {"type": "disabled"}}},
                 ),
             ),
@@ -357,6 +323,7 @@ async def run_bot(
         llm.add_event_handler("on_before_push_frame", assistant_aggregator.observe_llm_output)
         harness = InvestigationHarness(
             create_backend,
+            GITHUB_RESEARCH,
             stream_reports=os.getenv("VOLCENGINE_STREAM_INVESTIGATION_REPORT", "1") == "1",
             budget_settings=InvestigationBudgetSettings.model_validate(
                 {
@@ -591,7 +558,7 @@ async def load_tools():
                         "Authorization": f"Bearer {github_token}",
                         "X-MCP-Readonly": "true",
                         "X-MCP-Tools": ",".join(
-                            (*GITHUB_READ_TOOLS, "get_commit")
+                            tuple(dict.fromkeys((*GITHUB_READ_TOOLS, *GITHUB_RESEARCH.tool_names)))
                             if enable_backend
                             else GITHUB_READ_TOOLS
                         ),
@@ -612,9 +579,9 @@ async def load_tools():
                     research_tools = [
                         tool
                         for tool in github_tools.standard_tools
-                        if tool.name in GITHUB_BACKEND_TOOLS
+                        if tool.name in GITHUB_RESEARCH.tool_names
                     ]
-                    if {tool.name for tool in research_tools} == set(GITHUB_BACKEND_TOOLS):
+                    if {tool.name for tool in research_tools} == set(GITHUB_RESEARCH.tool_names):
                         backend_tools = ToolsSchema(
                             standard_tools=[
                                 FunctionSchema(

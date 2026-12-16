@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""One versioned GitHub investigation at a time for a voice studio session."""
+"""One versioned investigation at a time for a voice studio session."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -447,7 +447,7 @@ class InvestigationManager:
         """Build the frontend's structured investigation tool."""
         return FunctionSchema(
             name="delegate",
-            description="开始、改查或取消一项后台 GitHub 调查。",
+            description=self._harness.definition.description,
             properties={
                 "operation": {
                     "type": "string",
@@ -456,7 +456,7 @@ class InvestigationManager:
                 },
                 "request": {
                     "type": "string",
-                    "description": "开始或改查时给出完整调查目标和 GitHub owner/repo。取消时省略。",
+                    "description": self._harness.definition.request_description,
                 },
             },
             required=["operation"],

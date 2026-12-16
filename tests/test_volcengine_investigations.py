@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Regression coverage for GitHub investigations in the voice studio."""
+"""Regression coverage for background investigations in the voice studio."""
 
 import asyncio
 import json
@@ -14,6 +14,11 @@ from types import SimpleNamespace
 from unittest import IsolatedAsyncioTestCase, TestCase
 from unittest.mock import AsyncMock, Mock, patch
 
+from examples.voice.volcengine_github_research import (
+    GITHUB_RESEARCH,
+    GitHubEvidencePolicy,
+    _cited_patch_commits,
+)
 from examples.voice.volcengine_investigation_harness import (
     InvestigationBudget,
     InvestigationBudgetSettings,
@@ -21,7 +26,6 @@ from examples.voice.volcengine_investigation_harness import (
     InvestigationHarness,
     InvestigationSpeech,
     InvestigationToolCache,
-    _cited_patch_commits,
     _FinalReportText,
 )
 from examples.voice.volcengine_investigations import (
@@ -34,6 +38,7 @@ from examples.voice.volcengine_investigations import (
     InvestigationTTS,
     InvestigationUserAggregator,
 )
+from examples.voice.volcengine_task_definition import EvidencePolicy, TaskDefinition
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -283,8 +288,9 @@ class TestInvestigationBudget(IsolatedAsyncioTestCase):
         )
 
     async def test_enforcement_keeps_evidence_and_disables_tools_for_the_next_inference(self):
+        policy = GitHubEvidencePolicy()
         budget = InvestigationBudget(
-            "test", InvestigationBudgetSettings(mode="enforce", max_mcp_calls=1)
+            "test", InvestigationBudgetSettings(mode="enforce", max_mcp_calls=1), policy
         )
         budget.start()
         cache = InvestigationToolCache("test", budget)
@@ -295,7 +301,7 @@ class TestInvestigationBudget(IsolatedAsyncioTestCase):
         self.assertEqual(await cache.call("get_commit", arguments, fetch), patch_result)
         self.assertIn("预算", await cache.call("get_file_contents", {"path": "example.py"}, fetch))
         fetch.assert_awaited_once()
-        self.assertEqual(budget.patch_commits, {"29b8c7e"})
+        self.assertEqual(policy.patch_commits, {"29b8c7e"})
 
         context = LLMContext(
             messages=[{"role": "tool", "tool_call_id": "diff", "content": patch_result}]
@@ -866,7 +872,7 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
         manager = InvestigationManager(
             SimpleNamespace(push_frame=AsyncMock()),
             aggregator,
-            InvestigationHarness(create_backend, stream_reports=enabled),
+            InvestigationHarness(create_backend, GITHUB_RESEARCH, stream_reports=enabled),
         )
         investigation = manager._current = Investigation(1, task_id="test", origin_turn=2)
         commit = "29b8c7e" + "a" * 33
@@ -939,7 +945,7 @@ class TestInvestigationHarnessLifecycle(IsolatedAsyncioTestCase):
         session.send = AsyncMock()
         emit = AsyncMock()
         parent = SimpleNamespace(add_workers=AsyncMock())
-        harness = InvestigationHarness(lambda _: backend)
+        harness = InvestigationHarness(lambda *_: backend, GITHUB_RESEARCH)
         with patch(
             "examples.voice.volcengine_investigation_harness._BackendSession", return_value=session
         ):
@@ -1000,3 +1006,151 @@ class TestInvestigationHarnessLifecycle(IsolatedAsyncioTestCase):
         aggregator.queue_frame.assert_not_awaited()
         frontend.push_frame.assert_awaited_once()
         self.assertEqual(frontend.push_frame.await_args.args[0].tool_call_id, "call-1")
+
+
+class TestTaskDefinition(IsolatedAsyncioTestCase):
+    def test_only_actual_patches_can_enable_github_streaming(self):
+        policy = GITHUB_RESEARCH.create_evidence_policy()
+        args = {"sha": "29b8c7e", "path": "a.py", "extra": "private"}
+        self.assertEqual(policy.tool_target(args), {"sha": "29b8c7e", "path": "a.py"})
+        for tool, value in [
+            ("get_commit", "malformed"),
+            ("get_commit", {"files": [{"patch": ""}]}),
+            ("get_file_contents", {"files": [{"patch": "diff"}]}),
+            ("get_file_contents", "File downloaded successfully"),
+        ]:
+            self.assertIsNone(policy.observe_tool_result(tool, args, value))
+        self.assertFalse(policy.can_stream_first_sentence("提交 29b8c7e。"))
+        for _ in range(2):
+            self.assertEqual(
+                policy.observe_tool_result("get_commit", args, {"files": [{"patch": "diff"}]}),
+                ("patch_received", {"commit": "29b8c7e"}),
+            )
+        self.assertEqual(policy.budget_metadata(), {"patch_commits": ["29b8c7e"]})
+        self.assertEqual(
+            policy.report_metadata("提交 29b8c7e。"), {"cited_patch_commits": ["29b8c7e"]}
+        )
+        self.assertTrue(policy.can_stream_first_sentence("提交 29b8c7e。"))
+        self.assertFalse(
+            GITHUB_RESEARCH.create_evidence_policy().can_stream_first_sentence("提交 29b8c7e。")
+        )
+
+    async def test_non_repository_task_streams_only_with_current_run_evidence(self):
+        class WeatherEvidence(EvidencePolicy):
+            forecast = None
+
+            def observe_tool_result(self, name, arguments, result):
+                if name == "forecast":
+                    self.forecast = result
+
+            def can_stream_first_sentence(self, sentence):
+                return self.forecast == sentence
+
+        definition = TaskDefinition(
+            name="weather",
+            description="天气调查",
+            request_description="要查询的城市",
+            system_prompt="只报告已取得的天气预报。",
+            tool_names=("forecast",),
+            create_evidence_policy=WeatherEvidence,
+        )
+        answer = "上海晴天。"
+        create = Mock()
+        harness = InvestigationHarness(create, definition)
+        manager = InvestigationManager(Mock(), Mock(), harness)
+        tool = manager.tool()
+        self.assertEqual(tool.description, definition.description)
+        self.assertEqual(tool.properties["request"]["description"], definition.request_description)
+        parent = SimpleNamespace(add_workers=AsyncMock())
+
+        async def run_version(version):
+            backend = SimpleNamespace(
+                llm=SimpleNamespace(add_event_handler=Mock()), name="weather", cancel=AsyncMock()
+            )
+            create.return_value = backend
+            emit = AsyncMock()
+            fetch = AsyncMock(return_value=(answer, True))
+
+            async def events():
+                cache, task = create.call_args.args
+                self.assertIs(task, definition)
+                push = backend.llm.add_event_handler.call_args.args[1]
+                await push(backend.llm, LLMFullResponseStartFrame())
+                if version == 1:
+                    for _ in range(2):
+                        await cache.call(task.tool_names[0], {"city": "上海"}, fetch)
+                    fetch.assert_awaited_once()
+                await push(backend.llm, LLMTextFrame(">> " + answer))
+                if version == 1:
+                    self.assertIsInstance(emit.await_args.args[0], InvestigationSpeech)
+                    emit.await_args.args[0].accepted = True
+                else:
+                    emit.assert_not_awaited()
+                yield BackendOutput(answer)
+                yield BackendIdle()
+
+            session = Mock(send=AsyncMock())
+            session.__aenter__ = AsyncMock(return_value=session)
+            session.__aexit__ = AsyncMock(return_value=False)
+            session.__aiter__ = Mock(side_effect=events)
+            with patch(
+                "examples.voice.volcengine_investigation_harness._BackendSession",
+                return_value=session,
+            ):
+                await harness.run(
+                    parent,
+                    "查天气",
+                    task_id=str(version),
+                    version=version,
+                    is_current=lambda: True,
+                    emit=emit,
+                )
+            session.send.assert_awaited_once_with("查天气")
+            backend.cancel.assert_awaited_once()
+            if version == 1:
+                self.assertTrue(emit.await_args.args[0].finished)
+            else:
+                emit.assert_awaited_once_with(InvestigationConclusion(answer, spoken_text=answer))
+
+        await run_version(1)
+        await run_version(2)
+
+    def test_default_policy_waits_and_does_not_log_tool_arguments(self):
+        policy = EvidencePolicy()
+        self.assertFalse(policy.can_stream_first_sentence("数据已核实。"))
+        self.assertEqual(policy.tool_target({"query": "sensitive"}), {})
+        self.assertEqual(policy.report_metadata("已核实"), {})
+
+    def test_embedded_file_receipt_does_not_prove_a_patch_was_seen(self):
+        try:
+            from mcp import StdioServerParameters
+            from mcp.types import (
+                CallToolResult,
+                EmbeddedResource,
+                TextContent,
+                TextResourceContents,
+            )
+        except ImportError:
+            self.skipTest("MCP is optional")
+        from pipecat.services.mcp_service import MCPClient
+
+        client = MCPClient(server_params=StdioServerParameters(command="unused"))
+        receipt = "File downloaded successfully"
+        response = CallToolResult(
+            content=[
+                TextContent(type="text", text=receipt),
+                EmbeddedResource(
+                    type="resource",
+                    resource=TextResourceContents(
+                        uri="file:///example.py", text="def example(): pass"
+                    ),
+                ),
+            ]
+        )
+        visible = client._results_text("get_file_contents", response)
+        self.assertEqual(visible, receipt)
+        policy = GitHubEvidencePolicy()
+        self.assertIsNone(
+            policy.observe_tool_result("get_file_contents", {"sha": "29b8c7e"}, visible)
+        )
+        self.assertEqual(policy.budget_metadata(), {"patch_commits": []})

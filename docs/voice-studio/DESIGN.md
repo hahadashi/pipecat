@@ -196,11 +196,11 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 ## Harness 通用化方向
 
-**已实现。** 工作台复用 Pipecat 的后台 Worker。当前服务启动时用 GitHub 的三个只读工具是否齐全来决定能否委派。任务说明、后台提示词和首句的 SHA 检查也依赖 GitHub。Brave 已能单独供前台使用，尚不能承担后台委派。
+**已实现。** 工作台复用 Pipecat 的后台 Worker。通用化阶段 1 将后台提示词、工具名单、委派描述和证据规则移到 GitHub 任务模块。Harness 仅通过任务定义创建策略，前台仍负责版本和语音交付。当前服务启动时用 GitHub 的三个只读工具是否齐全来决定能否委派。任务说明、后台提示词和首句的 SHA 检查也依赖 GitHub。Brave 已能单独供前台使用，尚不能承担后台委派。
 
-**规划中。** 将一次调查拆成三个职责明确的部分。任务定义提供工具、提示词和证据规则，通用 Harness 管理执行、预算、缓存及汇报事件，前台继续控制任务版本和语音交付。任务按可用工具独立注册。保留每通电话一项调查，先让 GitHub 和网页调查分别工作，再考虑一项调查使用多个来源。
+**规划中。** 任务按可用工具独立注册。保留每通电话一项调查，先让 GitHub 和网页调查分别工作，再考虑一项调查使用多个来源。
 
-这个划分允许更换数据来源时沿用原有的插话、取消和改查行为。验证通用性的关键场景是在没有 GitHub Token 时，仍能通过 Brave 委派网页调查。仅将新工具加到后台列表无法通过这项验证，因为现有委派和首句逻辑仍依赖仓库及提交信息。
+这个划分允许更换数据来源时沿用原有的插话、取消和改查行为。验证通用性的关键场景是在没有 GitHub Token 时，仍能通过 Brave 委派网页调查。新任务还需要独立的工具发现与委派路由。
 
 **待决策。** 委派接口、证据结构和多来源预算尚未确定。详见 [目标架构](HARNESS.md#3-规划中的职责划分) 与 [实施计划](PROGRESS.md#通用化实施计划)。上文描述的工具注册与语音交付行为以已实现版本为准。
 
@@ -210,6 +210,8 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 | --- | --- |
 | [volcengine-cascade.py](../../examples/voice/volcengine-cascade.py) | 服务组装、话轮策略、MCP 注册、时序事件上报。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付。 |
+| [volcengine_task_definition.py](../../examples/voice/volcengine_task_definition.py) | 通用任务定义、默认的证据与汇报策略。 |
+| [volcengine_github_research.py](../../examples/voice/volcengine_github_research.py) | GitHub 调查提示词、工具名单、补丁识别与 SHA 引用判断。 |
 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |
 | [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标和工具参数。 |
 | [volcengine-time-mcp.py](../../examples/voice/volcengine-time-mcp.py) | 本地只读时间查询。 |

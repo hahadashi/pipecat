@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Execute GitHub investigations through Pipecat's backend worker."""
+"""Execute background investigations through Pipecat's backend worker."""
 
 import asyncio
 import hashlib
@@ -38,6 +38,11 @@ from pipecat.workers.llm.backend_llm_worker import (
     _BackendSession,
 )
 
+if __package__:
+    from .volcengine_task_definition import EvidencePolicy, TaskDefinition
+else:
+    from volcengine_task_definition import EvidencePolicy, TaskDefinition
+
 INVESTIGATION_TIMEOUT_SECS = 90
 _REPORT_MARK = re.compile(rf"(?m)^[ \t]*{re.escape(SPOKEN_MARK)}[ \t]*")
 
@@ -61,10 +66,15 @@ class InvestigationBudgetSettings(BaseModel):
 class InvestigationBudget:
     """Track one task's research allowance and start a tool-free summary when it runs out."""
 
-    def __init__(self, task_id: str, settings: InvestigationBudgetSettings):
+    def __init__(
+        self,
+        task_id: str,
+        settings: InvestigationBudgetSettings,
+        policy: EvidencePolicy | None = None,
+    ):
         self.task_id = task_id
         self.settings = settings
-        self.patch_commits: set[str] = set()
+        self.policy = policy if policy is not None else EvidencePolicy()
         self.calls_started = 0
         self.started_at = 0.0
         self.research_deadline = 0.0
@@ -95,23 +105,18 @@ class InvestigationBudget:
         decision = "reuse" if cached else "allow"
         if reason:
             decision = "block" if blocked else "would_block"
-        target = {
-            key: arguments[key]
-            for key in ("owner", "repo", "sha", "ref", "path")
-            if key in arguments
-        }
         log_benchmark_event(
             self.task_id,
             "research_tool_decision",
             tool=name,
-            target=target,
+            target=self.policy.tool_target(arguments),
             decision=decision,
             reason=reason,
             calls_started=self.calls_started,
             calls_remaining=max(0, self.settings.max_mcp_calls - self.calls_started),
             elapsed_ms=round((now - self.started_at) * 1000),
             research_remaining_ms=round(max(0, self.research_deadline - now) * 1000),
-            patch_commits=sorted(self.patch_commits),
+            **self.policy.budget_metadata(),
         )
         if not cached and not blocked:
             self.calls_started += 1
@@ -132,7 +137,7 @@ class InvestigationBudget:
             else "research_summary_observed",
             reason=reason,
             calls_started=self.calls_started,
-            patch_commits=sorted(self.patch_commits),
+            **self.policy.budget_metadata(),
         )
         if self.settings.mode == "enforce":
             frame.context.set_tool_choice("none")
@@ -186,44 +191,9 @@ class InvestigationToolCache:
                 result, reusable = await fetch()
             if reusable:
                 self._results[key] = result
-                if self._budget and name == "get_commit" and (sha := _patch_sha(result, arguments)):
-                    self._budget.patch_commits.add(sha)
+                if self._budget:
+                    self._budget.policy.observe_tool_result(name, arguments, result)
             return result
-
-
-def _patch_commit(event: BackendToolCall) -> str | None:
-    """Identify a commit response with at least one real patch for benchmark timing."""
-    if event.function_name != "get_commit":
-        return None
-    return _patch_sha(event.result, event.arguments or {})
-
-
-def _patch_sha(result: Any, arguments: Mapping[str, Any]) -> str | None:
-    try:
-        payload = json.loads(result) if isinstance(result, str) else result
-    except ValueError:
-        return None
-    if not isinstance(payload, dict) or not isinstance(payload.get("files"), list):
-        return None
-    if any(isinstance(file, dict) and file.get("patch") for file in payload["files"]):
-        sha = payload.get("sha") or arguments.get("sha")
-        if (
-            isinstance(sha, str)
-            and 7 <= len(sha) <= 40
-            and all(c in "0123456789abcdef" for c in sha)
-        ):
-            return sha
-    return None
-
-
-def _cited_patch_commits(result: str, patch_commits: set[str]) -> list[str]:
-    """Identify full or unambiguous abbreviated SHAs backed by a received patch."""
-    cited = set()
-    for sha in re.findall(r"(?<![0-9a-f])[0-9a-f]{7,40}(?![0-9a-f])", result.lower()):
-        matches = [commit for commit in patch_commits if commit.startswith(sha)]
-        if len(matches) == 1:
-            cited.add(matches[0])
-    return sorted(cited)
 
 
 @dataclass
@@ -289,11 +259,13 @@ class InvestigationHarness:
 
     def __init__(
         self,
-        create_backend: Callable[[InvestigationToolCache], BackendLLMWorker],
+        create_backend: Callable[[InvestigationToolCache, TaskDefinition], BackendLLMWorker],
+        definition: TaskDefinition,
         *,
         stream_reports: bool = True,
         budget_settings: InvestigationBudgetSettings | None = None,
     ):
+        self.definition = definition
         self._create_backend = create_backend
         self._stream_reports = stream_reports
         self._budget_settings = budget_settings or InvestigationBudgetSettings()
@@ -311,10 +283,10 @@ class InvestigationHarness:
         """Run a versioned request and emit its tool and reporting events."""
         if not is_current():
             return
-        budget = InvestigationBudget(task_id, self._budget_settings)
-        backend = self._create_backend(InvestigationToolCache(task_id, budget))
+        policy = self.definition.create_evidence_policy()
+        budget = InvestigationBudget(task_id, self._budget_settings, policy)
+        backend = self._create_backend(InvestigationToolCache(task_id, budget), self.definition)
         calls: dict[str, BackendToolCall] = {}
-        patch_commits = budget.patch_commits
         result = ""
         draft = _FinalReportText()
         report: InvestigationSpeech | None = None
@@ -348,7 +320,7 @@ class InvestigationHarness:
                     return
                 if report is None:
                     sentence = sentences[0]
-                    if not _cited_patch_commits(sentence, patch_commits):
+                    if not policy.can_stream_first_sentence(sentence):
                         draft.rejected = True
                         return
                     log_benchmark_event(task_id, "first_report_sentence_ready", chars=len(sentence))
@@ -410,9 +382,11 @@ class InvestigationHarness:
                                     log_benchmark_event(
                                         task_id, "tool_cancelled", tool=event.function_name
                                     )
-                                elif commit := _patch_commit(event):
-                                    patch_commits.add(commit)
-                                    log_benchmark_event(task_id, "patch_received", commit=commit)
+                                elif evidence := policy.observe_tool_result(
+                                    event.function_name, event.arguments or {}, event.result
+                                ):
+                                    kind, fields = evidence
+                                    log_benchmark_event(task_id, kind, **fields)
                             await emit(event)
                     elif (
                         isinstance(event, BackendOutput)
@@ -428,7 +402,7 @@ class InvestigationHarness:
                             task_id,
                             "ready",
                             outcome="answer" if result else "empty",
-                            cited_patch_commits=_cited_patch_commits(result, patch_commits),
+                            **policy.report_metadata(result),
                         )
                         if not await finish_report(complete=bool(result)):
                             await emit(
