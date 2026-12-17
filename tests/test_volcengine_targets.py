@@ -342,3 +342,50 @@ async def test_distinctive_followup_after_weather_question():
         await call.delegate(request="分析" + B, selection_type="semantic", selection_evidence="MCP")
         == "delegated"
     )
+
+
+@pytest.mark.asyncio
+async def test_candidate_scope_is_not_a_second_execution_target():
+    call = Call()
+    await call.introduce()
+    await call.say("帮我深入分析一下设计 MCP 的那一笔。")
+    request = f"分析设计 MCP 的提交（候选范围是最近两笔：{A} 和 {B}）。请自行定位，说明风险。"
+    assert await call.delegate(request=request, selection_type="semantic") == "delegated"
+    scoped = call.worker.run.await_args.args[1]
+    assert A not in scoped and B in scoped and "说明风险" in scoped
+
+
+@pytest.mark.asyncio
+async def test_word_correction_restores_specific_topic_after_rejection():
+    call = Call()
+    await call.introduce()
+    await call.say("帮我深入分析一下设计 MCP 的那一笔。")
+    assert await call.delegate(request="分析" + A) == "clarification_required"
+    await call.say("我说的是涉及。")
+    assert await call.delegate(request="分析" + B, selection_evidence="涉及") == "delegated"
+    assert B in call.worker.run.await_args.args[1]
+
+
+@pytest.mark.asyncio
+async def test_correction_survives_an_aside_and_is_not_an_arbitrary_target_override():
+    call = Call()
+    await call.introduce()
+    await call.say("帮我分析一下设计 MCP 的那一笔。")
+    assert await call.delegate(request="分析" + A) == "clarification_required"
+    await call.say("上海几点了？")
+    await call.say("我说的不是设计，是涉及。")
+    assert await call.delegate(request="分析" + B, selection_evidence="涉及") == "delegated"
+    assert not call.manager.targets["github_research"].pending_text
+
+
+@pytest.mark.asyncio
+async def test_scope_never_overrides_wrong_structured_or_prose_target():
+    for request, ids in [(f"调查{A}", [B]), ("调查这笔", [A])]:
+        call = Call()
+        await call.introduce()
+        await call.say("分析第二笔")
+        assert (
+            await call.delegate(request=request + f"（候选范围：{A} 和 {B}）", target_ids=ids)
+            == "clarification_required"
+        )
+        call.worker.run.assert_not_called()

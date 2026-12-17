@@ -232,6 +232,7 @@ flowchart TD
 | --- | --- |
 | [volcengine-cascade.py](../../examples/voice/volcengine-cascade.py) | 服务组装、话轮策略、MCP 注册、时序事件上报。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付。 |
+| [volcengine_output_guard.py](../../examples/voice/volcengine_output_guard.py) | 前台和后台的流式 DSML 拦截、澄清问句检查和兜底。 |
 | [volcengine_target_context.py](../../examples/voice/volcengine_target_context.py) | 会话候选、已选目标与澄清状态。详见[委派前目标校验](HARNESS.md#阶段-21-的目标校验)。 |
 | [volcengine_task_definition.py](../../examples/voice/volcengine_task_definition.py) | 任务注册、委派参数与默认策略。 |
 | [volcengine_github_files.py](../../examples/voice/volcengine_github_files.py) | GitHub 文件回执、资源身份、正文和完整性校验。 |

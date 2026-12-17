@@ -54,7 +54,7 @@
 
 ```sh
 .venv/bin/python -B -m pytest -o addopts='' -p no:cacheprovider -q \
-  tests/test_volcengine_routing.py tests/test_volcengine_targets.py \
+  tests/test_volcengine_output_guard.py tests/test_volcengine_routing.py tests/test_volcengine_targets.py \
   tests/test_volcengine_investigations.py tests/test_volcengine_tts.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py

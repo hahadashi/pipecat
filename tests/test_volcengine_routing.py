@@ -308,3 +308,18 @@ def test_routing_state_is_refreshed_without_modifying_history(app):
     assert "任务执行中" in first and "当前日期" in first
     assert "已结束" in second and "任务执行中" not in second
     assert history[0]["content"] == "语音助手"
+
+
+def test_clarification_keeps_tool_schema_and_disables_execution(app):
+    llm = object.__new__(app["RoutingLLM"])
+    state = SimpleNamespace(ask_now=True, dismissed=False)
+    llm.investigation = SimpleNamespace(targets={"github_research": state})
+    tools = [{"type": "function"}]
+    with patch.object(
+        app["OpenAILLMService"],
+        "build_chat_completion_params",
+        side_effect=lambda _: dict(tools=tools, tool_choice="auto"),
+    ):
+        assert llm.build_chat_completion_params({}) == dict(tools=tools, tool_choice="none")
+        state.ask_now = False
+        assert llm.build_chat_completion_params({})["tool_choice"] == "auto"

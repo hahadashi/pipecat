@@ -135,4 +135,4 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 
 在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 24 个固定样本调用真实方舟模型，可能产生费用，不执行模型提出的工具调用。
 
-[路由脚本](../../scripts/volcengine-routing-benchmark.py) 输出首轮选择和首个文本或工具增量的耗时。追问使用预设历史和模拟提交记录，检查是否携带目标以及能否通过委派校验。`clarification_gate` 表示目标校验要求澄清。问句匹配只能粗略判断澄清。结果不衡量实际调查质量、语音延迟或播报成功率。
+[路由脚本](../../scripts/volcengine-routing-benchmark.py) 输出首轮选择和首个文本或工具增量的耗时。追问使用预设历史和模拟提交记录，检查是否携带目标以及能否通过委派校验。`clarification_gate` 表示目标校验要求澄清。`rejection` 记录委派校验拒绝原因。脚本检查模型原始选择，不运行语音兜底。问句匹配只能粗略判断澄清。结果不衡量实际调查质量、语音延迟或播报成功率。

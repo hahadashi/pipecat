@@ -85,9 +85,8 @@ async def evaluate(prompt, schemas, model, url, key):
                     stream = await client.chat.completions.create(
                         model=model,
                         messages=messages,
-                        tools=None
-                        if target.ask_now
-                        else [{"type": "function", "function": s} for s in schemas],
+                        tool_choice="none" if target.ask_now else "auto",
+                        tools=[{"type": "function", "function": s} for s in schemas],
                         stream=True,
                         extra_body={"thinking": {"type": "disabled"}},
                     )
@@ -119,6 +118,7 @@ async def evaluate(prompt, schemas, model, url, key):
                             and bool(args.get("request"))
                             and args.get("task_type", "github_research") == "github_research"
                         )
+                    refusal = None
                     if ok and want == "delegate":
                         _, refusal = target.validate(args)
                         ok = refusal is None
@@ -133,6 +133,7 @@ async def evaluate(prompt, schemas, model, url, key):
                         expected=expected,
                         actual=names or ["text"],
                         clarification_gate=target.ask_now,
+                        rejection=refusal["reason"] if refusal else None,
                         ok=ok,
                         question_mark=asked,
                         first_ms=first,

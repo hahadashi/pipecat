@@ -35,7 +35,7 @@ GITHUB_DELEGATION_INSTRUCTION = (
     "只问哪一笔、标题、列表或按提交说明概述时，优先 list_commits。仅刷新最新提交时重新调用 list_commits，不继承先前的分析要求。"
     "用户追问刚才那笔的细节时，沿用唯一目标，不重复定位；有多个可能的目标且无法判断时只问是哪一笔。"
     "路由示例：列出最近两笔提交 → list_commits；分析最近两笔提交 → delegate；深入解释最近一笔改动 → delegate。新的分析请求即使包含最近、哪一笔等定位词，也直接委派。"
-    "列提交时每笔说出至少七位短 SHA 和简短主题。引用已展示目标时填写 target_ids、selection_type 和用户本轮原话 selection_evidence。不同目标不得混用，澄清后延续此前要求。"
+    "列提交时每笔说出至少七位短 SHA 和简短主题。引用已展示目标时填写 target_ids、selection_type 和用户本轮原话 selection_evidence。request 仅写选定提交，不列候选范围，不同目标不得混用，澄清后延续此前要求。"
     "以上规则的优先例外：追问用那笔、这笔等指代，且上文有多个候选未选定时，禁止调用任何工具，只问用户指哪一笔。"
 )
 
@@ -325,6 +325,20 @@ class GitHubTargets(TargetContext):
         self.dismissed = False
         if not text:
             return
+        # Resolve a correction against the pending request, even after an aside.
+        # Keep the actual utterance intact for selection_evidence validation.
+        if self.pending:
+            correction = re.fullmatch(
+                r"(?:我说的)?不是([^，,。]{1,24})[，, ]*是([^。！!，,]{1,24})[。！!，,]*",
+                text.strip(),
+            )
+            if correction and self.pending_text.count(correction[1]) == 1:
+                text = self.pending_text.replace(correction[1], correction[2])
+            elif (
+                re.fullmatch(r"(?:我说的是|是|应该是)涉及[。！!，,]*", text.strip())
+                and self.pending_text.count("设计") == 1
+            ):
+                text = self.pending_text.replace("设计", "涉及")
         if self.pending and _DISMISS.fullmatch(text.strip()):
             self.clear_pending()
             self.dismissed = True
@@ -366,6 +380,13 @@ class GitHubTargets(TargetContext):
             and re.fullmatch(r"(?:那个?|这个?|刚才|就是?|嗯|好|对)[。！!，,]*", text.strip())
         ):
             self.clarify("ambiguous_target")
+
+    def fallback_question(self):
+        if len(self.candidates) == 2:
+            return "你指的是第一笔还是第二笔？"
+        if len(self.candidates) == 3:
+            return "你想了解第一笔、第二笔还是第三笔？"
+        return super().fallback_question()
 
     def hint(self):
         if not self.candidates:
@@ -437,6 +458,15 @@ class GitHubTargets(TargetContext):
             for r in _REPO.findall(request)
         ):
             return reject("repository_mismatch")
+        # Remove an explicitly delimited candidate list from the worker prompt.
+        # Validate all remaining instructions and structured IDs independently.
+        if len(expected) == 1 and self._expected:
+            request = re.sub(
+                r"[（(]候选(?:范围|列表)?(?:是|为)?(?:最近两笔)?[：:]\s*[0-9a-fA-F]{7,40}(?:[\s、,，和及]+[0-9a-fA-F]{7,40})+[）)]",
+                "",
+                request,
+            )
+            request = request.replace("请自行定位", "请核实指定提交")
         for group in (ids, _SHA.findall(request)):
             if not group:
                 continue

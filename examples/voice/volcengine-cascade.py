@@ -48,6 +48,7 @@ from volcengine_investigations import (
     InvestigationTTS,
     InvestigationUserAggregator,
 )
+from volcengine_output_guard import GuardedLLM
 from volcengine_task_definition import RegisteredTask, TaskDefinition, register_tasks
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
@@ -231,10 +232,15 @@ def current_date_hint() -> str:
     return f"中国当前日期为{datetime.now(timezone(timedelta(hours=8))):%Y年%m月%d日}，查询国内明天天气直接按日期搜索。"
 
 
-class RoutingLLM(OpenAILLMService):
+class RoutingLLM(GuardedLLM):
     """Attach fresh task status to each request without growing the conversation."""
 
     investigation: InvestigationManager | None = None
+
+    def clarification_target(self):
+        return next(
+            (t for t in getattr(self.investigation, "targets", {}).values() if t.ask_now), None
+        )
 
     def build_chat_completion_params(self, params_from_context):
         """Only copy the system message. The shared LLMContext retains its original history."""
@@ -242,8 +248,8 @@ class RoutingLLM(OpenAILLMService):
         if self.investigation and any(
             t.ask_now or t.dismissed for t in getattr(self.investigation, "targets", {}).values()
         ):
-            params.pop("tools", None)
-            params.pop("tool_choice", None)
+            if params.get("tools"):
+                params["tool_choice"] = "none"
         messages = params.get("messages")
         if messages and messages[0].get("role") in ("system", "developer"):
             first = messages[0]
@@ -336,7 +342,7 @@ async def run_bot(
     ) -> BackendLLMWorker:
         backend_tools = ToolsSchema(standard_tools=list(tasks[definition.name].tools))
         return BackendLLMWorker(
-            llm=OpenAILLMService(
+            llm=GuardedLLM(
                 api_key=os.environ["ARK_API_KEY"],
                 base_url=ARK_URL,
                 function_call_timeout_secs=30,

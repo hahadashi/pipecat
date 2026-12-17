@@ -27,6 +27,7 @@ class TargetContext:
         self.candidates: tuple[Candidate, ...] = ()
         self.selected: Candidate | None = None
         self.user_text = ""
+        self.pending_text = ""
         self.pending = False
         self.dismissed = False
         self.ask_now = False
@@ -50,12 +51,19 @@ class TargetContext:
 
     def clear_pending(self):
         """Release the delivery gate without cancelling a background worker."""
+        self.pending_text = ""
         self.pending = self.ask_now = False
 
     def clarify(self, reason: str) -> dict:
         """Do not permit another tool attempt in this same turn."""
+        if not self.pending:
+            self.pending_text = self.user_text
         self.pending = self.ask_now = True
         return {"status": "clarification_required", "reason": reason}
+
+    def fallback_question(self) -> str:
+        """Ask by position without reading untrusted tool labels aloud."""
+        return "你想了解哪一个？可以告诉我序号或关键词。"
 
     def hint(self) -> str:
         """Only include trusted coordinates in system instructions."""
