@@ -7,26 +7,33 @@
 ## 总体架构
 
 ```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
 flowchart TD
-    Mic["浏览器麦克风"] --> In["SmallWebRTC 输入"]
-    In --> STT["豆包实时 ASR"]
-    STT --> User["用户聚合器"]
-    User --> Context["前台 LLMContext"]
-    Context --> LLM["方舟 DeepSeek"]
-    LLM --> TTS["豆包双向流式 TTS"]
-    TTS --> Out["SmallWebRTC 输出"]
-    Out --> Speaker["浏览器播放"]
-    Out --> Assistant["助手聚合器"]
-    Assistant --> Context
-    LLM <-->|前台工具| MCP["时间 / Brave / GitHub 只读 MCP"]
-    LLM -->|delegate| Manager["InvestigationManager"]
-    Manager --> Harness["InvestigationHarness"]
-    Harness --> Worker["BackendLLMWorker 和独立上下文"]
-    Worker <-->|只读 GitHub 子集| MCP
-    Worker -->|工具和汇报事件| Harness
-    Harness -->|经管理器附加版本和话轮| Gate["助手聚合器检查交付条件"]
-    Gate -->|同一话轮的口语稿| TTS
-    Gate -->|需要前台重述的结论| Context
+    Mic("浏览器麦克风 · SmallWebRTC 输入") --> STT("豆包实时 ASR")
+    STT --> User("用户聚合器")
+    User --> Context("前台 LLMContext")
+    Context --> LLM("方舟 DeepSeek")
+    LLM <-->|前台查询| MCP("时间 · Brave · GitHub MCP")
+    LLM -->|直接回复| TTS("豆包双向流式 TTS")
+    LLM -->|委派| Manager("InvestigationManager")
+    Manager --> Harness("InvestigationHarness")
+    Harness <-->|工具事件与汇报| Worker("后台 Worker · 独立上下文")
+    Worker <-->|取证| Git("GitHub 只读工具")
+    Harness -->|管理器附加版本与话轮| Gate("助手聚合器检查交付条件")
+    Gate -->|同轮口语稿| TTS
+    Gate -->|前台重述| History
+    TTS --> Out("SmallWebRTC 输出")
+    Out --> Speaker("浏览器播放")
+    Out --> Assistant("助手聚合器")
+    Assistant --> History("写回前台 LLMContext")
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
+    class STT,LLM,TTS,History,Context front
+    classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
+    class Manager,Harness,Worker task
+    classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
+    class Gate decision
+    linkStyle default stroke:#8195AE,stroke-width:1.6px
 ```
 
 本机运行 SmallWebRTC、Python 管道、Silero VAD 和本地时钟工具。识别、文本推理和语音合成调用云 API。Pipecat 的 `PipelineWorker` 和 `WorkerRunner` 管理会话生命周期。前台用户与助手聚合器维护同一份 `LLMContext`，每次委派的后台 Agent 则有独立的上下文。浏览器用 RTVI 数据通道接收转写、发言状态、工具事件与时序指标。
@@ -47,37 +54,35 @@ flowchart TD
 
 ### 四条执行路径
 
-**阶段 2.3 已实现。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。图中从上到下展示执行关系，工具结果经聚合器回到前台，省略了音频传输和帧处理细节。
+**阶段 2.3 已实现。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
 
 ```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
 flowchart TD
-    U["用户请求与会话上下文"] --> F["前台 LLM"]
-    F -->|直接回答| T["TTS 播报"]
-    F -->|同步工具| S["查时间或搜索网页"]
-    F -->|异步工具| A["查询提交列表 list_commits"]
-    S --> R["前台聚合器接收工具结果"]
+    U("用户请求与对话上下文") --> F("前台 LLM")
+    F -->|直接回答| T("生成口语回复")
+    F -->|同步工具| S("查时间 · 搜网页")
+    F -->|异步工具| A("查询提交列表")
+    F -->|任务委派| D("delegate")
+    S --> R("工具结果回到前台")
     A --> R
-    R -->|需要后续推理| F
-
-    F -->|任务委派与管理| D["delegate"]
-    D --> M{"InvestigationManager 校验来源与操作"}
-    M -->|过期或不合法| X["拒绝请求"]
-    M -->|有效 cancel| C["使当前调查失效并请求取消"]
-    M -->|start 或 replace| V{"校验目标与任务冲突"}
-    V -->|目标不明确| Q["请求澄清"]
-    Q --> F
-    V -->|冲突或参数无效| X
-    V -->|受理新版本| H["InvestigationHarness"]
-    H --> W["后台 Agent 与独立上下文"]
-    W <-->|取证| G["GitHub 只读 MCP"]
-    W -->|经 Harness 和管理器回传| B["结果交付检查"]
-    B -->|同轮口语稿| T
-    B -->|需要结合新对话重述| F
-    style S fill:#dbeafe,stroke:#2563eb,color:#111
-    style A fill:#dbeafe,stroke:#2563eb,color:#111
-    style D fill:#dcfce7,stroke:#16a34a,color:#111
-    style H fill:#dcfce7,stroke:#16a34a,color:#111
-    style W fill:#dcfce7,stroke:#16a34a,color:#111
+    R -->|按需再次推理| P("前台生成回复")
+    D -->|校验并受理| H("Harness")
+    H --> W("后台 Agent")
+    W <-->|取证| G("只读 MCP")
+    W --> B("结果交付检查")
+    B -->|需要重述| P
+    T --> O("TTS 播报")
+    P --> O
+    B -->|同轮口语稿| O
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
+    class F,S,A,R front
+    classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
+    class D,H,W,G task
+    classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
+    class B decision
+    linkStyle default stroke:#8195AE,stroke-width:1.6px
 ```
 
 ### 工具调用与任务委派的区别
@@ -96,6 +101,31 @@ flowchart TD
 ### 委派请求有效性校验
 
 这组校验由 `InvestigationManager` 和各任务的目标上下文执行，适用于 `delegate`。普通 MCP 调用走各自的工具处理路径。
+
+```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
+flowchart TD
+    D("delegate 请求") --> M{"来源有效？"}
+    M -->|否| X("拒绝过期请求")
+    M -->|是| K("核对操作")
+    K -->|cancel| C("取消当前调查")
+    K -->|start 或 replace| V{"目标明确？"}
+    V -->|否| Q("前台澄清")
+    V -->|是| P("检查任务冲突")
+    P -->|已有调查运行时 start| Y("保留原调查")
+    P -->|允许启动或替换| H("受理新版本")
+    H --> W("Harness 启动后台调查")
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
+    class D,K,Q front
+    classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
+    class H,W task
+    classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
+    class M,V,P decision
+    classDef stop fill:#FFECEE,stroke:#DE8B96,color:#902D41,stroke-width:1.4px,rx:12,ry:12
+    class X,C stop
+    linkStyle default stroke:#8195AE,stroke-width:1.6px
+```
 
 1. **确认请求来源。** 推理开始时检查当前开口轮次是否已有对应转写。工具执行前再比对轮次、状态代次与快照。来源缺失或已过期则返回 `stale_request`，迟到的取消也不能影响新任务。
 2. **核对操作和目标。** 有效的取消直接处理已有调查。开始和替换还要校验任务类型、请求内容和目标。GitHub 已有展示候选时，核对原话、序号、提交 ID 和选择依据。若没有展示候选，当前实现会跳过候选比对。详见[目标校验](HARNESS.md#阶段-21-的目标校验)。
@@ -177,6 +207,7 @@ flowchart TD
 ### 交付时序
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"actorBkg":"#EAF1FF","actorBorder":"#789BDF","actorTextColor":"#183B70","actorLineColor":"#A2B4CC","signalColor":"#527498","labelBoxBkgColor":"#DDF6EC","labelBoxBorderColor":"#72B69F","labelTextColor":"#144F43"},"sequence":{"mirrorActors":false,"actorMargin":35,"messageMargin":28,"height":46}}}%%
 sequenceDiagram
     participant U as 用户
     participant F as 前台对话
@@ -273,19 +304,30 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 前台系统提示词、工具说明和当前任务状态共同引导模型选择路径，不额外增加一次推理。用户需求决定回答深度，工具注册参数决定插话时是否取消。下图描述预期选择，模型仍可能误判。
 
 ```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
 flowchart TD
-    Q[用户请求与会话上下文] --> F{前台模型判断需求}
-    F -->|已有依据足够| A[直接简答]
-    F -->|单步查询| T[调用可用的前台工具]
-    T --> B[根据结果概述]
-    B -->|补查有价值且需等待| P[可选地询问是否深入]
+    Q(用户请求与会话上下文) --> F{前台模型判断需求}
+    F -->|已有依据足够| A(直接简答)
+    F -->|单步查询| T(调用可用的前台工具)
+    T --> B(根据结果概述)
+    B -->|补查有价值且需等待| P(可选地询问是否深入)
     P -->|用户明确要求继续| C{目标是否明确}
     F -->|要求深入或追问细节| C
-    C -->|有歧义| D[简短澄清目标]
+    C -->|有歧义| D(简短澄清目标)
     C -->|明确| V{程序校验任务及工具}
-    V -->|可用| H[委派并交给 Harness 执行]
-    V -->|不可用| N[说明能力限制和已知范围]
-    H --> R[检查证据和版本后交付]
+    V -->|可用| H(委派并交给 Harness 执行)
+    V -->|不可用| N(说明能力限制和已知范围)
+    H --> R(检查证据和版本后交付)
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
+    class Q,A,T,B front
+    classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
+    class H,R task
+    classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
+    class F,C,V decision
+    classDef stop fill:#FFECEE,stroke:#DE8B96,color:#902D41,stroke-width:1.4px,rx:12,ry:12
+    class N stop
+    linkStyle default stroke:#8195AE,stroke-width:1.6px
 ```
 
 前台模型决定何时深入并提取目标。程序根据可用工具限定任务范围，任务管理器校验版本和操作。Harness 管理后台执行、预算和证据，前台交付逻辑决定何时开口。详细场景见[路由与渐进式交互](HARNESS.md#阶段-2-的路由与渐进式交互)。

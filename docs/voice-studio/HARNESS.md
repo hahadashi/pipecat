@@ -15,18 +15,26 @@
 完整的[前台执行路径图](DESIGN.md#前台决策与任务执行架构)区分直接回答、同步工具、异步工具和委派。下图聚焦工具与后台调查的连接关系。`InvestigationManager` 负责[委派请求有效性校验](DESIGN.md#委派请求有效性校验)，只有受理成功的启动或替换操作才进入 Harness。
 
 ```mermaid
-flowchart LR
-    F[前台模型] -->|单次搜索| B[Brave MCP]
-    F -->|异步查询| C[list_commits]
-    F -->|委派| D[delegate]
-    D --> M[InvestigationManager]
-    M -->|受理启动或替换| H[InvestigationHarness]
-    H --> W[后台 Worker]
-    W --> G[GitHub 只读工具]
-    G --> W
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
+flowchart TD
+    F(前台模型) -->|单次搜索| B(Brave MCP)
+    F -->|异步查询| C(list_commits)
+    F -->|委派| D(delegate)
+    D --> M(InvestigationManager)
+    M -->|受理启动或替换| H(InvestigationHarness)
+    H --> W(后台 Worker)
+    W <--> G(GitHub 只读工具)
     W -->|工具事件和输出| H
     H -->|首句或完整结论| M
-    M --> A[前台交付检查]
+    M --> A(前台交付检查)
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
+    class F,B,C front
+    classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
+    class D,M,H,W,G task
+    classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
+    class A decision
+    linkStyle default stroke:#8195AE,stroke-width:1.6px
 ```
 
 | 位置 | 当前行为 | 影响 |
@@ -41,22 +49,31 @@ flowchart LR
 ## 3. 规划中的职责划分
 
 ```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
 flowchart TD
-    F[前台模型] -->|单步请求| T[已有前台工具]
-    F -->|复杂请求| D[统一委派入口]
-    R[本次可用任务列表] --> D
-    D --> M[任务管理器]
-    M --> H[通用 Harness]
-    H -->|创建并管理| W[Pipecat 后台 Worker]
-    W -->|申请工具调用| X[检查权限、缓存和预算]
-    X --> G[GitHub 工具]
-    X --> B[Brave 工具]
-    G --> E[按任务规则提取证据]
+    F(前台模型) -->|单步请求| T(已有前台工具)
+    F -->|复杂请求| D(统一委派入口)
+    R(本次可用任务列表) --> D
+    D --> M(任务管理器)
+    M --> H(通用 Harness)
+    H -->|创建并管理| W(Pipecat 后台 Worker)
+    W -->|申请工具调用| X(检查权限、缓存和预算)
+    X --> G(GitHub 工具)
+    X --> B(Brave 工具)
+    G --> E(按任务规则提取证据)
     B --> E
     E -->|可用内容与缺口| W
     W -->|候选结论| H
-    H -->|通过证据检查| A[前台交付检查]
-    A -->|版本有效且前台空闲| S[语音播报]
+    H -->|通过证据检查| A(前台交付检查)
+    A -->|版本有效且前台空闲| S(语音播报)
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
+    class F,T,S front
+    classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
+    class D,M,H,W,G,B,E task
+    classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
+    class X,A decision
+    linkStyle default stroke:#8195AE,stroke-width:1.6px
 ```
 
 | 参与方 | 负责的决策 |
@@ -154,6 +171,7 @@ GitHub 单目标已明确时，可移除请求中括号明确标识的候选 SHA
 ## 6. 目标执行时序
 
 ```mermaid
+%%{init: {"theme":"base","themeVariables":{"actorBkg":"#EAF1FF","actorBorder":"#789BDF","actorTextColor":"#183B70","actorLineColor":"#A2B4CC","signalColor":"#527498","labelBoxBkgColor":"#DDF6EC","labelBoxBorderColor":"#72B69F","labelTextColor":"#144F43"},"sequence":{"mirrorActors":false,"actorMargin":35,"messageMargin":28,"height":46}}}%%
 sequenceDiagram
     participant U as 用户
     participant F as 前台与任务管理器
