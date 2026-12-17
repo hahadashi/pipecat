@@ -25,6 +25,8 @@ class Request:
     turn: int
     text: str = field(repr=False)
     started: float
+    candidates: tuple[str, ...] = ()
+    selected: str | None = None
     calls: dict[str, str] = field(default_factory=dict, repr=False)
     active: set[str] = field(default_factory=set, repr=False)
     stage: str = "submitted"
@@ -45,6 +47,7 @@ class RequestTracker:
         self.turn = 0
         self._submitted = False
         self._closed = False
+        self.observer = None
 
     @classmethod
     def from_env(cls, tools):
@@ -88,6 +91,8 @@ class RequestTracker:
             self.current = None
         if req is self.pending:
             self.pending = None
+            if self.observer:
+                self.observer.invalidate()
 
     def _expire(self):
         for req in (self.pending, self.current):
@@ -99,6 +104,8 @@ class RequestTracker:
         if self._closed or turn <= self.turn:
             return
         self._expire()
+        if self.observer:
+            self.observer.invalidate()
         self.turn = turn
         self._submitted = False
         if self.current and self.current is not self.pending:
@@ -109,7 +116,7 @@ class RequestTracker:
         if self.pending:
             self._event("pending_at_open", self.pending)
 
-    def submit(self, turn, text):
+    def submit(self, turn, text, *, candidates=(), selected=None):
         """Only a nonempty user submission counts as a possible arbitration."""
         if self._closed or turn != self.turn or self._submitted or not text.strip():
             return
@@ -117,7 +124,9 @@ class RequestTracker:
         self._submitted = True
         if self.pending:
             self._event("would_arbitrate", self.pending)
-        req = self.current = Request(turn, text, self.clock())
+            if self.observer:
+                self.observer.observe(self.pending, turn, text)
+        req = self.current = Request(turn, text, self.clock(), candidates, selected)
         req.timer = asyncio.get_running_loop().call_later(self.ttl, self._drop, req, "expired")
         self._event("submitted", req)
 

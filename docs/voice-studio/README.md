@@ -116,6 +116,19 @@ rg 'voice_studio_mcp|voice_timing|investigation version=|investigation_benchmark
 - 原生取消工具开始时记 `cancel_requested`。回执分为取消成功 `cancel_succeeded`、无运行中查询 `cancel_not_running`、匹配多项 `cancel_ambiguous`、未确认 `cancel_unconfirmed` 和执行异常 `cancel_error`。结合原查询的 `tool_returned` 或 `tool_cancelled` 检查先后顺序。
 - 断开后查看 `event=summary` 的事件次数。多次插话可能对应同一个候选。
 
+### 仲裁观察配置
+
+当后台调查和请求跟踪均开启时，默认在符合条件的插话上额外调用一次方舟，产生模型费用。发送两轮原话、工具类别、阶段和已展示的候选 ID。若只需 B.1 统计，将仲裁模式设为 `off` 并重启。
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `VOLCENGINE_INTENT_ARBITRATION_MODE` | `observe` | 只记录建议。`off` 关闭，未知值也关闭 |
+| `VOLCENGINE_INTENT_ARBITRATION_MODEL` | 留空 | 复用前台模型，使用同一方舟地址及密钥，独立上下文 |
+| `VOLCENGINE_INTENT_ARBITRATION_TIMEOUT_SECS` | 3 | 大于 0 且不超过 30 秒 |
+| `VOLCENGINE_INTENT_ARBITRATION_MAX_TOKENS` | 256 | 输出限制 32 至 1024，数字配置无效时关闭观察 |
+
+按 `session`、`origin_turn`、`turn` 对齐 `request_tracker` 与 `intent_arbitration`。后者记录 `decision`、`elapsed_ms` 和模型报告的总 `tokens`。查看 `timeout`、`invalid`、`error`、`cancelled`、`stale` 排查缺少建议的原因。仲裁日志不写用户原话、模型引用或密钥。观察期的 `CANCEL` 不会阻止已返回的列表播报。详见[仲裁规则](HARNESS.md#独立语义仲裁观察)。
+
 ## 采集后台调查基线
 
 单独启动一个启用了 `VOLCENGINE_BACKEND_AGENT=1` 的服务实例。测试期间这个实例只接收基线脚本发起的会话。将服务输出重定向到单独的日志文件，再在另一个终端运行脚本。下面示例使用端口 `7876`。

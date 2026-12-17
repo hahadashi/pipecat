@@ -461,7 +461,14 @@ class InvestigationUserAggregator(LLMUserAggregator):
                 self._delivery.transcript_turn = self._delivery.current_turn
                 tracker = self._delivery.tracker
                 if tracker:
-                    tracker.submit(self._delivery.current_turn, text)
+                    # Snapshot the presented order before begin_turn can change focus.
+                    focus = next((t for t in self._delivery.targets.values() if t.candidates), None)
+                    tracker.submit(
+                        self._delivery.current_turn,
+                        text,
+                        candidates=tuple(c.key for c in focus.candidates) if focus else (),
+                        selected=focus.selected.key if focus and focus.selected else None,
+                    )
                 for target in self._delivery.targets.values():
                     target.begin_turn(text)
                     if tracker and target.dismissed:

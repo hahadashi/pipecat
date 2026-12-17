@@ -36,6 +36,7 @@ from volcengine_github_research import (
     GITHUB_RESEARCH,
     GITHUB_TOOL_DESCRIPTIONS,
 )
+from volcengine_intent_arbitration import ArbitrationObserver
 from volcengine_investigation_harness import (
     InvestigationBudgetSettings,
     InvestigationHarness,
@@ -465,7 +466,17 @@ async def run_bot(
             investigation.invalidate("disconnected")
         await runner.cancel()
 
-    await runner.run()
+    observer = None
+    if investigation and assistant_aggregator.tracker:
+        tracker = assistant_aggregator.tracker
+        observer = tracker.observer = ArbitrationObserver.from_env(
+            llm, tracker.session, os.environ["ARK_API_KEY"], ARK_URL, ARK_MODEL
+        )
+    try:
+        await runner.run()
+    finally:
+        if observer:
+            await observer.close()
 
 
 def managed_mcp_tool(tool: FunctionSchema) -> FunctionSchema:
