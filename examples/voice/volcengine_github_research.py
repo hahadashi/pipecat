@@ -206,6 +206,9 @@ class GitHubEvidencePolicy(EvidencePolicy):
 
 _SHA = re.compile(r"(?<![a-z0-9])[a-f0-9]{7,40}(?![a-z0-9])", re.I)
 _REPO = re.compile(r"(?<![\w./-])([\w.-]+/[\w.-]+)(?![\w./-])", re.ASCII)
+_PLATFORMS = {"macos", "windows", "linux", "android", "ios"}
+_REPO_PREFIX = re.compile(r'(?:仓库|\brepo(?:sitory)?)\s*[:：=]?\s*[`“"]?\s*$', re.I)
+_REPO_SUFFIX = re.compile(r'\s*[`”"]?\s*(?:仓库|repo(?:sitory)?\b)', re.I)
 _INDEX = re.compile(r"第\s*([一二三四五六七八九十两\d]+)\s*(?:笔|条|个|项|次|份)|前者|后者")
 _ALL = re.compile(
     r"(?:两|二|2)\s*(?:笔|条|个|项)(?:提交)?都|全部(?:提交|都)|(?:对比|比较).{0,6}[两2](?:笔|条|个)|[这那][两2](?:笔|条|个)"
@@ -218,6 +221,27 @@ _REFRESH = re.compile(r"刷新|重新查|最新|最近")
 _DISMISS = re.compile(
     r"^(?:好[的吧]?|嗯)?(?:算了|不选了|不用了|先不查了|不查了|取消选择|继续原来的)[吧了。！!，,]*$"
 )
+
+
+def _references_other_repository(text: str, source: str, *, allow_file_paths=False) -> bool:
+    """Check repository references against the verified source of a selection."""
+    source = source.lower()
+    for match in _REPO.finditer(text):
+        reference = match[1].lower().rstrip(".")
+        if reference == source:
+            continue
+        owner, repo = reference.split("/")
+        # A platform pair can itself be a repository name when explicitly labelled.
+        if owner in _PLATFORMS and repo in _PLATFORMS:
+            if not (
+                _REPO_PREFIX.search(text, 0, match.start()) or _REPO_SUFFIX.match(text, match.end())
+            ):
+                continue
+        # Foreground requests may mention relative file paths such as docs/setup.md.
+        if allow_file_paths and "." in repo:
+            continue
+        return True
+    return False
 
 
 def coordination_choices(arguments, result) -> tuple[Candidate, ...]:
@@ -255,13 +279,7 @@ def coordination_target(text, choices, *, selected=None, target_ids=()) -> Candi
     source = choices[0].source.lower()
     if not _REPO.fullmatch(source) or any(c.source.lower() != source for c in choices):
         return None
-    repos = {repo.lower() for repo in _REPO.findall(text)}
-    # A scoped commit description may list platforms separated by slashes.
-    # Only relax those tokens beside an explicit, verified repository.
-    if source in repos:
-        platforms = {"macos", "windows", "linux", "android", "ios"}
-        repos = {repo for repo in repos if not set(repo.split("/")) <= platforms}
-    if repos - {source}:
+    if _references_other_repository(text, source):
         return None
     if not isinstance(target_ids, (tuple, list)):
         return None
@@ -421,10 +439,7 @@ class GitHubTargets(TargetContext):
         # result. Only a scope change invalidates the verified ID catalogue.
         if self._known and (
             re.search("换(?:个)?仓库|切换仓库|上游", text)
-            or any(
-                "." not in r.split("/")[-1] and r.lower() != self._known[0].source.lower()
-                for r in _REPO.findall(text)
-            )
+            or _references_other_repository(text, self._known[0].source, allow_file_paths=True)
         ):
             self._known = ()
             self.present(())
@@ -514,7 +529,11 @@ class GitHubTargets(TargetContext):
             return reject("invalid_target")
         expected = self._expected
         if not expected:
-            if arguments.get("selection_type") == "reference":
+            selection_type = arguments.get("selection_type")
+            # An omitted tool field cannot turn “那一笔的安装步骤” into a new query.
+            if selection_type == "reference" or (
+                not selection_type and re.search(r"[那这](?:一|1)?笔", self.user_text)
+            ):
                 if not self.selected:
                     return reject("ambiguous_target")
                 expected = (self.selected,)
@@ -531,10 +550,7 @@ class GitHubTargets(TargetContext):
                 else:
                     return request, None
         source = expected[0].source
-        if any(
-            r.lower() != source.lower() and "." not in r.split("/")[-1]
-            for r in _REPO.findall(request)
-        ):
+        if _references_other_repository(request, source, allow_file_paths=True):
             return reject("repository_mismatch")
         # Remove an explicitly delimited candidate list from the worker prompt.
         # Validate all remaining instructions and structured IDs independently.

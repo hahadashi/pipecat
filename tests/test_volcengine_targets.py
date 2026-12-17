@@ -175,6 +175,104 @@ async def test_invalid_reference_preserves_current_task(utterance, request_text,
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "detail",
+    [
+        "安装步骤（macOS/Windows）",
+        "Windows/macOS 的启动脚本",
+        "兼容 MACOS/linux",
+        "安装说明涉及 macOS/Windows.",
+        "macOS 和 Windows 安装步骤",
+    ],
+)
+async def test_platform_description_preserves_visible_commits_and_delegates_once(detail):
+    call = Call()
+    await call.introduce()
+    target = call.manager.targets["github_research"]
+    choices = target.candidates
+    await call.say(f"分析第二笔的{detail}")
+    assert target.candidates == choices
+    assert coordination_target(target.user_text, choices).key == B
+
+    request = f"分析 {choices[0].source} 提交 {B}，说明{detail}"
+    assert coordination_target(request, choices).key == B
+    assert await call.delegate(request, target_ids=[B]) == "delegated"
+    call.worker.run.assert_awaited_once()
+    scoped = call.worker.run.await_args.args[1]
+    assert scoped.startswith(f"限定仓库 {choices[0].source}，目标提交 {B}。")
+    assert detail in scoped
+
+
+@pytest.mark.asyncio
+async def test_platform_pair_only_in_generated_delegation_does_not_require_clarification():
+    call = Call()
+    await call.introduce()
+    await call.say("分析第一笔")
+    target = call.manager.targets["github_research"]
+    request = f"分析 {target.candidates[0].source} 的第一笔 {A} 的 macOS/Windows 安装步骤"
+    assert await call.delegate(request, target_ids=[A]) == "delegated"
+    assert not target.pending
+    call.worker.run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "other",
+    [
+        "other/project",
+        "macOS/project",
+        "other/Windows",
+        "仓库 macOS/Windows",
+        "Windows/Linux 仓库",
+        "仓库：`macOS/Windows`",
+        "repo: macos/windows",
+    ],
+)
+async def test_platform_description_does_not_mask_another_repository(other):
+    call = Call()
+    await call.introduce()
+    target = call.manager.targets["github_research"]
+    await call.say("分析第二笔")
+    request = (
+        f"分析 {target.candidates[0].source} 的 {B}，说明 macOS/Windows 安装步骤，再看 {other}"
+    )
+    assert coordination_target(request, target.candidates) is None
+    assert await call.delegate(request, target_ids=[B]) == "clarification_required"
+    call.worker.run.assert_not_called()
+    await call.say(f"再看 {other}，关注 macOS/Windows 兼容性")
+    target.observe_reply(LIST)
+    assert not target.candidates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("selection", [{}, {"target_ids": [A]}, {"selection_type": "reference"}])
+async def test_platform_followup_keeps_clarification_and_relative_file_path(selection):
+    call = Call()
+    await call.introduce()
+    await call.say("分析那一笔的 macOS/Windows 安装步骤")
+    assert await call.delegate(**selection) == "clarification_required"
+    call.worker.run.assert_not_called()
+    await call.say("第二笔")
+    assert (
+        await call.delegate(request="核对 docs/setup.md 中的 macOS/Windows 安装步骤") == "delegated"
+    )
+    assert B in call.worker.run.await_args.args[1]
+    call.worker.run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_platform_description_cannot_hide_a_wrong_commit():
+    call = Call()
+    await call.introduce()
+    await call.say("分析第二笔的 macOS/Windows 安装步骤")
+    assert (
+        await call.delegate(request=f"分析 {A} 的安装步骤", target_ids=[A])
+        == "clarification_required"
+    )
+    call.worker.run.assert_not_called()
+
+
+@pytest.mark.asyncio
 async def test_single_visible_target_remains_after_clock_question():
     call = Call()
     await call.introduce("刚刚的改动是 78588c0。")
