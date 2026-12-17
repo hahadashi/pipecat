@@ -105,6 +105,17 @@ rg 'voice_studio_mcp|voice_timing|investigation version=|investigation_benchmark
 - 豆包 TTS 连接继续发送 WebSocket 心跳，并以 15 秒的消息接收超时判断连接是否还能输送数据。
 - 若豆包连接失败并报 `gaierror`，先验证 `openspeech.bytedance.com` 能否从服务进程所在环境解析，以及显式代理端口是否正在监听。
 
+### 委派前请求观察
+
+启用后台调查后默认使用 `VOLCENGINE_PENDING_INTENT_MODE=observe`。设为 `off` 可关闭，其他值也会关闭并告警。`VOLCENGINE_PENDING_INTENT_TTL_SECS` 默认 30 秒，须为有限正数。修改后重启服务。无需新增密钥。
+
+在日志中搜索 `request_tracker`，按 `session` 区分通话。用 `origin_turn` 和轮内序号 `call` 对齐工具开始与最终回包，`turn` 是事件发生时的当前轮次。`elapsed_ms` 从原输入提交算起。跟踪日志不写原话、调用 ID、参数或工具结果。
+
+- 在查提交期间插问时间，先看 `pending_at_open`，再看是否有 `would_arbitrate`。后者只表示满足观察条件，不能据此断言任务遗漏或已恢复。
+- 只有开口、没有提交有效文本时不增加仲裁计数。已受理的调查看 `investigation` 日志。
+- 原生取消工具开始时记 `cancel_requested`。回执分为取消成功 `cancel_succeeded`、无运行中查询 `cancel_not_running`、匹配多项 `cancel_ambiguous`、未确认 `cancel_unconfirmed` 和执行异常 `cancel_error`。结合原查询的 `tool_returned` 或 `tool_cancelled` 检查先后顺序。
+- 断开后查看 `event=summary` 的事件次数。多次插话可能对应同一个候选。
+
 ## 采集后台调查基线
 
 单独启动一个启用了 `VOLCENGINE_BACKEND_AGENT=1` 的服务实例。测试期间这个实例只接收基线脚本发起的会话。将服务输出重定向到单独的日志文件，再在另一个终端运行脚本。下面示例使用端口 `7876`。

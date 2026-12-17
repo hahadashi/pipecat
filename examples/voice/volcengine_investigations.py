@@ -20,6 +20,8 @@ from pipecat.frames.frames import (
     AggregatedTextFrame,
     BotStoppedSpeakingFrame,
     Frame,
+    FunctionCallCancelFrame,
+    FunctionCallInProgressFrame,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
     FunctionCallsStartedFrame,
@@ -49,9 +51,11 @@ from pipecat.workers.llm.backend_llm_worker import BackendToolCall
 
 if __package__:
     from . import volcengine_investigation_harness as investigation_harness
+    from .volcengine_request_tracker import RequestTracker
     from .volcengine_task_definition import delegation_tool
 else:
     import volcengine_investigation_harness as investigation_harness
+    from volcengine_request_tracker import RequestTracker
     from volcengine_task_definition import delegation_tool
 
 INVESTIGATION_REPORT_TEXT_TYPE = "investigation-report"
@@ -89,6 +93,9 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._queue_speech = queue_speech
         self._pending_result: InvestigationResultFrame | None = None
         self.targets = {}
+        self.tracker: RequestTracker | None = None
+        self.inference_origin = ContextVar("investigation_origin", default=None)
+        self._tracked_reply_turn = None
         self._turn = 0
         self.transcript_turn: int | None = None
         self._input_open = False
@@ -110,6 +117,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
     def start_user_input(self) -> int:
         """Close delivery as soon as the user starts, before the transcript arrives."""
         self._turn += 1
+        if self.tracker:
+            self.tracker.open_turn(self._turn)
         self._input_open = True
         self._waiting_for_reply = True
         return self._turn
@@ -133,6 +142,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
     async def observe_llm_output(self, _llm: LLMService, frame: Frame):
         """Tag response boundaries before TTS and the output transport buffer them."""
         if isinstance(frame, LLMFullResponseStartFrame):
+            self._tracked_reply_turn = None
             self._reply_id = frame.id
             self._reply_turn = self._turn
             self._reply_has_tools = False
@@ -149,7 +159,18 @@ class InvestigationAggregator(LLMAssistantAggregator):
             and frame.text.strip()
         ):
             self._reply_has_spoken_text = True
+        elif isinstance(frame, FunctionCallInProgressFrame):
+            # Pipecat excludes internal cancel tools from FunctionCallsStartedFrame.
+            # Observe them without changing the visible tool group or confirmation policy.
+            if (
+                self.tracker
+                and self.tracker.is_cancel_tool(frame.function_name)
+                and (origin := self.inference_origin.get())
+            ):
+                self.tracker.tools_started(origin[0], [frame])
         elif isinstance(frame, FunctionCallsStartedFrame):
+            if self.tracker and (origin := self.inference_origin.get()):
+                self.tracker.tools_started(origin[0], frame.function_calls)
             self._reply_has_tools = True
             self._reply_tool_ids.update(call.tool_call_id for call in frame.function_calls)
         elif isinstance(frame, LLMFullResponseEndFrame):
@@ -183,6 +204,19 @@ class InvestigationAggregator(LLMAssistantAggregator):
         ):
             for target in self.targets.values():
                 target.observe_tool(frame.function_name, frame.arguments, frame.result)
+        if self.tracker:
+            if isinstance(frame, FunctionCallCancelFrame):
+                self.tracker.result(
+                    frame.tool_call_id, "tool_timeout" if frame.run_llm else "tool_cancelled"
+                )
+            elif isinstance(frame, FunctionCallResultFrame) and (
+                frame.properties is None or frame.properties.is_final
+            ):
+                self.tracker.result(
+                    frame.tool_call_id,
+                    "tool_error" if frame.error else "tool_returned",
+                    receipt=frame.result,
+                )
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMFullResponseEndFrame):
             # The output transport forwards this marker in order, behind the reply's audio.
@@ -194,6 +228,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
             ):
                 return
             self._reply_drained = True
+            if self.tracker and self._reply_has_spoken_text and not self._reply_has_tools:
+                self.tracker.answered(self._tracked_reply_turn)
         elif (
             isinstance(frame, FunctionCallResultFrame)
             and frame.function_name == "delegate"
@@ -423,9 +459,16 @@ class InvestigationUserAggregator(LLMUserAggregator):
             text = messages[-1].get("content")
             if isinstance(text, str) and text.strip():
                 self._delivery.transcript_turn = self._delivery.current_turn
+                tracker = self._delivery.tracker
+                if tracker:
+                    tracker.submit(self._delivery.current_turn, text)
                 for target in self._delivery.targets.values():
                     target.begin_turn(text)
+                    if tracker and target.dismissed:
+                        tracker.reset("dismissed")
                     if target.ask_now:
+                        if tracker:
+                            tracker.clarify()
                         logger.info(
                             "investigation event=target_clarification turn={}",
                             self._delivery.current_turn,
@@ -481,7 +524,16 @@ class InvestigationManager:
                 self.targets[name] = definition.create_target_context()
         aggregator.targets = self.targets
         self._generation = 0
-        self._origin = ContextVar("investigation_origin", default=None)
+        self._tracker = None
+        if isinstance(aggregator, InvestigationAggregator):
+            self._origin = aggregator.inference_origin
+            self._tracker = aggregator.tracker = RequestTracker.from_env(
+                name
+                for harness in harnesses.values()
+                for name in getattr(getattr(harness, "definition", None), "tool_names", ())
+            )
+        else:
+            self._origin = ContextVar("investigation_origin", default=None)
         self._version = 0
         self._current: Investigation | None = None
 
@@ -508,6 +560,8 @@ class InvestigationManager:
         origin = None
         if self._aggregator.transcript_turn == self._aggregator.current_turn:
             origin = self._request_state()
+            if self._tracker:
+                self._aggregator._tracked_reply_turn = self._tracker.inference(origin[0])
         token = self._origin.set(origin)
         try:
             yield
@@ -544,6 +598,8 @@ class InvestigationManager:
 
     def invalidate(self, reason: str) -> int | None:
         """Invalidate the prior result before asking its execution to stop."""
+        if self._tracker and reason in ("cancel", "disconnected"):
+            self._tracker.reset(reason)
         self._generation += 1
         for target in self.targets.values():
             target.clear_pending()
@@ -589,6 +645,8 @@ class InvestigationManager:
         if target:
             request, refusal = target.validate(params.arguments)
             if refusal:
+                if self._tracker and target.ask_now:
+                    self._tracker.clarify()
                 logger.info("investigation event=target_rejected reason={}", refusal["reason"])
                 await params.result_callback(refusal)
                 return
@@ -602,6 +660,8 @@ class InvestigationManager:
         if target:
             target.accepted()
         self.invalidate(operation)
+        if self._tracker:
+            self._tracker.reset("accepted")
         self._version += 1
         investigation = self._current = Investigation(
             self._version,

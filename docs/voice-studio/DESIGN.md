@@ -137,6 +137,31 @@ flowchart TD
 
 [阶段 2.3 的请求隔离](HARNESS.md#阶段-23-的请求隔离)保护已创建的请求快照。尚未完成的调查意图如何恢复，见[后续规划](HARNESS.md#阶段-23-后续规划未实施)。当前执行图不包含独立语义仲裁。
 
+### 委派前请求观察
+
+阶段 2.3.B.1 在启用后台调查的通话中增加一条只读路径。下图虚线表示观察事件。前台处理每个有效输入时，沿用上面的四条路径，无需等待观察结果。
+
+```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
+flowchart TD
+    U("非空输入") --> L("前台推理")
+    L --> T("工具调用或委派")
+    T --> R("工具回包或委派受理")
+    U -.-> O("RequestTracker · 会话内记录")
+    T -.-> O
+    X("原生取消工具执行与回执") -.-> O
+    R -.-> O
+    N("下一轮开口") -.-> O
+    O --> C("开口时有候选，提交时仍有效")
+    C -->|新输入非空| W("记录 would_arbitrate")
+    O --> E("结束、失效或到期后清理")
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef observe fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
+    class O,W observe
+```
+
+例如第一轮正在查提交列表，第二轮插问时间。列表晚到时仍记在第一轮，时间回答结束只清理第二轮。第一轮是否需要继续调查尚未判断。见[观察规则](HARNESS.md#委派前请求观察)和[日志读法](README.md#委派前请求观察)。
+
 ## 开口、打断和判停
 
 | 事件 | 当前行为 |
@@ -295,7 +320,7 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 默认只启用 GitHub 调查所需的三种后台工具。Brave 仍用于前台搜索。离线测试通过本地时间 MCP 验证无 GitHub 的注册路径。
 
-优先研究阶段 2.3.B 的未完成调查意图管理。阶段 3 计划接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
+阶段 2.3.B.1 已接入旁路观察，下一步验证独立语义仲裁。阶段 3 计划接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
 
 跨来源证据结构和预算尚未确定。详见 [目标架构](HARNESS.md#3-规划中的职责划分) 与 [实施计划](PROGRESS.md#通用化实施计划)。
 
@@ -337,6 +362,7 @@ flowchart TD
 | 文件 | 职责 |
 | --- | --- |
 | [volcengine-cascade.py](../../examples/voice/volcengine-cascade.py) | 服务组装、话轮策略、MCP 注册、时序事件上报。 |
+| [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付。 |
 | [volcengine_output_guard.py](../../examples/voice/volcengine_output_guard.py) | 前台和后台的流式 DSML 拦截、澄清问句检查和兜底。 |
 | [volcengine_target_context.py](../../examples/voice/volcengine_target_context.py) | 会话候选、已选目标、澄清状态与[请求快照](HARNESS.md#阶段-23-的请求隔离)。详见[委派前目标校验](HARNESS.md#阶段-21-的目标校验)。 |

@@ -1,0 +1,230 @@
+#
+# Copyright (c) 2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Session-local observations of foreground work before delegation."""
+
+import asyncio
+import math
+import os
+import time
+from collections import Counter
+from collections.abc import Mapping
+from dataclasses import dataclass, field
+from uuid import uuid4
+
+from loguru import logger
+
+
+@dataclass
+class Request:
+    """Only the submitted turn and its tool references, never tool payloads."""
+
+    turn: int
+    text: str = field(repr=False)
+    started: float
+    calls: dict[str, str] = field(default_factory=dict, repr=False)
+    active: set[str] = field(default_factory=set, repr=False)
+    stage: str = "submitted"
+    timer: asyncio.TimerHandle | None = None
+
+
+class RequestTracker:
+    """Observe one foreground turn and at most one pending candidate per call."""
+
+    def __init__(self, tools, ttl=30.0, *, clock=time.monotonic):
+        self.tools = frozenset(tools)
+        self.ttl = ttl
+        self.clock = clock
+        self.session = uuid4().hex[:12]
+        self.counts = Counter()
+        self.current: Request | None = None
+        self.pending: Request | None = None
+        self.turn = 0
+        self._submitted = False
+        self._closed = False
+
+    @classmethod
+    def from_env(cls, tools):
+        """Unknown modes, including enforce, cannot enable execution."""
+        mode = os.getenv("VOLCENGINE_PENDING_INTENT_MODE", "observe").strip().lower()
+        if mode != "observe":
+            if mode != "off":
+                logger.warning("request_tracker event=unsupported_mode fallback=off")
+            return None
+        try:
+            ttl = float(os.getenv("VOLCENGINE_PENDING_INTENT_TTL_SECS", "30"))
+            if not math.isfinite(ttl) or ttl <= 0:
+                raise ValueError
+        except ValueError:
+            logger.warning("request_tracker event=invalid_ttl fallback_secs=30")
+            ttl = 30.0
+        return cls(tools, ttl)
+
+    def _event(self, event, req, tool="-", call=0):
+        self.counts[event] += 1
+        logger.info(
+            "request_tracker session={} event={} turn={} origin_turn={} stage={} tool={} call={} elapsed_ms={}",
+            self.session,
+            event,
+            self.turn,
+            req.turn,
+            req.stage,
+            tool,
+            call,
+            round((self.clock() - req.started) * 1000),
+        )
+
+    def _drop(self, req, reason):
+        if req is None:
+            return
+        self._event(reason, req)
+        if req.timer:
+            req.timer.cancel()
+            req.timer = None
+        if req is self.current:
+            self.current = None
+        if req is self.pending:
+            self.pending = None
+
+    def _expire(self):
+        for req in (self.pending, self.current):
+            if req and self.clock() - req.started >= self.ttl and req.timer is not None:
+                self._drop(req, "expired")
+
+    def open_turn(self, turn):
+        """Freeze eligibility at speech start. Late calls cannot promote old turns."""
+        if self._closed or turn <= self.turn:
+            return
+        self._expire()
+        self.turn = turn
+        self._submitted = False
+        if self.current and self.current is not self.pending:
+            self._drop(
+                self.current, "before_tool" if self.current.stage == "inference" else "interrupted"
+            )
+        self.current = None
+        if self.pending:
+            self._event("pending_at_open", self.pending)
+
+    def submit(self, turn, text):
+        """Only a nonempty user submission counts as a possible arbitration."""
+        if self._closed or turn != self.turn or self._submitted or not text.strip():
+            return
+        self._expire()
+        self._submitted = True
+        if self.pending:
+            self._event("would_arbitrate", self.pending)
+        req = self.current = Request(turn, text, self.clock())
+        req.timer = asyncio.get_running_loop().call_later(self.ttl, self._drop, req, "expired")
+        self._event("submitted", req)
+
+    def inference(self, turn):
+        req = self.current
+        if req and req.turn == turn:
+            if req.stage == "submitted":
+                req.stage = "inference"
+            self._event("inference", req)
+            # A receipt generated while tools are active cannot complete their work,
+            # even when their results arrive before the receipt drains.
+            if not req.active:
+                return turn
+        return None
+
+    def _promote(self, req, stage):
+        if req is not self.pending:
+            self._drop(self.pending, "superseded")
+            self.pending = req
+            req.stage = stage
+            self._event("candidate", req)
+        else:
+            req.stage = stage
+
+    def clarify(self):
+        """Observe only an explicit target-context request for clarification."""
+        if self.current and self.current.stage != "clarification":
+            self._promote(self.current, "clarification")
+
+    def is_cancel_tool(self, name: str) -> bool:
+        """Match only native cancellation tools for registered investigation sources."""
+        return name.startswith("cancel_") and name.removeprefix("cancel_") in self.tools
+
+    def tools_started(self, turn, calls):
+        req = self.current
+        if not req or req.turn != turn:
+            return
+        for call in calls:
+            key, name = call.tool_call_id, call.function_name
+            if not key or key in req.calls:
+                continue
+            delegate = (
+                name == "delegate"
+                and isinstance(call.arguments, Mapping)
+                and call.arguments.get("operation") in ("start", "replace")
+            )
+            if self.is_cancel_tool(name):
+                self._event("cancel_requested", req, name, len(req.calls) + 1)
+            elif delegate or name in self.tools:
+                self._promote(req, "delegating" if delegate else "querying")
+            else:
+                name = "other"
+                if req is not self.pending:
+                    req.stage = "other_tool"
+            req.calls[key] = name
+            req.active.add(key)
+            self._event("tool_started", req, name, len(req.calls))
+
+    def result(self, key, outcome, *, receipt=None):
+        """Correlate by call ID, even when a different turn owns the foreground."""
+        for req in (self.pending, self.current):
+            if req and key in req.active:
+                req.active.remove(key)
+                name = req.calls[key]
+                call = tuple(req.calls).index(key) + 1
+                self._event(outcome, req, name, call)
+                if self.is_cancel_tool(name):
+                    if outcome != "tool_returned" or not isinstance(receipt, Mapping):
+                        status = "cancel_error"
+                    elif receipt.get("cancelled"):
+                        status = "cancel_succeeded"
+                    elif receipt.get("running"):
+                        status = "cancel_ambiguous"
+                    elif (
+                        receipt.get("reason")
+                        == f"no {name.removeprefix('cancel_')} call is running"
+                    ):
+                        status = "cancel_not_running"
+                    else:
+                        status = "cancel_unconfirmed"
+                    self._event(status, req, name, call)
+                elif name != "other" and req.stage != "clarification":
+                    if outcome == "tool_returned":
+                        req.stage = "returned"
+                    elif req.stage != "returned" and not any(
+                        req.calls[k] in self.tools or req.calls[k] == "delegate" for k in req.active
+                    ):
+                        self._drop(req, "failed")
+                return
+
+    def answered(self, turn):
+        req = self.current
+        if req and req.turn == turn and not req.active and req.stage != "clarification":
+            self._drop(req, "answered")
+
+    def reset(self, reason):
+        """Acceptance, explicit cancellation and disconnect retire all references."""
+        if self._closed:
+            return
+        if reason == "disconnected":
+            self._closed = True
+        if self.pending is not self.current:
+            self._drop(self.pending, "retired" if reason == "accepted" else reason)
+        self._drop(self.current, reason)
+        if self._closed:
+            logger.info(
+                "request_tracker session={} event=summary counts={}",
+                self.session,
+                dict(self.counts),
+            )

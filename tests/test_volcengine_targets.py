@@ -19,7 +19,18 @@ from examples.voice.volcengine_investigations import (
     InvestigationManager,
     InvestigationUserAggregator,
 )
-from pipecat.frames.frames import FunctionCallResultFrame, LLMMessagesAppendFrame
+from pipecat.frames.frames import (
+    FunctionCallCancelFrame,
+    FunctionCallFromLLM,
+    FunctionCallInProgressFrame,
+    FunctionCallResultFrame,
+    FunctionCallResultProperties,
+    FunctionCallsStartedFrame,
+    LLMFullResponseEndFrame,
+    LLMFullResponseStartFrame,
+    LLMMessagesAppendFrame,
+    LLMTextFrame,
+)
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator,
@@ -480,3 +491,144 @@ async def test_inference_starting_after_speech_start_cannot_reuse_previous_trans
     assert params.result_callback.await_args.args[0]["status"] == "delegated"
     await asyncio.sleep(0)
     call.worker.run.assert_awaited_once()
+
+
+async def start_list(call):
+    await call.say("帮我深入分析第二笔提交")
+    await call.out.observe_llm_output(None, LLMFullResponseStartFrame())
+    with call.manager.inference_scope():
+        await call.out.observe_llm_output(
+            None, FunctionCallsStartedFrame([FunctionCallFromLLM("list_commits", "list", {}, None)])
+        )
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["observe", "off"])
+async def test_observation_preserves_aside_without_starting_worker(monkeypatch, mode):
+    monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", mode)
+    call = Call()
+    await start_list(call)
+    tracker = call.out.tracker
+    turn = call.out.start_user_input()
+    await call.out.finish_user_input(turn, has_reply=False)
+    await call.say("现在几点")
+    with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
+        for final in (False, True):
+            frame = FunctionCallResultFrame(
+                "list_commits",
+                "list",
+                {},
+                "[]",
+                properties=FunctionCallResultProperties(is_final=final),
+            )
+            await call.out.process_frame(frame, FrameDirection.DOWNSTREAM)
+            if mode == "observe":
+                assert tracker.pending.turn == 1
+                assert tracker.counts["would_arbitrate"] == 1
+                assert tracker.counts["tool_returned"] == int(final)
+            else:
+                assert tracker is None
+    call.worker.run.assert_not_called()
+    assert call.manager._current is None
+    call.manager.invalidate("disconnected")
+    if tracker:
+        assert tracker.pending is tracker.current is None
+
+
+@pytest.mark.asyncio
+async def test_receipt_drain_after_result_is_not_an_answer(monkeypatch):
+    monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", "observe")
+    call = Call()
+    await start_list(call)
+    with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
+        for receipt in (True, False):
+            await call.out.observe_llm_output(None, LLMFullResponseStartFrame())
+            with call.manager.inference_scope():
+                await call.out.observe_llm_output(
+                    None, LLMTextFrame("查询中" if receipt else "查到了")
+                )
+            end = LLMFullResponseEndFrame()
+            await call.out.observe_llm_output(None, end)
+            if receipt:
+                await call.out.process_frame(
+                    FunctionCallResultFrame("list_commits", "list", {}, "[]"),
+                    FrameDirection.DOWNSTREAM,
+                )
+            await call.out.process_frame(end, FrameDirection.DOWNSTREAM)
+            assert (call.out.tracker.pending is not None) == receipt
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("timeout", [True, False])
+async def test_tool_cancel_retires_pending(monkeypatch, timeout):
+    monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", "observe")
+    call = Call()
+    await start_list(call)
+    with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
+        await call.out.process_frame(
+            FunctionCallCancelFrame("list_commits", "list", run_llm=timeout),
+            FrameDirection.DOWNSTREAM,
+        )
+    assert call.out.tracker.pending is None
+    assert call.out.tracker.counts["tool_timeout" if timeout else "tool_cancelled"] == 1
+
+
+@pytest.mark.asyncio
+async def test_accepted_worker_no_longer_tracked(monkeypatch):
+    monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", "observe")
+    call = Call()
+    await start_list(call)
+    assert await call.delegate() == "delegated"
+    await call.say("现在几点")
+    assert call.out.tracker.counts["accepted"] == 1
+    assert call.out.tracker.counts["would_arbitrate"] == 0
+    call.worker.run.assert_called_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    ("receipt", "status"),
+    [
+        ({"cancelled": "list", "function_name": "list_commits"}, "cancel_succeeded"),
+        ({"cancelled": None, "reason": "no list_commits call is running"}, "cancel_not_running"),
+        ({"cancelled": None, "running": [{"tool_call_id": "list"}]}, "cancel_ambiguous"),
+        ({"cancelled": None, "reason": "unknown target"}, "cancel_unconfirmed"),
+        (None, "cancel_error"),
+    ],
+)
+async def test_native_cancel_receipt_is_separate_from_query(monkeypatch, receipt, status):
+    monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", "observe")
+    call = Call()
+    await start_list(call)
+    await call.say("算了，不用查了")
+    tracker = call.out.tracker
+    name = "cancel_list_commits"
+    with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
+        if status == "cancel_not_running":
+            await call.out.process_frame(
+                FunctionCallResultFrame("list_commits", "list", {}, "[]"), FrameDirection.DOWNSTREAM
+            )
+        await call.out.observe_llm_output(None, LLMFullResponseStartFrame())
+        with call.manager.inference_scope():
+            for _ in range(2):
+                await call.out.observe_llm_output(
+                    None, FunctionCallInProgressFrame(name, "cancel", {})
+                )
+        assert not call.out._reply_has_tools
+        assert tracker.pending.turn == 1
+        if status == "cancel_succeeded":
+            await call.out.process_frame(
+                FunctionCallCancelFrame("list_commits", "list"), FrameDirection.DOWNSTREAM
+            )
+        for _ in range(2):
+            await call.out.process_frame(
+                FunctionCallResultFrame(
+                    name, "cancel", {}, receipt, error="failed" if receipt is None else None
+                ),
+                FrameDirection.DOWNSTREAM,
+            )
+        assert tracker.counts["cancel_requested"] == tracker.counts[status] == 1
+        assert tracker.counts["candidate"] == tracker.counts["would_arbitrate"] == 1
+        assert not tracker.current.active
+        assert (tracker.pending is None) == (status == "cancel_succeeded")
+        call.worker.run.assert_not_called()
