@@ -43,6 +43,70 @@ flowchart TD
 
 接口参考　[豆包实时 ASR](https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition?lang=zh) · [豆包双向 TTS](https://docs.volcengine.com/docs/doubao-voice/bidirectional-streaming-text-to-speech-websocket?lang=zh) · [方舟 OpenAI 兼容接入](https://docs.volcengine.com/docs/ark/compatible-with-openai-sdk?lang=zh) · [DeepSeek 模型说明](https://console.volcengine.com/ark/region%3Acn-beijing/docs/deepseek-v4-1-flash)
 
+## 前台决策与任务执行架构
+
+### 四条执行路径
+
+**阶段 2.3 已实现。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。图中从上到下展示执行关系，工具结果经聚合器回到前台，省略了音频传输和帧处理细节。
+
+```mermaid
+flowchart TD
+    U["用户请求与会话上下文"] --> F["前台 LLM"]
+    F -->|直接回答| T["TTS 播报"]
+    F -->|同步工具| S["查时间或搜索网页"]
+    F -->|异步工具| A["查询提交列表 list_commits"]
+    S --> R["前台聚合器接收工具结果"]
+    A --> R
+    R -->|需要后续推理| F
+
+    F -->|任务委派与管理| D["delegate"]
+    D --> M{"InvestigationManager 校验来源与操作"}
+    M -->|过期或不合法| X["拒绝请求"]
+    M -->|有效 cancel| C["使当前调查失效并请求取消"]
+    M -->|start 或 replace| V{"校验目标与任务冲突"}
+    V -->|目标不明确| Q["请求澄清"]
+    Q --> F
+    V -->|冲突或参数无效| X
+    V -->|受理新版本| H["InvestigationHarness"]
+    H --> W["后台 Agent 与独立上下文"]
+    W <-->|取证| G["GitHub 只读 MCP"]
+    W -->|经 Harness 和管理器回传| B["结果交付检查"]
+    B -->|同轮口语稿| T
+    B -->|需要结合新对话重述| F
+    style S fill:#dbeafe,stroke:#2563eb,color:#111
+    style A fill:#dbeafe,stroke:#2563eb,color:#111
+    style D fill:#dcfce7,stroke:#16a34a,color:#111
+    style H fill:#dcfce7,stroke:#16a34a,color:#111
+    style W fill:#dcfce7,stroke:#16a34a,color:#111
+```
+
+### 工具调用与任务委派的区别
+
+| 执行路径 | 例子 | 谁负责下一步 | 用户开口时 | 取消与改查 |
+| --- | --- | --- | --- | --- |
+| 直接回答 | “背一首唐诗。” | 前台模型生成回复 | 打断当前生成和播报 | 新话轮提出新要求 |
+| 同步工具 | “上海几点了？” | 前台调用 `get_current_time` 并回答 | 默认取消本地调用 | 需要时发起新查询 |
+| 异步工具 | “列出最近两笔提交。” | 前台调用 `list_commits`，结果回到前台 | 已启动的查询可继续 | 可调用 `cancel_list_commits`，换目标需另发查询 |
+| 后台委派 | “核对第二笔的代码，分析性能风险。” | Harness 管理执行，后台 Agent 按目标选择工具并总结 | 已受理的调查可继续，旧轮次尚未受理的委派会失效 | `delegate` 的 `replace` 替换调查，`cancel` 取消调查 |
+
+**同步和异步描述工具如何响应打断。** 工具注册时决定是否随打断取消。同一批工具默认可以并行执行。停止本地调用后，远端是否继续取决于服务端。详见 [MCP 工具](#mcp-工具)。
+
+**委派的标志是调查被正式受理。** 同样调用 `list_commits`，列出标题后就可以回答用户；若用户还要求分析代码，列表只是定位目标的前置结果。只有 `delegate(start)` 或 `delegate(replace)` 受理成功才会启动新的后台执行。`delegate(cancel)` 管理已有调查。
+
+### 委派请求有效性校验
+
+这组校验由 `InvestigationManager` 和各任务的目标上下文执行，适用于 `delegate`。普通 MCP 调用走各自的工具处理路径。
+
+1. **确认请求来源。** 推理开始时检查当前开口轮次是否已有对应转写。工具执行前再比对轮次、状态代次与快照。来源缺失或已过期则返回 `stale_request`，迟到的取消也不能影响新任务。
+2. **核对操作和目标。** 有效的取消直接处理已有调查。开始和替换还要校验任务类型、请求内容和目标。GitHub 已有展示候选时，核对原话、序号、提交 ID 和选择依据。若没有展示候选，当前实现会跳过候选比对。详见[目标校验](HARNESS.md#阶段-21-的目标校验)。
+3. **检查冲突后受理。** 已有调查运行时，`start` 返回 `investigation_in_progress`。有效的 `replace` 先使旧版本失效，再启动新版本。目标校验未通过时保留原调查。
+
+### 插话发生在受理前还是受理后
+
+以“分析第二笔提交”后插问“上海几点了”为例。若前台刚拿到列表，历史里有原问题和工具结果，仍可能只回答时间。若调查已经受理，后台可继续取证，结果经过[交付检查](#后台调查与结果交付)后汇报。若汇报音频已经开播，打断会清空剩余音频，不自动续播。
+
+[阶段 2.3 的请求隔离](HARNESS.md#阶段-23-的请求隔离)保护已创建的请求快照。尚未完成的调查意图如何恢复，见[后续规划](HARNESS.md#阶段-23-后续规划未实施)。当前执行图不包含独立语义仲裁。
+
 ## 开口、打断和判停
 
 | 事件 | 当前行为 |
@@ -200,7 +264,7 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 默认只启用 GitHub 调查所需的三种后台工具。Brave 仍用于前台搜索。离线测试通过本地时间 MCP 验证无 GitHub 的注册路径。
 
-下一阶段接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
+优先研究阶段 2.3.B 的未完成调查意图管理。阶段 3 计划接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
 
 跨来源证据结构和预算尚未确定。详见 [目标架构](HARNESS.md#3-规划中的职责划分) 与 [实施计划](PROGRESS.md#通用化实施计划)。
 

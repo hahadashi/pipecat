@@ -64,6 +64,15 @@
 - 修改判停、MCP 或传输层时，按影响范围补跑 [test_user_turn_controller.py](../../tests/test_user_turn_controller.py)、[test_mcp_service.py](../../tests/test_mcp_service.py) 或 [test_smallwebrtc_transport.py](../../tests/test_smallwebrtc_transport.py)。记录跳过和失败的测试。
 - 涉及实际语音、代理、模型或远端 MCP 时，参考[语音验收场景](PROGRESS.md#语音验收场景)和[真实服务基准](README.md#采集后台调查基线)。记录测试输入、运行版本、模式、样本量和计时起止点。脚本发送文本时无法验证 ASR。
 
+## 方案变更与文档同步
+
+每次确定或调整方案、修改实现或完成验收时，在同一次变更中更新所有受影响的文档。纯设计阶段标明“规划”或“预研”，实施后再更新现状图和行为说明，单独记录离线验证和真实体验的覆盖范围。
+
+1. 先检查 [总体架构](DESIGN.md#总体架构)、[四条执行路径](DESIGN.md#前台决策与任务执行架构)和相关时序图。同步调整图中分支、箭头、校验条件、对比表、示例与代码入口。
+2. 涉及任务、工具或交付时，同步核对 [Harness 专项设计](HARNESS.md) 和 [进度与验收](PROGRESS.md)。保持当前行为、未实施方案、阶段编号和优先级一致。
+3. 涉及配置、启动或用户可见行为时，同步核对[运行指南](README.md)、[体验指南](../../Voice%20Studio%20二次开发体验指南.md)及 [env.example](../../env.example)。体验指南只写可体验的功能，实测问题写入进度文档。
+4. 提交前搜索旧术语和旧结论，检查相对链接、章节锚点及 Mermaid 图与正文是否一致。在交付说明中列出同步更新的文档和仍待验证的部分。
+
 ## 文档与提交
 
 - 配置、启动和排查变更写入 [README.md](README.md)，架构和行为决策写入 [DESIGN.md](DESIGN.md)，验证证据、风险、验收条件和下一步写入 [PROGRESS.md](PROGRESS.md)。Harness 的职责、方案和未决问题写入 [HARNESS.md](HARNESS.md)。长期开发约定维护在本文件。
