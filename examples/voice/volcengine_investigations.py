@@ -8,6 +8,8 @@
 
 import asyncio
 from collections.abc import Awaitable, Callable
+from contextlib import contextmanager
+from contextvars import ContextVar
 from dataclasses import dataclass
 from uuid import uuid4
 
@@ -88,6 +90,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._pending_result: InvestigationResultFrame | None = None
         self.targets = {}
         self._turn = 0
+        self.transcript_turn: int | None = None
         self._input_open = False
         self._waiting_for_reply = False
         self._reply_id = 0
@@ -418,7 +421,8 @@ class InvestigationUserAggregator(LLMUserAggregator):
         messages = self._context.get_messages()
         if messages and isinstance(messages[-1], dict) and messages[-1].get("role") == "user":
             text = messages[-1].get("content")
-            if isinstance(text, str):
+            if isinstance(text, str) and text.strip():
+                self._delivery.transcript_turn = self._delivery.current_turn
                 for target in self._delivery.targets.values():
                     target.begin_turn(text)
                     if target.ask_now:
@@ -476,6 +480,8 @@ class InvestigationManager:
             if definition and definition.create_target_context:
                 self.targets[name] = definition.create_target_context()
         aggregator.targets = self.targets
+        self._generation = 0
+        self._origin = ContextVar("investigation_origin", default=None)
         self._version = 0
         self._current: Investigation | None = None
 
@@ -485,7 +491,44 @@ class InvestigationManager:
 
     def tool(self) -> FunctionSchema:
         """Build the frontend's structured investigation tool."""
-        return delegation_tool(self._harnesses, self.delegate)
+        return delegation_tool(self._harnesses, self._delegate_from_inference)
+
+    def _request_state(self):
+        return (
+            self._aggregator.current_turn,
+            self._generation,
+            tuple((name, target.snapshot()) for name, target in self.targets.items()),
+        )
+
+    @contextmanager
+    def inference_scope(self):
+        """Pipecat's parallel tool tasks inherit the originating inference context."""
+        # A queued inference may first run after a newer speech-start event,
+        # before there is a transcript to authorize any new operation.
+        origin = None
+        if self._aggregator.transcript_turn == self._aggregator.current_turn:
+            origin = self._request_state()
+        token = self._origin.set(origin)
+        try:
+            yield
+        finally:
+            self._origin.reset(token)
+
+    async def _delegate_from_inference(self, params: FunctionCallParams):
+        origin = self._origin.get()
+        # Compare before any mutation, including cancellation. Validation and
+        # acceptance run without yielding, so a matching snapshot is still live.
+        if origin is None or origin != self._request_state():
+            logger.info(
+                "investigation event=stale_request origin_turn={} current_turn={}",
+                origin[0] if origin else None,
+                self._aggregator.current_turn,
+            )
+            await params.result_callback(
+                {"status": "stale_request"}, properties=FunctionCallResultProperties(run_llm=False)
+            )
+            return
+        await self.delegate(params)
 
     def routing_state(self) -> str:
         """Describe current execution without injecting user text into system instructions."""
@@ -501,6 +544,7 @@ class InvestigationManager:
 
     def invalidate(self, reason: str) -> int | None:
         """Invalidate the prior result before asking its execution to stop."""
+        self._generation += 1
         for target in self.targets.values():
             target.clear_pending()
         previous, self._current = self._current, None

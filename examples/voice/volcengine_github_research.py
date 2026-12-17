@@ -327,22 +327,28 @@ class GitHubTargets(TargetContext):
             return
         # Resolve a correction against the pending request, even after an aside.
         # Keep the actual utterance intact for selection_evidence validation.
-        if self.pending:
+        source = self.correction_source
+        if source and _DISMISS.fullmatch(text.strip()):
+            self.dismissed = self.pending
+            self.clear_pending()
+            return
+        if source and "改查" in text:
+            self.clear_pending()
+            source = None
+        if source:
             correction = re.fullmatch(
                 r"(?:我说的)?不是([^，,。]{1,24})[，, ]*是([^。！!，,]{1,24})[。！!，,]*",
                 text.strip(),
             )
-            if correction and self.pending_text.count(correction[1]) == 1:
-                text = self.pending_text.replace(correction[1], correction[2])
+            if correction and source.text.count(correction[1]) == 1:
+                text = source.text.replace(correction[1], correction[2])
             elif (
                 re.fullmatch(r"(?:我说的是|是|应该是)涉及[。！!，,]*", text.strip())
-                and self.pending_text.count("设计") == 1
+                and source.text.count("设计") == 1
             ):
-                text = self.pending_text.replace("设计", "涉及")
-        if self.pending and _DISMISS.fullmatch(text.strip()):
-            self.clear_pending()
-            self.dismissed = True
-            return
+                text = source.text.replace("设计", "涉及")
+            if text != self.user_text:
+                self.pending = True
         # Re-listing from conversation history may not generate another tool
         # result. Only a scope change invalidates the verified ID catalogue.
         if self._known and (
@@ -364,6 +370,8 @@ class GitHubTargets(TargetContext):
         ):
             self.present(())
             return
+        # Preserve intent before inference can be interrupted. A passive snapshot
+        # allows an explicit correction without holding up background delivery.
         if (
             self.pending
             or _ACTION.search(text)
@@ -373,6 +381,8 @@ class GitHubTargets(TargetContext):
             or _SHA.search(text)
         ):
             self._expected = self._resolve(text)
+            if not self.pending and (self._expected or _POINTER.search(text) or "改查" in text):
+                self.correction_source = self.snapshot()
         if (
             self.pending
             and not self._expected

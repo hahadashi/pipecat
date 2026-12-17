@@ -323,3 +323,57 @@ def test_clarification_keeps_tool_schema_and_disables_execution(app):
         assert llm.build_chat_completion_params({}) == dict(tools=tools, tool_choice="none")
         state.ask_now = False
         assert llm.build_chat_completion_params({})["tool_choice"] == "auto"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("interrupt", [False, True])
+async def test_routing_inference_binds_native_parallel_delegate(app, interrupt):
+    from pipecat.frames.frames import FunctionCallFromLLM, FunctionCallResultFrame
+    from pipecat.processors.aggregators.llm_context import LLMContext
+    from tests.frame_processor_helpers import frame_processor_setup
+
+    llm = app["RoutingLLM"](api_key="offline")
+    llm._setup = frame_processor_setup(
+        pipeline_worker=SimpleNamespace(app_resources=None, worker_runner=None)
+    )
+    llm.broadcast_frame = AsyncMock()
+    llm._call_event_handler = AsyncMock()
+    llm.create_task = asyncio.create_task
+    aggregator = SimpleNamespace(current_turn=1, transcript_turn=1)
+    manager = InvestigationManager(
+        llm, aggregator, {"github_research": SimpleNamespace(definition=GITHUB_RESEARCH)}
+    )
+    llm.investigation = manager
+    manager.delegate = AsyncMock()
+    llm.register_function("delegate", manager.tool().handler)
+    tasks = []
+
+    async def infer(context):
+        await llm.run_function_calls(
+            [
+                FunctionCallFromLLM(
+                    function_name="delegate",
+                    tool_call_id="test",
+                    arguments={"operation": "cancel"},
+                    context=context,
+                )
+            ]
+        )
+        tasks.extend(llm._function_call_tasks)
+
+    with patch.object(app["OpenAILLMService"], "_process_context", side_effect=infer):
+        await llm._process_context(LLMContext())
+    if interrupt:
+        aggregator.current_turn += 1
+    assert tasks
+    await asyncio.gather(*tasks)
+    if interrupt:
+        manager.delegate.assert_not_awaited()
+        assert any(
+            item.args[0] is FunctionCallResultFrame
+            and item.kwargs["result"]["status"] == "stale_request"
+            for item in llm.broadcast_frame.await_args_list
+        )
+    else:
+        manager.delegate.assert_awaited_once()
+    await llm._client.close()

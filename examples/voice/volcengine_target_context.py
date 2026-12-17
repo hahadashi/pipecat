@@ -20,6 +20,16 @@ class Candidate:
     label: str
 
 
+@dataclass(frozen=True)
+class RequestSnapshot:
+    """Selection evidence at the start of a foreground inference."""
+
+    revision: int
+    text: str
+    candidates: tuple[Candidate, ...]
+    selected: Candidate | None
+
+
 class TargetContext:
     """Keep the presented choices separate from the entire tool response."""
 
@@ -27,7 +37,8 @@ class TargetContext:
         self.candidates: tuple[Candidate, ...] = ()
         self.selected: Candidate | None = None
         self.user_text = ""
-        self.pending_text = ""
+        self._revision = 0
+        self.correction_source: RequestSnapshot | None = None
         self.pending = False
         self.dismissed = False
         self.ask_now = False
@@ -46,18 +57,29 @@ class TargetContext:
 
     def begin_turn(self, text: str):
         """Use the actual user utterance, never the rewritten tool request."""
+        self._revision += 1
         self.user_text = text
         self.ask_now = False
 
+    def snapshot(self) -> RequestSnapshot:
+        """Capture immutable choices without copying the conversation."""
+        return RequestSnapshot(self._revision, self.user_text, self.candidates, self.selected)
+
+    @property
+    def pending_text(self) -> str:
+        """Return the original question while actively clarifying."""
+        return self.correction_source.text if self.pending and self.correction_source else ""
+
     def clear_pending(self):
         """Release the delivery gate without cancelling a background worker."""
-        self.pending_text = ""
+        self._revision += 1
+        self.correction_source = None
         self.pending = self.ask_now = False
 
     def clarify(self, reason: str) -> dict:
         """Do not permit another tool attempt in this same turn."""
-        if not self.pending:
-            self.pending_text = self.user_text
+        if self.correction_source is None:
+            self.correction_source = self.snapshot()
         self.pending = self.ask_now = True
         return {"status": "clarification_required", "reason": reason}
 

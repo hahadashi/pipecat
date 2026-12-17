@@ -237,6 +237,12 @@ class RoutingLLM(GuardedLLM):
 
     investigation: InvestigationManager | None = None
 
+    async def _process_context(self, context):
+        if self.investigation is None:
+            return await super()._process_context(context)
+        with self.investigation.inference_scope():
+            return await super()._process_context(context)
+
     def clarification_target(self):
         return next(
             (t for t in getattr(self.investigation, "targets", {}).values() if t.ask_now), None

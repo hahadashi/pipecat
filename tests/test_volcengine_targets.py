@@ -389,3 +389,94 @@ async def test_scope_never_overrides_wrong_structured_or_prose_target():
             == "clarification_required"
         )
         call.worker.run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_interruption_before_validation_preserves_only_correction_context():
+    call = Call()
+    await call.introduce()
+    await call.say("帮我深入分析一下设计 MCP 的那一笔。")
+    await call.say("做活动")
+    target = call.manager.targets["github_research"]
+    assert not target.pending
+    await call.say("我说的是涉及。")
+    assert "本轮目标为" + B in call.manager.routing_state()
+    assert await call.delegate(request="分析" + B, selection_evidence="涉及") == "delegated"
+    assert B in call.worker.run.await_args.args[1]
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("change", ["做活动", "改查第一笔", "取消", "刷新", "开口", "断开"])
+async def test_late_delegation_cannot_change_newer_request(change):
+    call = Call()
+    await call.introduce()
+    await call.say("深入分析设计 MCP 的那一笔")
+    receipt = AsyncMock()
+    params = SimpleNamespace(
+        arguments=dict(operation="replace", request="分析" + B, selection_evidence="MCP"),
+        result_callback=receipt,
+        tool_call_id="old",
+        pipeline_worker=None,
+    )
+    handler = call.manager.tool().handler
+    target = call.manager.targets["github_research"]
+    with call.manager.inference_scope():
+        if change == "断开":
+            call.manager.invalidate("disconnected")
+        elif change == "开口":
+            call.out.start_user_input()
+        elif change == "刷新":
+            target.present(tuple(reversed(target.candidates)))
+        elif change == "取消":
+            await call.say("算了")
+        else:
+            await call.say(change)
+        await handler(params)
+    assert receipt.await_args.args[0]["status"] == "stale_request"
+    assert receipt.await_args.kwargs["properties"].run_llm is False
+    assert not target.pending
+    call.worker.run.assert_not_called()
+    if change in ("做活动", "开口"):
+        await call.say("我说的是涉及")
+        assert "本轮目标为" + B in call.manager.routing_state()
+    else:
+        await call.say("我说的是涉及")
+        assert "本轮目标为" + B not in call.manager.routing_state()
+
+
+@pytest.mark.asyncio
+async def test_delayed_cancel_and_missing_origin_cannot_cancel_new_worker():
+    call = Call()
+    receipt = AsyncMock()
+    params = SimpleNamespace(arguments={"operation": "cancel"}, result_callback=receipt)
+    handler = call.manager.tool().handler
+    with call.manager.inference_scope():
+        assert await call.delegate() == "delegated"
+        await handler(params)
+    await handler(params)
+    assert [item.args[0]["status"] for item in receipt.await_args_list] == ["stale_request"] * 2
+    assert call.manager.is_current(1)
+
+
+@pytest.mark.asyncio
+async def test_inference_starting_after_speech_start_cannot_reuse_previous_transcript():
+    call = Call()
+    await call.introduce()
+    await call.say("分析第二笔")
+    call.out.start_user_input()
+    params = SimpleNamespace(
+        arguments=dict(operation="start", request="分析" + B, selection_evidence="第二笔"),
+        result_callback=AsyncMock(),
+        tool_call_id="late",
+        pipeline_worker=None,
+    )
+    with call.manager.inference_scope():
+        await call.manager.tool().handler(params)
+    assert params.result_callback.await_args.args[0]["status"] == "stale_request"
+    call.worker.run.assert_not_called()
+    await call.say("分析第二笔")
+    with call.manager.inference_scope():
+        await call.manager.tool().handler(params)
+    assert params.result_callback.await_args.args[0]["status"] == "delegated"
+    await asyncio.sleep(0)
+    call.worker.run.assert_awaited_once()
