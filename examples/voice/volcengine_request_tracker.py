@@ -17,6 +17,11 @@ from uuid import uuid4
 
 from loguru import logger
 
+if __package__:
+    from .volcengine_delegation_coordinator import DelegationCoordinator, Intent
+else:
+    from volcengine_delegation_coordinator import DelegationCoordinator, Intent
+
 
 @dataclass
 class Request:
@@ -31,6 +36,7 @@ class Request:
     active: set[str] = field(default_factory=set, repr=False)
     stage: str = "submitted"
     timer: asyncio.TimerHandle | None = None
+    intent: Intent | None = None
 
 
 class RequestTracker:
@@ -48,6 +54,7 @@ class RequestTracker:
         self._submitted = False
         self._closed = False
         self.observer = None
+        self.coordinator: DelegationCoordinator | None = None
 
     @classmethod
     def from_env(cls, tools):
@@ -91,7 +98,9 @@ class RequestTracker:
             self.current = None
         if req is self.pending:
             self.pending = None
-            if self.observer:
+            # An accepted or superseding foreground call is evidence for the
+            # independent window. Its arbitration can still reveal a conflict.
+            if self.observer and not (self.coordinator and self.coordinator.window):
                 self.observer.invalidate()
 
     def _expire(self):
@@ -104,6 +113,8 @@ class RequestTracker:
         if self._closed or turn <= self.turn:
             return
         self._expire()
+        if self.coordinator:
+            self.coordinator.invalidate("new_turn")
         if self.observer:
             self.observer.invalidate()
         self.turn = turn
@@ -116,7 +127,7 @@ class RequestTracker:
         if self.pending:
             self._event("pending_at_open", self.pending)
 
-    def submit(self, turn, text, *, candidates=(), selected=None):
+    def submit(self, turn, text, *, candidates=(), selected=None, presented=()):
         """Only a nonempty user submission counts as a possible arbitration."""
         if self._closed or turn != self.turn or self._submitted or not text.strip():
             return
@@ -125,12 +136,20 @@ class RequestTracker:
         if self.pending:
             self._event("would_arbitrate", self.pending)
             if self.observer:
+                if self.coordinator:
+                    self.coordinator.open(
+                        self.pending, turn, text, self.ttl - (self.clock() - self.pending.started)
+                    )
                 self.observer.observe(self.pending, turn, text)
         req = self.current = Request(turn, text, self.clock(), candidates, selected)
+        if self.coordinator:
+            req.intent = Intent(f"{self.session}-{turn}", turn, text, presented, selected)
         req.timer = asyncio.get_running_loop().call_later(self.ttl, self._drop, req, "expired")
         self._event("submitted", req)
 
     def inference(self, turn):
+        if self.coordinator:
+            self.coordinator.inference(turn)
         req = self.current
         if req and req.turn == turn:
             if req.stage == "submitted":
@@ -168,6 +187,8 @@ class RequestTracker:
             key, name = call.tool_call_id, call.function_name
             if not key or key in req.calls:
                 continue
+            if self.coordinator:
+                self.coordinator.tool(turn, key)
             delegate = (
                 name == "delegate"
                 and isinstance(call.arguments, Mapping)
@@ -185,8 +206,19 @@ class RequestTracker:
             req.active.add(key)
             self._event("tool_started", req, name, len(req.calls))
 
-    def result(self, key, outcome, *, receipt=None):
+    def result(self, key, outcome, *, receipt=None, arguments=None, followup=True):
         """Correlate by call ID, even when a different turn owns the foreground."""
+        if self.coordinator:
+            owner = next((r for r in (self.pending, self.current) if r and key in r.active), None)
+            self.coordinator.result(
+                key,
+                outcome,
+                intent=owner.intent if owner else None,
+                name=owner.calls[key] if owner else None,
+                arguments=arguments,
+                receipt=receipt,
+                followup=followup,
+            )
         for req in (self.pending, self.current):
             if req and key in req.active:
                 req.active.remove(key)
@@ -228,6 +260,12 @@ class RequestTracker:
             return
         if reason == "disconnected":
             self._closed = True
+            if self.coordinator:
+                self.coordinator.close()
+                if self.observer:
+                    self.observer.invalidate()
+        elif self.coordinator and reason in ("cancel", "dismissed"):
+            self.coordinator.cancelled(self.turn)
         if self.pending is not self.current:
             self._drop(self.pending, "retired" if reason == "accepted" else reason)
         self._drop(self.current, reason)

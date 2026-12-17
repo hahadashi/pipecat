@@ -160,6 +160,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
         ):
             self._reply_has_spoken_text = True
         elif isinstance(frame, FunctionCallInProgressFrame):
+            if self.tracker and self.tracker.coordinator and not frame.cancel_on_interruption:
+                self.tracker.coordinator.asynchronous(frame.tool_call_id)
             # Pipecat excludes internal cancel tools from FunctionCallsStartedFrame.
             # Observe them without changing the visible tool group or confirmation policy.
             if (
@@ -207,7 +209,9 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if self.tracker:
             if isinstance(frame, FunctionCallCancelFrame):
                 self.tracker.result(
-                    frame.tool_call_id, "tool_timeout" if frame.run_llm else "tool_cancelled"
+                    frame.tool_call_id,
+                    "tool_timeout" if frame.run_llm else "tool_cancelled",
+                    followup=frame.run_llm,
                 )
             elif isinstance(frame, FunctionCallResultFrame) and (
                 frame.properties is None or frame.properties.is_final
@@ -216,6 +220,14 @@ class InvestigationAggregator(LLMAssistantAggregator):
                     frame.tool_call_id,
                     "tool_error" if frame.error else "tool_returned",
                     receipt=frame.result,
+                    arguments=frame.arguments,
+                    followup=frame.result is not None
+                    and (
+                        frame.properties.run_llm
+                        if frame.properties and frame.properties.run_llm is not None
+                        else frame.run_llm
+                    )
+                    is not False,
                 )
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMFullResponseEndFrame):
@@ -467,6 +479,7 @@ class InvestigationUserAggregator(LLMUserAggregator):
                         self._delivery.current_turn,
                         text,
                         candidates=tuple(c.key for c in focus.candidates) if focus else (),
+                        presented=focus.candidates if focus else (),
                         selected=focus.selected.key if focus and focus.selected else None,
                     )
                 for target in self._delivery.targets.values():
@@ -572,6 +585,16 @@ class InvestigationManager:
         token = self._origin.set(origin)
         try:
             yield
+            # Observe a completed generation before downstream speech drains.
+            # Cancelled or failed inference cannot settle the foreground chain.
+            if origin and self._tracker and self._tracker.coordinator:
+                self._tracker.coordinator.reply(
+                    origin[0],
+                    spoken=self._aggregator._reply_has_spoken_text,
+                    has_tools=self._aggregator._reply_has_tools,
+                    clarified=any(target.ask_now for target in self.targets.values())
+                    and self._aggregator._reply_has_spoken_text,
+                )
         finally:
             self._origin.reset(token)
 
@@ -667,8 +690,6 @@ class InvestigationManager:
         if target:
             target.accepted()
         self.invalidate(operation)
-        if self._tracker:
-            self._tracker.reset("accepted")
         self._version += 1
         investigation = self._current = Investigation(
             self._version,
@@ -676,6 +697,16 @@ class InvestigationManager:
             task_id=uuid4().hex,
             origin_turn=self._aggregator.current_turn,
         )
+        if self._tracker:
+            if self._tracker.coordinator:
+                self._tracker.coordinator.accepted(
+                    investigation.origin_turn,
+                    task_type,
+                    request,
+                    params.arguments.get("target_ids", []),
+                    investigation.version,
+                )
+            self._tracker.reset("accepted")
         investigation_harness.log_benchmark_event(
             investigation.task_id, "accepted", version=investigation.version, task_type=task_type
         )

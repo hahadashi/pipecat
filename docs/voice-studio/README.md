@@ -129,6 +129,19 @@ rg 'voice_studio_mcp|voice_timing|investigation version=|investigation_benchmark
 
 按 `session`、`origin_turn`、`turn` 对齐 `request_tracker` 与 `intent_arbitration`。后者记录 `decision`、`elapsed_ms` 和模型报告的总 `tokens`。查看 `timeout`、`invalid`、`error`、`cancelled`、`stale` 排查缺少建议的原因。仲裁日志不写用户原话、模型引用或密钥。观察期的 `CANCEL` 不会阻止已返回的列表播报。详见[仲裁规则](HARNESS.md#独立语义仲裁观察)。
 
+### 委派协调观察配置
+
+B.3.1 需要请求跟踪和独立仲裁同时开启，且已注册的后台任务只有 GitHub 调查。复用同一次仲裁，不新增模型调用。前台先受理时允许这次仲裁返回以核对差异。修改配置后重启服务。
+
+| 环境变量 | 默认值 | 说明 |
+| --- | --- | --- |
+| `VOLCENGINE_DELEGATION_COORDINATOR_MODE` | `observe` | 仅记录建议。设为 `off` 保留 B.2，其他未知值也关闭协调 |
+| `VOLCENGINE_COORDINATION_TIMEOUT_SECS` | 10 | 有限正数，非法值回退至 10 秒，窗口不超过原候选剩余有效期 |
+
+在 `delegation_coordinator` 中按同一会话、`origin_turn` 和 `turn` 对齐仲裁与前台。用 `intent_id` 关联连续插话，`revision` 是模拟修订号，`version` 是当前窗口观察到的实际受理版本。用 `action`、`reason`、`target_verified` 和 `conflict` 判断依据。取消时分别查看 `stop_tool` 和 `suppress_delivery`。这些字段仅表示建议。
+
+`elapsed_ms` 从新一轮提交并打开窗口起算。汇总中的 `opened` 是窗口数，`WAIT` 按等待原因变化计数。查看漏派时筛选 `action=RESUME reason=missing_delegation`，实际受理仍以调查管理器日志为准。见[协调决策表](HARNESS.md#委派协调观察)。
+
 ## 采集后台调查基线
 
 单独启动一个启用了 `VOLCENGINE_BACKEND_AGENT=1` 的服务实例。测试期间这个实例只接收基线脚本发起的会话。将服务输出重定向到单独的日志文件，再在另一个终端运行脚本。下面示例使用端口 `7876`。

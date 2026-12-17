@@ -111,6 +111,7 @@ class ArbitrationObserver:
         self.task = None
         self.generation = 0
         self.counts = Counter()
+        self.on_result = None
 
     @classmethod
     def from_env(cls, owner, session, api_key, url, model):
@@ -188,6 +189,9 @@ class ArbitrationObserver:
                 round((monotonic() - start) * 1000),
                 tokens,
             )
+
+            if self.on_result and generation == self.generation:
+                self.on_result(origin, turn, status, action)
 
     async def close(self):
         self.generation += 1

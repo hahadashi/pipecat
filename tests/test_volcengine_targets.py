@@ -13,7 +13,13 @@ from unittest.mock import AsyncMock, patch
 
 import pytest
 
-from examples.voice.volcengine_github_research import GITHUB_RESEARCH
+from examples.voice.volcengine_delegation_coordinator import DelegationCoordinator
+from examples.voice.volcengine_github_research import (
+    GITHUB_RESEARCH,
+    coordination_choices,
+    coordination_target,
+)
+from examples.voice.volcengine_intent_arbitration import ArbitrationObserver, ArbitrationSettings
 from examples.voice.volcengine_investigations import (
     InvestigationAggregator,
     InvestigationManager,
@@ -632,3 +638,83 @@ async def test_native_cancel_receipt_is_separate_from_query(monkeypatch, receipt
         assert not tracker.current.active
         assert (tracker.pending is None) == (status == "cancel_succeeded")
         call.worker.run.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "decision,spoken,expected",
+    [
+        ("CONTINUE", "现在几点", "RESUME"),
+        ("REPLACE", "改查第一笔", "KEEP"),
+        ("CANCEL", "算了不用查了", "CANCEL"),
+    ],
+)
+async def test_late_arbitration_compares_real_acceptance_without_executing(
+    monkeypatch, decision, spoken, expected
+):
+    monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", "observe")
+    call = Call()
+    tracker = call.out.tracker
+    coordinator = tracker.coordinator = DelegationCoordinator(
+        tracker.session,
+        "github_research",
+        "list_commits",
+        coordination_choices,
+        coordination_target,
+    )
+    observer = tracker.observer = ArbitrationObserver(
+        call.frontend, AsyncMock(), "model", ArbitrationSettings(), tracker.session
+    )
+    observer.on_result = coordinator.arbitration
+    gate = asyncio.Event()
+
+    async def delayed(**kwargs):
+        await gate.wait()
+        raw = json.dumps(
+            {
+                "old": "INVESTIGATE",
+                "decision": decision,
+                "quote": "" if decision == "CONTINUE" else spoken,
+            }
+        )
+        return SimpleNamespace(
+            choices=[SimpleNamespace(finish_reason="stop", message=SimpleNamespace(content=raw))],
+            usage=None,
+        )
+
+    observer.client.chat.completions.create.side_effect = delayed
+    await start_list(call)
+    await call.say(spoken)
+    task = observer.task
+    with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
+        await call.out.process_frame(
+            FunctionCallResultFrame(
+                "list_commits", "list", {"owner": "org", "repo": "project"}, json.dumps(ROWS)
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+    await call.out.observe_llm_output(None, LLMFullResponseStartFrame())
+    with call.manager.inference_scope():
+        if decision == "CONTINUE":
+            await call.out.observe_llm_output(None, LLMTextFrame("现在是两点。"))
+        else:
+            args = {"operation": "start", "request": "分析 org/project " + A, "target_ids": [A]}
+            await call.out.observe_llm_output(
+                None,
+                FunctionCallsStartedFrame([FunctionCallFromLLM("delegate", "test", args, None)]),
+            )
+            assert await call.delegate(**args) == "delegated"
+            assert tracker.pending is None
+    assert coordinator.window and observer.task is task
+    gate.set()
+    await asyncio.wait_for(task, 1)
+    assert coordinator.last_plan.action == expected
+    if decision == "CONTINUE":
+        assert coordinator.last_plan.target.key == B
+        call.worker.run.assert_not_called()
+    else:
+        assert coordinator.last_plan.conflict == (decision == "CANCEL")
+        assert call.manager._current.version == 1
+        call.worker.run.assert_awaited_once()
+    call.manager.invalidate("disconnected")
+    await observer.close()

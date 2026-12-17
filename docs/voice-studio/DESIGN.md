@@ -156,14 +156,18 @@ flowchart TD
     C -->|新输入非空| W("记录 would_arbitrate")
     W -.->|开启仲裁观察| A("独立方舟请求 · 判断新旧关系")
     A --> V("校验原话、候选范围和轮次")
-    V --> L("仅记录有效建议和耗时")
+    V -.->|建议或异常| J("B.3.1 委派协调器")
+    W -.->|原请求和新输入| J
+    R -.->|调用归属和受理版本| J
+    L -.->|前台回复状态| J
+    J --> P("记录建议动作与原因")
     O --> E("结束、失效或到期后清理")
     classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
     classDef observe fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
-    class O,W,A,V,L observe
+    class O,W,A,V,J,P observe
 ```
 
-例如第一轮正在查提交列表，第二轮插问时间。列表晚到时仍记在第一轮，时间回答结束只清理第二轮。阶段 2.3.B.2 由独立模型给出是否继续调查的建议，前台不等待建议，程序也不执行建议。见[观察规则](HARNESS.md#委派前请求观察)和[日志读法](README.md#委派前请求观察)。
+例如第一轮正在查提交列表，第二轮插问时间。列表晚到时仍记在第一轮，时间回答结束只清理第二轮。B.2 独立模型建议继续时，B.3.1 再核对列表与前台的实际受理情况。目标唯一且漏派则记录 `RESUME`，已经正确受理则记 `KEEP`。前台不等待协调器，建议只写日志。见[观察规则](HARNESS.md#委派前请求观察)和[日志读法](README.md#委派前请求观察)。
 
 ## 开口、打断和判停
 
@@ -323,7 +327,7 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 默认只启用 GitHub 调查所需的三种后台工具。Brave 仍用于前台搜索。离线测试通过本地时间 MCP 验证无 GitHub 的注册路径。
 
-阶段 2.3.B.2 已接入独立语义仲裁观察，下一步研究委派协调。阶段 3 计划接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
+阶段 2.3.B.3.1 已接入[委派协调观察](HARNESS.md#委派协调观察)，下一步验证受控执行。阶段 3 计划接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
 
 跨来源证据结构和预算尚未确定。详见 [目标架构](HARNESS.md#3-规划中的职责划分) 与 [实施计划](PROGRESS.md#通用化实施计划)。
 
@@ -365,6 +369,7 @@ flowchart TD
 | 文件 | 职责 |
 | --- | --- |
 | [volcengine-cascade.py](../../examples/voice/volcengine-cascade.py) | 服务组装、话轮策略、MCP 注册、时序事件上报。 |
+| [volcengine_delegation_coordinator.py](../../examples/voice/volcengine_delegation_coordinator.py) | 汇合语义仲裁、前台处理和候选证据，记录模拟决策与冲突。 |
 | [volcengine_intent_arbitration.py](../../examples/voice/volcengine_intent_arbitration.py) | 独立请求、结构化分类、结果校验、超时和过期丢弃。 |
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付。 |

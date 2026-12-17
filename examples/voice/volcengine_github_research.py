@@ -220,6 +220,82 @@ _DISMISS = re.compile(
 )
 
 
+def coordination_choices(arguments, result) -> tuple[Candidate, ...]:
+    """Use only complete, ordered first-page results for recovering a recent commit."""
+    if not isinstance(arguments, Mapping) or arguments.get("page", 1) != 1:
+        return ()
+    if any(arguments.get(k) for k in ("sha", "since", "until", "author", "path")):
+        return ()
+    try:
+        rows = json.loads(result) if isinstance(result, str) else result
+    except (ValueError, RecursionError):
+        return ()
+    if not isinstance(rows, list) or not rows:
+        return ()
+    # Filtering a malformed or duplicate row would shift an ordinal reference.
+    if not all(isinstance(arguments.get(k), str) for k in ("owner", "repo")):
+        return ()
+    source = f"{arguments.get('owner', '')}/{arguments.get('repo', '')}"
+    if not _REPO.fullmatch(source):
+        return ()
+    keys = tuple(row.get("sha") for row in rows if isinstance(row, Mapping))
+    if len(keys) != len(rows) or any(
+        not isinstance(k, str) or not re.fullmatch("[a-f0-9]{40}", k) for k in keys
+    ):
+        return ()
+    if len(set(keys)) != len(keys):
+        return ()
+    return tuple(Candidate(source.lower(), key, "") for key in keys)
+
+
+def coordination_target(text, choices, *, selected=None, target_ids=()) -> Candidate | None:
+    """Resolve one verified commit without changing the foreground selection state."""
+    if not choices or _ALL.search(text):
+        return None
+    source = choices[0].source.lower()
+    if not _REPO.fullmatch(source) or any(c.source.lower() != source for c in choices):
+        return None
+    repos = {repo.lower() for repo in _REPO.findall(text)}
+    # A scoped commit description may list platforms separated by slashes.
+    # Only relax those tokens beside an explicit, verified repository.
+    if source in repos:
+        platforms = {"macos", "windows", "linux", "android", "ios"}
+        repos = {repo for repo in repos if not set(repo.split("/")) <= platforms}
+    if repos - {source}:
+        return None
+    if not isinstance(target_ids, (tuple, list)):
+        return None
+    keys = set()
+    for prefix in (*target_ids, *_SHA.findall(text)):
+        if not isinstance(prefix, str) or not _SHA.fullmatch(prefix):
+            return None
+        matches = [c.key for c in choices if c.key.startswith(prefix.lower())]
+        if len(matches) != 1:
+            return None
+        keys.add(matches[0])
+    for match in _INDEX.finditer(text):
+        index = _ordinal(match, len(choices))
+        if not 1 <= index <= len(choices):
+            return None
+        keys.add(choices[index - 1].key)
+    if not keys and selected and _POINTER.search(text) and any(c.key == selected for c in choices):
+        keys.add(selected)
+    if len(keys) != 1:
+        return None
+    return Candidate(source, keys.pop(), "")
+
+
+def _ordinal(token, count):
+    if not token[1]:
+        return (1 if token[0] == "前者" else 2) if count == 2 else 0
+    number = token[1].replace("两", "二")
+    return (
+        int(number)
+        if number.isdecimal() and len(number) < 5
+        else "〇一二三四五六七八九十".find(number)
+    )
+
+
 class GitHubTargets(TargetContext):
     """Bind references to listed commits in assistant presentation order."""
 
@@ -278,15 +354,7 @@ class GitHubTargets(TargetContext):
             return choices
         selected = []
         for token in _INDEX.finditer(text):
-            if token[1]:
-                number = token[1].replace("两", "二")
-                n = (
-                    int(number)
-                    if number.isdecimal() and len(number) < 5
-                    else "〇一二三四五六七八九十".find(number)
-                )
-            else:
-                n = (1 if token[0] == "前者" else 2) if len(choices) == 2 else 0
+            n = _ordinal(token, len(choices))
             if not 1 <= n <= len(choices):
                 self.clarify("invalid_index")
                 return ()

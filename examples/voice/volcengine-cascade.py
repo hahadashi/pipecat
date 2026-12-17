@@ -30,11 +30,14 @@ from loguru import logger
 from mcp import StdioServerParameters
 from mcp.client.session_group import StreamableHttpParameters
 from mcp.types import TextContent
+from volcengine_delegation_coordinator import DelegationCoordinator
 from volcengine_github_files import file_result
 from volcengine_github_research import (
     GITHUB_READ_TOOLS,
     GITHUB_RESEARCH,
     GITHUB_TOOL_DESCRIPTIONS,
+    coordination_choices,
+    coordination_target,
 )
 from volcengine_intent_arbitration import ArbitrationObserver
 from volcengine_investigation_harness import (
@@ -472,10 +475,21 @@ async def run_bot(
         observer = tracker.observer = ArbitrationObserver.from_env(
             llm, tracker.session, os.environ["ARK_API_KEY"], ARK_URL, ARK_MODEL
         )
+        if observer and set(tasks) == {GITHUB_RESEARCH.name}:
+            tracker.coordinator = DelegationCoordinator.from_env(
+                tracker.session,
+                GITHUB_RESEARCH.name,
+                "list_commits",
+                coordination_choices,
+                coordination_target,
+            )
+            if tracker.coordinator:
+                observer.on_result = tracker.coordinator.arbitration
     try:
         await runner.run()
     finally:
         if observer:
+            tracker.reset("disconnected")
             await observer.close()
 
 
