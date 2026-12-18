@@ -959,13 +959,12 @@ class InvestigationManager:
         """Recheck eligibility and admit at most one missed request without a synthetic tool call."""
         tracker = self._tracker
         intent = window.intent
-        if not tracker or not tracker.coordinator or tracker.coordinator.mode != "resume":
+        if not tracker or not tracker.coordinator:
             return "disabled"
+        operation = tracker.coordinator.recovery_operation(window)
         if (
             not tracker.can_resume(window)
-            or window.decision != "CONTINUE"
-            or window.frontend != "answered"
-            or window.accepted
+            or not operation
             or window.lookup_cancelled
             or window.queries
             or window.running
@@ -996,10 +995,12 @@ class InvestigationManager:
             candidate,
             choices=intent.lookup if intent.lookup_id else intent.presented,
             selected=intent.selected,
+            operation=operation,
+            quote=window.quote,
         )
         if not request:
             return "unverified"
-        investigation = self._accept(parent, task_type, request, "resume", recovery=window)
+        investigation = self._accept(parent, task_type, request, operation, recovery=window)
         target.bind(intent.lookup if intent.lookup_id else intent.presented, candidate)
         intent.resumed_version = investigation.version
         return "accepted"
@@ -1052,7 +1053,7 @@ class InvestigationManager:
                     "intent_id": recovery.intent.id,
                     "origin_turn": recovery.intent.turn,
                     "turn": recovery.turn,
-                    "operation": "resume",
+                    "operation": operation,
                 }
                 if recovery
                 else {}

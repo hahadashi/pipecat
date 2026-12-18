@@ -91,7 +91,18 @@ async def classify(client, model, limit, data):
             )
             if not 1 <= number <= len(data.candidates):
                 action = "CLARIFY"
-    return action, response.usage.total_tokens if response.usage else None
+    # Only an actual investigation can supply evidence for automatic admission.
+    # Keep the verbatim excerpt out of logs and out of foreground chat history.
+    quote = (
+        decision.quote
+        if (
+            decision.old == "INVESTIGATE"
+            and data.stage != "clarification"
+            and action in ("AUGMENT", "REPLACE")
+        )
+        else ""
+    )
+    return action, response.usage.total_tokens if response.usage else None, quote
 
 
 class ArbitrationSettings(BaseModel):
@@ -163,10 +174,12 @@ class ArbitrationObserver:
 
     async def _run(self, generation, origin, turn, data):
         start = monotonic()
-        action, tokens, status = "-", None, "cancelled"
+        action, tokens, status, quote = "-", None, "cancelled", ""
         try:
             async with asyncio.timeout(self.settings.timeout):
-                result, tokens = await classify(self.client, self.model, self.settings.limit, data)
+                result, tokens, quote = await classify(
+                    self.client, self.model, self.settings.limit, data
+                )
             if generation == self.generation:
                 action, status = result, "decision"
             else:
@@ -191,7 +204,7 @@ class ArbitrationObserver:
             )
 
             if self.on_result and generation == self.generation:
-                self.on_result(origin, turn, status, action)
+                self.on_result(origin, turn, status, action, quote)
 
     async def close(self):
         self.generation += 1

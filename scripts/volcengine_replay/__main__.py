@@ -262,7 +262,7 @@ def main(argv=None):
     group.add_argument("--case", choices=CASES, nargs="+", help="按顺序运行场景")
     parser.add_argument("--recordings", type=Path, help="本地 NN_*.wav 所在目录")
     parser.add_argument("--check", action="store_true", help="只校验所选录音，不调用服务")
-    parser.add_argument("--mode", choices=["observe", "resume"], default="resume")
+    parser.add_argument("--mode", choices=["observe", "resume", "revise"], default="resume")
     parser.add_argument("--repeat", type=positive, default=1)
     parser.add_argument("--delay-ms", type=int, default=40, help="触发后补入的静音时长")
     parser.add_argument("--trigger-timeout", type=positive, default=90, help="等候插话事件的秒数")

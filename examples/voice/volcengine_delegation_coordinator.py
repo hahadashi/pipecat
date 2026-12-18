@@ -77,6 +77,7 @@ class DecisionWindow:
     started: float
     deadline: float
     decision: str | None = None
+    quote: str = field(default="", repr=False)
     frontend: str = "pending"
     running: set[str] = field(default_factory=set, repr=False)
     accepted: Acceptance | None = field(default=None, repr=False)
@@ -86,7 +87,7 @@ class DecisionWindow:
 
 
 class DelegationCoordinator:
-    """Coordinate a single interruption. Only RESUME can reach the session's admission callback."""
+    """Coordinate a single interruption. Only verified omissions can reach the admission callback."""
 
     def __init__(
         self, session, task_type, lookup_tool, parse_choices, resolve, timeout=10, *, mode="observe"
@@ -106,7 +107,7 @@ class DelegationCoordinator:
     @classmethod
     def from_env(cls, *args):
         mode = os.getenv("VOLCENGINE_DELEGATION_COORDINATOR_MODE", "observe").strip().lower()
-        if mode not in ("observe", "resume"):
+        if mode not in ("observe", "resume", "revise"):
             if mode != "off":
                 logger.warning("delegation_coordinator event=unsupported_mode fallback=off")
             return None
@@ -140,7 +141,7 @@ class DelegationCoordinator:
         if self.window:
             self._finish(Plan("NO_ACTION", reason))
 
-    def arbitration(self, origin, turn, status, decision):
+    def arbitration(self, origin, turn, status, decision, quote=""):
         w = self.window
         if not w or (origin, turn) != (w.intent.turn, w.turn) or w.decision:
             return
@@ -151,6 +152,7 @@ class DelegationCoordinator:
             self.invalidate("invalid_decision")
             return
         w.decision = decision
+        w.quote = quote
         self._evaluate()
 
     def inference(self, turn):
@@ -301,30 +303,42 @@ class DelegationCoordinator:
             return
         self._finish(plan)
 
+    def recovery_operation(self, w: DecisionWindow) -> str | None:
+        """Allow recovery only after a settled foreground answer without an admission."""
+        if w.frontend != "answered" or w.accepted:
+            return None
+        if self.mode in ("resume", "revise") and w.decision == "CONTINUE":
+            return "resume"
+        if self.mode == "revise" and w.decision == "AUGMENT":
+            return "update"
+        return None
+
     def _finish(self, plan):
         w, self.window = self.window, None
         w.timer.cancel()
         intent = w.intent
+        operation = self.recovery_operation(w)
+        execute = operation and plan.action == operation.upper() and not plan.conflict
+        if execute:
+            # Recheck the original revision before recording the simulated change.
+            self._resume(w, plan.target, operation)
+        elif self.mode in ("resume", "revise"):
+            intent.resume_blocked = True
         if plan.action in ("UPDATE", "REPLACE") or (
             plan.reason == "already_accepted" and w.decision in ("REPLACE", "AUGMENT")
         ):
             intent.revision += 1
             if w.decision == "AUGMENT":
                 intent.additions += (w.incoming,)
-        # A later aside cannot authorize an unresolved cancellation or change of goal.
-        if self.mode == "resume" and plan.action != "RESUME":
-            intent.resume_blocked = True
-        if plan.action in ("UPDATE", "REPLACE", "CANCEL") or (
+        if (not execute and plan.action in ("UPDATE", "REPLACE", "CANCEL")) or (
             plan.action == "RESUME" and self.mode == "observe"
         ):
             intent.proposed = plan.action
             intent.target = plan.target
         self.last_plan = plan
         self._log(w, plan)
-        if self.mode == "resume" and plan.action == "RESUME":
-            self._resume(w, plan.target)
 
-    def _resume(self, w: DecisionWindow, target: Candidate):
+    def _resume(self, w: DecisionWindow, target: Candidate, operation: str):
         intent = w.intent
         if intent.resume_blocked or intent.revision != 1 or intent.resumed_version is not None:
             outcome = "stale_intent"
@@ -335,16 +349,18 @@ class DelegationCoordinator:
                 outcome = self.on_resume(w, target)
             except Exception as exc:
                 logger.warning(
-                    "delegation_coordinator event=resume_error type={}", type(exc).__name__
+                    "delegation_coordinator event={}_error type={}", operation, type(exc).__name__
                 )
                 outcome = "failed"
-        if outcome in ("unverified", "stale", "occupied", "unavailable"):
+        if outcome != "accepted":
             intent.resume_blocked = True
-        self.counts["resume_" + outcome] += 1
+        self.counts[operation + "_" + outcome] += 1
         logger.info(
-            "delegation_coordinator session={} mode=resume event=resume intent_id={} "
+            "delegation_coordinator session={} mode={} event={} intent_id={} "
             "origin_turn={} turn={} outcome={} version={} elapsed_ms={}",
             self.session,
+            self.mode,
+            operation,
             intent.id,
             intent.turn,
             w.turn,

@@ -120,6 +120,8 @@ class TargetContext:
         *,
         choices: tuple[Candidate, ...],
         selected: str | None,
+        operation: str = "resume",
+        quote: str = "",
     ) -> str | None:
         """Opt in only when the original goal and one source-specific target can be verified."""
         return None

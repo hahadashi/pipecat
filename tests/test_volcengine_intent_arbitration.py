@@ -60,7 +60,9 @@ async def test_relation_and_evidence(old, relation, quote, expected):
     data = ArbitrationInput(
         "分析第二笔", quote or "几点", "returned", ("list_commits",), ("a", "b")
     )
-    assert await classify(client, "model", 256, data) == (expected, 42)
+    action, tokens, evidence = await classify(client, "model", 256, data)
+    assert (action, tokens) == (expected, 42)
+    assert evidence == (quote if old == "INVESTIGATE" and action in ("AUGMENT", "REPLACE") else "")
     kwargs = client.chat.completions.create.await_args.kwargs
     assert "tools" not in kwargs and len(kwargs["messages"]) == 2
     assert json.loads(kwargs["messages"][1]["content"])["candidates"] == ["a", "b"]

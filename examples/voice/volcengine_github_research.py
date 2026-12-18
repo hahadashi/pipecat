@@ -585,7 +585,9 @@ class GitHubTargets(TargetContext):
             hint += "之前的目标仍待澄清，插问正常回答。"
         return hint
 
-    def resume_request(self, original, incoming, target, *, choices, selected):
+    def resume_request(
+        self, original, incoming, target, *, choices, selected, operation="resume", quote=""
+    ):
         """Bind the original investigation to one verified commit without consuming the aside."""
         if not re.search(r"分析|调查|核实|核对|深入|研究|解读", original):
             return None
@@ -611,9 +613,36 @@ class GitHubTargets(TargetContext):
             and coordination_target(original, self.candidates, selected=selected) != target
         ):
             return None
-        return (
+        request = (
             f"限定仓库 {target.source}，目标提交 {target.key}。只调查该提交。原始要求：{original}"
         )
+        if operation == "resume":
+            return request
+        if operation != "update" or not quote.strip() or quote not in incoming:
+            return None
+        # Include the whole cited clause even when the model quoted only a noun.
+        # A distinct question in the same utterance belongs to the foreground.
+        excerpt = quote.strip(" ，,。！？!?；;")
+        clauses = [
+            part.strip()
+            for part in re.split(r"[，,。！？!?；;]", incoming)
+            if excerpt and excerpt in part
+        ]
+        if (
+            len(clauses) != 1
+            or re.search(r"几点|天气|现在时间", clauses[0])
+            or not re.search(
+                r"重点|着重|补充|关注|看看|也看|再看|风险|影响|性能|分析|检查|核实|评估|兼容性",
+                clauses[0],
+            )
+        ):
+            return None
+        if re.search(
+            r"改成|改为|改查|替换|还是|换一|上游|下游|另一笔|最新提交|最近提交|重新查|别看|不查|不要查",
+            incoming,
+        ):
+            return None
+        return f"{request}\n同一提交的补充要求：{clauses[0]}"
 
     def accepted(self):
         if self._expected:
