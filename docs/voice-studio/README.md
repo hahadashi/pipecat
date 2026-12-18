@@ -91,7 +91,10 @@ mkdir -p log
 | `volcengine_tts ... event=synthesis_end` | `completed` 表示是否收到豆包合成完成事件。`last_audio_age_ms` 是结束时距离最后一包音频的时间，`audio_ms` 是累计收到的音频时长，`max_packet_gap_ms` 是本次 PCM 包的最大到达间隔。断连时记录本地与对端的关闭码、原因和关闭发起方。 |
 | `started_playout_discarded` | 服务端已送出首帧，随后因打断清理本地旧音频。结合 `playout_start`、`playout_stop` 排查，实际扬声器停声时间需要在浏览器侧测量。 |
 | `accepted`、`invalidated` | 后台调查的接收和失效事件。同一通话内按 `version` 追踪改查和取消，跨通话用 `investigation_benchmark` 中的 `task_id` 区分。 |
-| `result_held`、`result_dropped`、`result_delivered` | 结论暂存、丢弃或放行。放行日志的 `mode` 区分直接送 TTS 和触发前台模型汇报。实际出声还要看 TTS 和播放日志。 |
+| `result_held`、`result_dropped` | 前台忙时暂存，版本失效时丢弃。 |
+| `result_released`、`result_deferred` | 前者允许重述或合成，后者表示首帧前被打断并保留结论。同一版本重新放行时 `attempt` 递增。 |
+| `result_delivered`、`result_playout_ended` | 服务端音轨送出该汇报的首帧、该次播放结束。不能据此推断用户实际听到的时刻。 |
+| `result_interrupted`、`result_no_audio` | 首帧后打断，不自动续播。合成结束却没有首帧时，按未交付处理，不自动循环重试。 |
 
 ```sh
 rg 'voice_studio_mcp|voice_timing|investigation version=|investigation_benchmark|volcengine_tts|smallwebrtc_audio|Volcengine ASR|MCP startup failed|MCP tools ready' \
@@ -101,9 +104,21 @@ rg 'voice_studio_mcp|voice_timing|investigation version=|investigation_benchmark
 - 有本地停顿、迟迟没有 `cloud_speech_stop` 时，先检查输入里是否混进回声或旁人讲话。
 - 有 `cloud_speech_stop`、迟迟没有 `asr_final` 时，重点查看云端收尾和定稿。空定稿也可能产生 `turn_end`，但没有 `asr_final`。仅凭界面临时字幕无法证明文本进入了前台模型。
 - 有定稿但没有出字或音频时，依次检查 `llm_input`、`llm_first_text`、`tts_first_audio` 和 `playout_start`。
-- 只有 `result_delivered` 没有声音时，先看 `mode`。`foreground_llm` 需要后续 `llm_input`，`prepared_stream` 和 `prepared_text` 看 `report_text_to_tts`。再查 `synthesis_end`、`playout_start`、`playout_stop` 和打断事件。
+- 只有 `result_released` 时，先看 `mode`。`foreground_llm` 需要后续 `llm_input`，`prepared_stream` 和 `prepared_text` 看 `report_text_to_tts`。再查 `synthesis_end` 和 `result_deferred`。按同一通话的 `version`、`attempt` 关联首帧，避免把插问答复的 `playout_start` 当成汇报。若已记录 `result_delivered` 仍听不到，检查打断、WebRTC 接收和浏览器播放。
 - 豆包 TTS 连接继续发送 WebSocket 心跳，并以 15 秒的消息接收超时判断连接是否还能输送数据。
 - 若豆包连接失败并报 `gaierror`，先验证 `openspeech.bytedance.com` 能否从服务进程所在环境解析，以及显式代理端口是否正在监听。
+
+### 判定调查汇报的插话时机
+
+先按通话和 `version` 找到调查，再按 `attempt` 对齐该次放行和首帧。`attempt` 在同一通话内递增，只有同一版本再次放行才属于重试。以服务端收到用户开口事件的时刻判断。
+
+| 开口时机 | 关键事件 | 如何判读 |
+| --- | --- | --- |
+| 区域一 · 放行前 | 尚无该次 `result_released` | 如果前台忙，首句和完整稿可能各记一次 `result_held`。答完插问再首次放行。 |
+| 区域二 · 放行后、首帧前 | `result_released → result_deferred` | 原尝试不得再出现 `result_delivered`。无关插问后，同一版本换新尝试送出首帧。取消或改查则旧版本不再开播。 |
+| 区域三 · 已开播 | `result_delivered → result_interrupted` | 剩余音频清空。没有新请求时，原汇报不再自动放行。 |
+
+`started_playout_discarded` 也可能来自确认语，单看这一条无法判断调查是否开播。对照[真人测试](PROGRESS.md#调查插话真人测试2026-12-19)和[录音回放](PROGRESS.md#调查首帧与插话验证2026-12-18)查看各区域的实际覆盖。
 
 ### 委派前请求观察
 
@@ -147,7 +162,7 @@ B.3.2 需要请求跟踪和独立仲裁同时开启，且已注册的后台任�
 1. `action=RESUME` 表示建议补派。若是 `KEEP / already_accepted`，前台已经受理，协调器无需启动任务。
 2. `event=resume outcome=accepted` 表示恢复成功。按同一 `intent_id` 查找 `investigation_benchmark` 的 `accepted` 事件，取得实际 `task_id` 和版本。补派直接进入管理器，前端不会多出一条模拟的 `delegate` 调用。
 3. `stale` 或 `stale_intent` 表示轮次或候选失效，`occupied` 表示已有调查执行中或尚未交付，`unverified` 表示证据不足或有冲突，`unavailable` 表示入口不可用或仍待澄清，`failed` 表示启动异常。以上均不算成功受理。
-4. 按任务 ID 查看 `tool_called`、`ready` 和 `delivered`。客户端是否开始和结束播放还需单独检查。详见[补派条件](HARNESS.md#自动恢复遗漏的调查)。
+4. 按任务 ID 查看 `tool_called`、`ready`、`released`、`deferred` 和 `delivered`。流式首句可能先于 `ready` 放行。客户端是否开始和结束播放还需单独检查。详见[补派条件](HARNESS.md#自动恢复遗漏的调查)。
 
 ## 采集后台调查基线
 
@@ -171,11 +186,12 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 | 拿到目标补丁后还查了什么？ | 从 `first_expected_patch_ms` 定位补丁到达时间。比较 `tool_calls_after_expected_patch` 和 `mcp_calls_after_expected_patch`，再用 `expected_patch_cited` 检查是否引用了目标提交。 |
 | 第一声为什么来得晚？ | 对齐首句 `first_report_sentence_ms`、首份口语稿 `first_candidate_output_ms` 和调查就绪 `result_ready_ms`。这些值从调查受理开始计时。`confirmation_to_report_ms` 从确认语结束算到服务端开始汇报。 |
 | 是否在等待前台？ | `delivery_mode` 区分[三种交付方式](DESIGN.md#首帧前后的处理)。`ready_to_delivery_ms` 为负表示完整口语稿就绪前已启动交付，正值表示就绪后才放行。 |
+| 何时真正开播？ | `ready_to_first_frame_ms` 从完整结论就绪算起，`release_to_first_frame_ms` 从首次放行算起，包含中间的插问等待。`deferred_count` 统计首帧前暂缓次数。 |
 | 中途是否断流？ | `report_queue_gaps` 和 `report_queue_gap_ms` 记录汇报期间至少 50 ms 的队列空档次数与总时长。结合 `report_synthesis_completed`、打断记录和客户端听感判断原因。 |
 
 比较首句策略时，固定提示词、模型和开播缓冲，设置 `VOLCENGINE_STREAM_INVESTIGATION_REPORT=0` 等待全文，与默认值 `1` 对照。比较收尾策略时，固定 MCP 次数上限与总结时间，分别运行 `observe` 和 `enforce`。切换环境变量后重新启动专用实例。检查 `budget_would_block_calls`、`budget_blocked_calls`、`budget_summary_reason` 和 `budget_summary_to_ready_ms`，同时核对汇报与实际取得的证据。
 
-**判读边界**　`outcome=answer` 表示有后台文本，`delivery=delivered` 表示前台放行。即使 `error` 为空也要检查 `report_synthesis_completed`，并核对播放或中断事件。当前脚本只对直接汇报路径额外等待播报，前台重述路径可能缺少播放观测。缺失数据标为未验证。相关样本见[进度记录](PROGRESS.md#实测与复现记录)。
+**判读边界**　`outcome=answer` 表示有后台文本，新版 `delivery=delivered` 表示服务端送出汇报首帧。历史日志没有 `released`，旧 `delivered` 只表示放行，首帧指标留空。即使 `error` 为空也要检查 `report_synthesis_completed`，并核对播放或中断事件。当前脚本只对直接汇报路径额外等待播报，前台重述路径可能缺少播放观测。缺失数据标为未验证。相关样本见[进度记录](PROGRESS.md#实测与复现记录)。
 
 ## 前台路由回归
 

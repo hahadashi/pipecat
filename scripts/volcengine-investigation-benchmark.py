@@ -53,6 +53,9 @@ def summarize(events, expected_commit):
     unique_calls = {(entry["tool"], entry["key"]) for entry in calls}
     ready_event = next((entry for entry in events if entry["event"] == "ready"), {})
     delivered_event = next((entry for entry in events if entry["event"] == "delivered"), {})
+    # Historical logs recorded delivery at release and had no track acknowledgement.
+    released = time_of("released")
+    first_frame = time_of("delivered") if released is not None else None
     cited_commits = ready_event.get("cited_patch_commits")
     reuse_enabled = time_of("tool_dedup_enabled") is not None
     budget = next((entry for entry in events if entry["event"] == "research_budget_configured"), {})
@@ -112,7 +115,12 @@ def summarize(events, expected_commit):
         "first_report_sentence_ms": elapsed(started, time_of("first_report_sentence_ready")),
         "result_ready_ms": elapsed(started, ready),
         "expected_patch_to_ready_ms": elapsed(patch, ready),
-        "ready_to_delivery_ms": elapsed(ready, time_of("delivered")),
+        "ready_to_delivery_ms": elapsed(
+            ready, released if released is not None else time_of("delivered")
+        ),
+        "ready_to_first_frame_ms": elapsed(ready, first_frame),
+        "release_to_first_frame_ms": elapsed(released, first_frame),
+        "deferred_count": sum(entry["event"] == "deferred" for entry in events),
         "was_held": time_of("held") is not None,
     }
 
@@ -121,7 +129,7 @@ def playout_summary(log_path, offset):
     """Measure confirmation and report playout in the dedicated server log."""
     confirmation_end = report_start = report_end = None
     synthesis_completed = None
-    report_pending = False
+    report_pending = track_events = False
     gaps = []
     with log_path.open("rb") as log:
         log.seek(offset)
@@ -129,11 +137,29 @@ def playout_summary(log_path, offset):
             line = raw_line.decode(errors="replace")
             if "event=accepted operation=" in line:
                 confirmation_end = None
-            elif "event=report_text_to_tts " in line:
-                report_pending = True
-            elif "voice_timing " in line and "event=playout_start " in line and report_pending:
+            elif "event=result_released " in line:
+                report_pending = track_events = True
+                synthesis_completed = None
+            elif "event=result_deferred " in line or "event=result_dropped" in line:
+                report_pending = False
+                synthesis_completed = None
+            elif track_events and "event=result_delivered " in line:
                 report_start = datetime.fromisoformat(line[:23])
-            elif "voice_timing " in line and "event=playout_stop " in line:
+            elif track_events and "event=result_playout_ended " in line:
+                report_end = datetime.fromisoformat(line[:23])
+                break
+            elif track_events and "event=result_interrupted " in line:
+                break
+            elif not track_events and "event=report_text_to_tts " in line:
+                report_pending = True
+            elif (
+                not track_events
+                and "voice_timing " in line
+                and report_pending
+                and "event=playout_start " in line
+            ):
+                report_start = datetime.fromisoformat(line[:23])
+            elif not track_events and "voice_timing " in line and "event=playout_stop " in line:
                 if report_start is not None:
                     report_end = datetime.fromisoformat(line[:23])
                     break

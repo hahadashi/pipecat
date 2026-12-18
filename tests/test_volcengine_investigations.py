@@ -868,7 +868,14 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
     async def test_missing_body_blocks_stream_and_limits_both_delivery_paths(self):
         await self.check_report_path(cited=True, enabled=True, missing_body=True)
 
-    async def check_report_path(self, *, cited, enabled, missing_body=False):
+    async def test_draft_after_standalone_marker_is_not_spoken_or_saved_for_retry(self):
+        for enabled in (True, False):
+            with self.subTest(enabled=enabled):
+                await self.check_report_path(
+                    cited=True, enabled=enabled, suffix=("\n<", "\n待核对的草稿。", "后续草稿。")
+                )
+
+    async def check_report_path(self, *, cited, enabled, missing_body=False, suffix=()):
         backend = SimpleNamespace(
             llm=SimpleNamespace(add_event_handler=Mock()), name="test", cancel=AsyncMock()
         )
@@ -888,7 +895,7 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
         )
         commit = "29b8c7e" + "a" * 33
         first = f"改动来自 {'29b8c7e' if cited else 'deadbee'}，它清理了待播音频。"
-        tail = "已核实完整源码。" if missing_body else "额外细节没有句号"
+        tail = "已核实完整源码。" if missing_body else "等待时间 < 1 秒，额外细节没有句号"
 
         async def events():
             yield BackendToolCall(
@@ -910,7 +917,9 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
             else:
                 aggregator.queue_frame.assert_not_awaited()
             await push(backend.llm, LLMTextFrame(tail))
-            yield BackendOutput(first + tail)
+            for part in suffix:
+                await push(backend.llm, LLMTextFrame(part))
+            yield BackendOutput(first + tail + "".join(suffix))
             yield BackendIdle()
 
         session = Mock()
@@ -934,6 +943,7 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
         if cited and enabled and not missing_body:
             aggregator.update_speech.assert_awaited_once_with(result)
             self.assertTrue(result.speech.finished)
+            self.assertEqual(result.speech.final_text, first + tail)
             self.assertEqual(list(result.speech.sentences), [first, tail])
         else:
             self.assertIsNone(result.speech)

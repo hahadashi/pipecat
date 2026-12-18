@@ -23,10 +23,11 @@ flowchart TD
     Harness <-->|工具事件与汇报| Worker("后台 Worker · 独立上下文")
     Worker <-->|取证| Git("GitHub 只读工具")
     Harness -->|管理器附加版本与话轮| Gate("助手聚合器检查交付条件")
-    Gate -->|同轮口语稿| TTS
+    Gate -->|同轮口语稿或首帧前保留的完整稿| TTS
     Gate -->|前台重述| History
     TTS --> Out("SmallWebRTC 输出")
     Out --> Speaker("浏览器播放")
+    Out -.->|汇报首帧确认| Gate
     Out --> Assistant("助手聚合器")
     Assistant --> History("写回前台 LLMContext")
     classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
@@ -80,7 +81,9 @@ flowchart TD
     B -->|需要重述| P
     T --> O("TTS 播报")
     P --> O
-    B -->|同轮口语稿| O
+    B -->|同轮口语稿或保留的完整稿| O
+    O --> V("SmallWebRTC 音轨")
+    V -.->|仅本次汇报首帧确认交付| B
     classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class F,S,A,R front
@@ -192,7 +195,7 @@ flowchart TD
 
 工作台使用 `ExternalUserTurnStrategies`，由豆包的 `speech_started` 统一触发开口和打断。本地 Silero 继续运行，用于记录语音起止和估算接话延迟。它的停说事件也会影响框架的超时判断。当前开口策略没有文本门槛，因此咳嗽、回声或旁人讲话仍可能误触发。豆包的 800 ms 控制云端静音判停，收到判停后还要等待定稿。Pipecat 也保留默认 5 秒的兜底检查，满足话轮已开启、框架判断用户不再说话且没有等待中的判停决策时才结束话轮。
 
-**停播以服务端送出第一帧为界。** 如果 SmallWebRTC 的音轨已从 `RawAudioTrack.recv()` 送出本次回复的首帧语音，收到云端开口后立即清理本地可打断的旧音频队列，包括输出传输层和 WebRTC 音轨中仍未发出的帧。随后到达的同批旧音频也会被丢弃。仍可取消的 TTS 会话在后台发送 `CancelSession`，本地停播无需等待远端确认。首帧尚未送出时沿用 Pipecat 常规打断流程。待交付结论与已进入 TTS 的结论处于不同状态，详见[首帧前后的处理](#首帧前后的处理)。
+**停播以服务端送出第一帧为界。** 如果 SmallWebRTC 的音轨已从 `RawAudioTrack.recv()` 送出本次回复的首帧语音，收到云端开口后立即清理本地可打断的旧音频队列，包括输出传输层和 WebRTC 音轨中仍未发出的帧。随后到达的同批旧音频也会被丢弃。仍可取消的 TTS 会话在后台发送 `CancelSession`，本地停播无需等待远端确认。调查汇报首帧前的插话会撤销本次播放，保留仍有效的结论。普通回复沿用原打断流程，详见[首帧前后的处理](#首帧前后的处理)。
 
 普通回复和调查汇报使用同一套停播规则。已发出的音频可能在浏览器缓冲里留下一小段尾音。已开始播放并被打断的音频会清空，之后没有自动续播。停播和后台调查取消是两个动作，调查是否继续由前台后续是否执行 `delegate` 的 `replace` 或 `cancel` 决定。
 
@@ -230,9 +233,12 @@ flowchart TD
 
 | 阶段 | 当前实现 |
 | --- | --- |
-| 1. 委派与版本 | `start` 和 `replace` 传入完整调查目标和仓库信息。`start` 遇到仍在运行的调查会返回 `investigation_in_progress`。`replace` 先让旧版本失效，再启动新版本。`cancel` 和通话断开会使当前版本失效，并请求取消仍在运行的任务。 |
-| 2. 前台交付 | 从用户开口起，调查结论暂存于前台 `LLMContext` 之外。用户说完后的推理、工具链和回复输出期间继续暂存。回复完成后，仍在委派轮次的口语结论可直接进入 TTS。如果用户已进入新话轮，按现有逻辑写入前台上下文，结合新对话触发汇报。 |
-| 3. 首帧后停播 | 如果调查汇报已送出第一帧，新开口会按普通回复规则清空该段剩余音频。用户继续问时间会得到新回复，已经被打断的调查音频不会自动接着播。 |
+| 委派与版本 | `start` 和 `replace` 传入完整调查目标和仓库信息。`start` 遇到仍在运行的调查会返回 `investigation_in_progress`。`replace` 先让旧版本失效，再启动新版本。`cancel` 和通话断开会使当前版本失效，并请求取消仍在运行的任务。 |
+| 区域一 · 放行前 | 用户说话、前台推理、工具调用、澄清或回复占用期间，结论留在前台上下文之外。前台空闲时复核版本，同轮可直接合成，已换轮通常先由前台重述。 |
+| 区域二 · 放行后、首帧前 | 插话立即撤销当次合成与排队音频。只保留仍有效的调查结果。若完整稿尚在生成，等后台收尾，前台空闲后重新检查版本，再从头汇报。 |
+| 区域三 · 已开播 | 如果调查汇报已送出第一帧，新开口会按普通回复规则清空该段剩余音频。用户继续问时间会得到新回复，已经被打断的调查音频不会自动接着播。 |
+
+三个区域按**调查汇报**的放行与首帧划分。确认语正在播时，调查即使已有完整结论，也可能仍在区域一。若流式首句先开播，全文还在生成，也已进入区域三。按[日志判定插话时机](README.md#判定调查汇报的插话时机)核对。
 
 ### 上下文和回传通道
 
@@ -243,6 +249,7 @@ flowchart TD
 | `InvestigationHarness` | 每次调查的预算、缓存、在途工具和候选汇报 | 管理 Worker 生命周期、限制取证、观察流式文本并在结束时回收资源。 |
 | `BackendLLMWorker` | 本次调查的独立 `LLMContext` | 根据调查请求及实际返回的工具结果决定下一步，生成可播报的结论。 |
 | `InvestigationAggregator` 和 `InvestigationTTS` | 当前话轮、前台回复、待交付结论、合成上下文 | 在前台空闲时重新校验版本，选择直接合成或交给前台模型重述。 |
+| `_ReportAttempt` 和 `AudioPlayback` | 本次合成的编号、撤销与首帧状态 | 按合成上下文关联音频，经输出分块传到音轨。仅当前版本和当前尝试的首帧能确认交付。 |
 
 后台 Worker 在服务进程内运行。每次委派创建独立上下文和缓存，共用服务端预加载的 MCP 连接。后台只可用 `list_commits`、`get_commit`、`get_file_contents`。Harness 通过 Pipecat 后端会话发送请求，接收 `BackendToolCall`、`BackendOutput` 和 `BackendIdle` 等事件。工具进度可以先显示，完整汇报取最后一条可播报且非思考内容的输出。原始工具历史留在后台。
 
@@ -288,6 +295,23 @@ sequenceDiagram
         F->>B: 使旧版本失效，取消旧执行
         G->>G: 丢弃旧结论
     end
+    opt 有效汇报已放行
+        alt 汇报首帧前用户开口
+            U->>G: 例如请背一首唐诗
+            G->>T: 撤销当前尝试及待发音频
+            F->>T: 优先答复插问
+            T-->>G: 前台回复结束
+            G->>G: 等完整稿，复核版本与话轮
+            opt 仍有效且有口语稿
+                G->>T: 用新编号重新合成完整稿
+                T-->>G: 该汇报的首帧确认交付
+            end
+        else 音轨先送出汇报首帧
+            T-->>G: 确认交付
+            U->>G: 开口
+            G->>T: 清空剩余音频，不自动续播
+        end
+    end
 ```
 
 图中展示汇报候选先于插话处理结束到达的情况。前台可以立即处理新问题或执行取消。如果后台稍后才产生结果，仍按到达时的版本和话轮检查。
@@ -328,10 +352,16 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 | 交付方式 | 触发点 | 下一步 |
 | --- | --- | --- |
 | `prepared_stream` | 同一话轮的首句候选在流式汇报结束前获准合成 | 首句进入 TTS，后续句子在同一会话追加。 |
-| `prepared_text` | 有完整口语稿且发起话轮未改变 | 全稿按句送入同一个合成会话。 |
-| `foreground_llm` | 已经换轮，或没有可直接播报的口语稿 | 写入完整结论并请求前台推理，再按普通回复合成。 |
+| `prepared_text` | 同轮完整口语稿，或首帧前中断后保留的有效完整稿 | 新建一次合成，全文按句送入同一会话，不复用旧音频。 |
+| `foreground_llm` | 首次放行时已经换轮，或没有可直接播报的口语稿 | 写入完整结论并请求前台重述。首帧前撤销时仅移除这次未播的临时指令。 |
 
-`result_delivered` 记录交付放行。直接汇报在 TTS 接收时就能记录该事件，此后还有建连、接收 PCM、缓冲和 WebRTC 取帧。500 ms 表示已合成音频的时长，实际等待时间取决于供给速度。若在 TTS 接收后、音轨送出首帧前插话，当前实现可能已把结论视为交付。这个窗口的保留与撤销行为仍需独立验证。已送首帧后沿用立即打断、不自动续播的约定。
+**执行与交付分开记录。** `ready` 描述后台收尾结果。流式首句可早于全文生成。`result_released` 只表示允许合成或重述，此后仍可能等待建连、合成、缓冲和音轨取帧。500 ms 指缓冲的音频时长。
+
+- **首帧前**　云端开口即撤销旧尝试，记录 `result_deferred`。若是流式稿，等待通过证据检查的 `final_text`，不重用已消费的句子队列。换轮后优先使用这份完整口语稿，缺少口语稿时再由前台重述。保留原 `task_id` 和 `version`，新建 `attempt`，无需重新调查。空话轮等停说，正常插问等前台答完。取消、改查或断开使旧版本失效。
+- **首帧确认**　`RawAudioTrack.recv()` 取出带有本次标识的音频时记录 `result_delivered`。静音填充、确认语、插问答复和撤销后的迟到帧都不能触发确认。其他输出传输使用成功写出音频作为近似边界。服务端事件无法证明浏览器已经发声。
+- **首帧后**　开口立即清空剩余音频并记录 `result_interrupted`，不从断点续播。按序收到对应合成结束帧时记录 `result_playout_ended`。没有音频就结束时记录 `result_no_audio`，不计为交付，也不循环重试。
+
+首帧前保留的是已受理调查的结果。[自动补派](HARNESS.md#自动恢复遗漏的调查)仅处理尚未受理的请求，开关独立。
 
 ## Harness 通用化方向
 
@@ -398,6 +428,7 @@ flowchart TD
 | [tts.py](../../src/pipecat/services/volcengine/tts.py) | TTS 二进制协议、音频流、首包计时和取消。 |
 | [_socket.py](../../src/pipecat/services/volcengine/_socket.py) | 豆包语音 WS 连接和可选代理。 |
 | [mcp_service.py](../../src/pipecat/services/mcp_service.py) | Pipecat MCP 工具发现和调用。 |
+| [base_output.py](../../src/pipecat/transports/base_output.py) | 在重采样、分块及尾块刷新时保留本次播放标识。 |
 | [SmallWebRTC transport.py](../../src/pipecat/transports/smallwebrtc/transport.py) | 服务端音轨首帧状态与待发送语音清理。 |
 | [llm_response_universal.py](../../src/pipecat/processors/aggregators/llm_response_universal.py) | 原生用户与助手聚合器、工具结果和推理触发。 |
 | [user_turn_controller.py](../../src/pipecat/turns/user_turn_controller.py) | 话轮状态和判停兜底条件。 |

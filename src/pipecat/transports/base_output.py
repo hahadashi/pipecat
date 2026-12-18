@@ -14,7 +14,7 @@ import asyncio
 import itertools
 import time
 from collections import deque
-from collections.abc import AsyncGenerator, Mapping
+from collections.abc import AsyncGenerator, Callable, Mapping
 from concurrent.futures import ThreadPoolExecutor
 from typing import Any
 
@@ -65,6 +65,30 @@ from pipecat.utils.time import nanoseconds_to_seconds
 BOT_VAD_STOP_SECS = 0.35
 # Only used as a fallback
 BOT_VAD_STOP_FALLBACK_SECS = 3
+
+
+class AudioPlayback:
+    """A local playback attempt shared by the audio chunks of one utterance.
+
+    An output that can observe its first frame calls mark_started at the point
+    of consumption. Cancellation also revokes chunks already queued for output.
+    """
+
+    def __init__(self, on_start: Callable[["AudioPlayback"], None]):
+        """Initialize a playback attempt.
+
+        Args:
+            on_start: Synchronous callback on the consuming event loop.
+        """
+        self._on_start = on_start
+        self.started = False
+        self.cancelled = False
+
+    def mark_started(self) -> None:
+        """Notify the owner once, without scheduling a race with interruption."""
+        if not self.started and not self.cancelled:
+            self.started = True
+            self._on_start(self)
 
 
 class BaseOutputTransport(FrameProcessor):
@@ -650,6 +674,7 @@ class BaseOutputTransport(FrameProcessor):
             # channel count of the frames it was built from (so a flushed
             # partial chunk can be reconstructed as the same kind of frame).
             self._audio_runs: deque[tuple[bytearray, bool]] = deque()
+            self._audio_playback: AudioPlayback | None = None
             self._audio_buffer_cls: type[OutputAudioRawFrame] = OutputAudioRawFrame
             self._audio_buffer_channels = params.audio_out_channels
             self._audio_epoch = 0
@@ -836,7 +861,13 @@ class BaseOutputTransport(FrameProcessor):
             return (
                 isinstance(frame, OutputAudioRawFrame)
                 and frame.interruptible
-                and frame.metadata.get("output_audio_epoch", self._audio_epoch) != self._audio_epoch
+                and (
+                    frame.metadata.get("output_audio_epoch", self._audio_epoch) != self._audio_epoch
+                    or (
+                        (playback := frame.metadata.get("audio_playback")) is not None
+                        and playback.cancelled
+                    )
+                )
             )
 
         async def handle_immediate_frame(self, frame: Frame):
@@ -859,6 +890,16 @@ class BaseOutputTransport(FrameProcessor):
             # We might need to resample if incoming audio doesn't match the
             # transport sample rate.
             epoch = self._audio_epoch
+            playback = frame.metadata.get("audio_playback")
+            if playback is not None and playback.cancelled:
+                return
+            # Keep the resampler tail and any partial chunk with their original
+            # playback. A new utterance must never acknowledge the previous one.
+            if self._audio_playback is not playback:
+                await self._enqueue_flushed_audio_buffer()
+                if epoch != self._audio_epoch:
+                    return
+                self._audio_playback = playback
             resampled = frame.audio
             if frame.sample_rate != self._sample_rate:
                 resampled = await self._resample(frame)
@@ -921,6 +962,7 @@ class BaseOutputTransport(FrameProcessor):
                 frame: The TTS stopped frame to queue.
             """
             await self._enqueue_flushed_audio_buffer()
+            self._audio_playback = None
             await self._audio_queue.put(frame)
 
         #
@@ -1038,6 +1080,8 @@ class BaseOutputTransport(FrameProcessor):
             )
             frame.transport_destination = self._destination
             frame.interruptible = not uninterruptible
+            if self._audio_playback is not None:
+                frame.metadata["audio_playback"] = self._audio_playback
             frame.metadata["output_audio_epoch"] = self._audio_epoch
             await self._audio_queue.put(frame)
 

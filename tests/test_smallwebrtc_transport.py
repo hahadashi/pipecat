@@ -59,13 +59,14 @@ from pipecat.frames.frames import (  # noqa: E402
     OutputTransportMessageUrgentFrame,
     StartFrame,
     TTSAudioRawFrame,
+    TTSStoppedFrame,
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup  # noqa: E402
 from pipecat.services.volcengine.tts import (  # noqa: E402
     LOCAL_PLAYOUT_INTERRUPTED,
     VolcengineTTSService,
 )
-from pipecat.transports.base_output import BaseOutputTransport  # noqa: E402
+from pipecat.transports.base_output import AudioPlayback, BaseOutputTransport  # noqa: E402
 from pipecat.transports.base_transport import TransportParams  # noqa: E402
 from pipecat.transports.smallwebrtc.connection import (  # noqa: E402
     SmallWebRTCConnection,
@@ -568,6 +569,84 @@ class TestStartedTTSInterruption(unittest.IsolatedAsyncioTestCase):
             self.assertFalse(await audio)
         finally:
             track.stop()
+
+    async def test_first_frame_only_confirms_the_live_utterance(self):
+        delivered = []
+        track = RawAudioTrack(16_000)
+        stale, live = AudioPlayback(delivered.append), AudioPlayback(delivered.append)
+        try:
+            # A greeting and idle silence do not belong to either report.
+            track.add_audio_bytes(b"\x01\x00" * 160, interruptible_tts=True)
+            old = track.add_audio_bytes(b"\x02\x00" * 320, interruptible_tts=True, playback=stale)
+            self.assertEqual(int((await track.recv()).to_ndarray()[0, 0]), 1)
+            stale.cancelled = True
+            self.assertFalse((await track.recv()).to_ndarray().any())
+            self.assertFalse(await old)
+            self.assertEqual(delivered, [])
+            write = track.add_audio_bytes(b"\x03\x00" * 480, interruptible_tts=True, playback=live)
+            self.assertEqual(int((await track.recv()).to_ndarray()[0, 0]), 3)
+            self.assertEqual(delivered, [live])
+            self.assertFalse(write.done())
+            await track.recv()
+            live.cancelled = True
+            self.assertFalse((await track.recv()).to_ndarray().any())
+            self.assertFalse(await write)
+            self.assertEqual(delivered, [live])
+        finally:
+            track.stop()
+
+    async def test_cancelled_write_does_not_block_next_utterance_without_silence(self):
+        track = RawAudioTrack(16_000, auto_silence=False)
+        playback = AudioPlayback(lambda _: self.fail("Revoked utterance started"))
+        try:
+            old = track.add_audio_bytes(bytes(640), interruptible_tts=True, playback=playback)
+            playback.cancelled = True
+            track.add_audio_bytes(b"\x04\x00" * 160)
+            frame = await asyncio.wait_for(track.recv(), timeout=1)
+            self.assertFalse(await old)
+            self.assertEqual(int(frame.to_ndarray()[0, 0]), 4)
+        finally:
+            track.stop()
+
+    async def test_output_preserves_marker_across_resampling_and_partial_chunks(self):
+        client, connection = _make_client()
+        track = client._audio_output_track = RawAudioTrack(16_000)
+        client._can_send = MagicMock(return_value=True)
+        output = SmallWebRTCOutputTransport(client, TransportParams(audio_out_enabled=True))
+        direction = FrameDirection.DOWNSTREAM
+        setup = FrameProcessorSetup(
+            clock=SystemClock(),
+            task_manager=TaskManager(),
+            pipeline_worker=SimpleNamespace(app_resources=None),
+        )
+        delivered = []
+        playback = AudioPlayback(delivered.append)
+        await BaseOutputTransport.setup(output, setup)
+        await output.process_frame(StartFrame(audio_out_sample_rate=16_000), direction)
+        try:
+            # Ordinary audio shorter than a chunk must not acknowledge the
+            # following tagged audio when the two are resampled.
+            await output.process_frame(TTSAudioRawFrame(b"\x10\x00" * 120, 24_000, 1), direction)
+            for _ in range(3):
+                frame = TTSAudioRawFrame(b"\x40\x00" * 400, 24_000, 1)
+                frame.metadata["audio_playback"] = playback
+                await output.process_frame(frame, direction)
+            await output.process_frame(TTSStoppedFrame(), direction)
+            self.assertFalse(delivered)
+            async with asyncio.timeout(2):
+                while not (await track.recv()).to_ndarray().any():
+                    pass
+                self.assertFalse(delivered)
+                while not delivered:
+                    await track.recv()
+                self.assertEqual(delivered, [playback])
+                for _ in range(8):
+                    await track.recv()
+                self.assertEqual(delivered, [playback])
+        finally:
+            track.stop()
+            await BaseOutputTransport.cancel(output, CancelFrame())
+            await connection._pc.close()
 
     async def test_buffers_stop_and_new_audio_plays_while_provider_cancels(self):
         client, connection = _make_client()

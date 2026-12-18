@@ -43,7 +43,7 @@ from pipecat.frames.frames import (
 )
 from pipecat.processors.frame_processor import FrameDirection, FrameProcessorSetup
 from pipecat.transports.base_input import BaseInputTransport
-from pipecat.transports.base_output import BaseOutputTransport
+from pipecat.transports.base_output import AudioPlayback, BaseOutputTransport
 from pipecat.transports.base_transport import BaseTransport, TransportParams
 from pipecat.transports.smallwebrtc.connection import (
     AUDIO_TRANSCEIVER_INDEX,
@@ -121,16 +121,25 @@ class RawAudioTrack(AudioStreamTrack):
         self._bytes_per_10ms = self._samples_per_10ms * 2  # 16-bit (2 bytes per sample)
         self._timestamp = 0
         self._start = time.time()
-        self._chunk_queue: deque[tuple[bytes, asyncio.Future[bool] | None, bool]] = deque()
+        self._chunk_queue: deque[
+            tuple[bytes, asyncio.Future[bool] | None, bool, AudioPlayback | None]
+        ] = deque()
         self._tts_audio_started = False
         self._tts_gap_started_at: float | None = None
 
-    def add_audio_bytes(self, audio_bytes: bytes, *, interruptible_tts: bool = False):
+    def add_audio_bytes(
+        self,
+        audio_bytes: bytes,
+        *,
+        interruptible_tts: bool = False,
+        playback: AudioPlayback | None = None,
+    ):
         """Add audio bytes to the buffer for transmission.
 
         Args:
             audio_bytes: Raw audio data to queue for transmission.
             interruptible_tts: Whether this write belongs to interruptible synthesized speech.
+            playback: Optional first-frame observer and cancellation token for this utterance.
 
         Returns:
             A Future that completes when the data is processed.
@@ -147,7 +156,7 @@ class RawAudioTrack(AudioStreamTrack):
             chunk = audio_bytes[i : i + self._bytes_per_10ms]
             # Only the last chunk carries the future to be resolved once fully consumed
             fut = future if i + self._bytes_per_10ms >= len(audio_bytes) else None
-            self._chunk_queue.append((chunk, fut, interruptible_tts))
+            self._chunk_queue.append((chunk, fut, interruptible_tts, playback))
 
         return future
 
@@ -162,9 +171,9 @@ class RawAudioTrack(AudioStreamTrack):
             return False
         self.finish_tts_playback()
         kept = deque()
-        for chunk, future, interruptible_tts in self._chunk_queue:
+        for chunk, future, interruptible_tts, playback in self._chunk_queue:
             if not interruptible_tts:
-                kept.append((chunk, future, interruptible_tts))
+                kept.append((chunk, future, interruptible_tts, playback))
             elif future is not None and not future.done():
                 future.set_result(False)
         self._chunk_queue = kept
@@ -172,7 +181,7 @@ class RawAudioTrack(AudioStreamTrack):
 
     def stop(self):
         """Stop the track, and end the writes waiting on audio it will never send."""
-        for _chunk, future, _interruptible_tts in self._chunk_queue:
+        for _chunk, future, _interruptible_tts, _playback in self._chunk_queue:
             if future is not None and not future.done():
                 future.set_result(False)
 
@@ -194,10 +203,16 @@ class RawAudioTrack(AudioStreamTrack):
 
         if not self._chunk_queue and self._tts_audio_started and self._tts_gap_started_at is None:
             self._tts_gap_started_at = time.monotonic()
-        while not self._chunk_queue and not self._auto_silence:
-            await asyncio.sleep(0.005)
-        if self._chunk_queue:
-            chunk, future, interruptible_tts = self._chunk_queue.popleft()
+        playback = None
+        while self._chunk_queue or not self._auto_silence:
+            if not self._chunk_queue:
+                await asyncio.sleep(0.005)
+                continue
+            chunk, future, interruptible_tts, playback = self._chunk_queue.popleft()
+            if playback is not None and playback.cancelled:
+                if future is not None and not future.done():
+                    future.set_result(False)
+                continue
             if interruptible_tts:
                 if self._tts_gap_started_at is not None:
                     gap_ms = round((time.monotonic() - self._tts_gap_started_at) * 1000)
@@ -211,7 +226,9 @@ class RawAudioTrack(AudioStreamTrack):
             self._tts_gap_started_at = None
             if future and not future.done():
                 future.set_result(True)
+            break
         else:
+            playback = None
             chunk = bytes(self._bytes_per_10ms)
 
         # Convert the byte data to an ndarray of int16 samples
@@ -223,6 +240,8 @@ class RawAudioTrack(AudioStreamTrack):
         frame.pts = self._timestamp
         frame.time_base = fractions.Fraction(1, self._sample_rate)
         self._timestamp += self._samples_per_10ms
+        if playback is not None:
+            playback.mark_started()
         return frame
 
 
@@ -545,6 +564,7 @@ class SmallWebRTCClient:
             return await self._audio_output_track.add_audio_bytes(
                 frame.audio,
                 interruptible_tts=isinstance(frame, TTSAudioRawFrame) and frame.interruptible,
+                playback=frame.metadata.get("audio_playback"),
             )
         return False
 

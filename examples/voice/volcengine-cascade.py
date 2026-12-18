@@ -66,6 +66,7 @@ from pipecat.frames.frames import (
     Frame,
     InterruptionFrame,
     LLMContextFrame,
+    LLMFullResponseStartFrame,
     LLMTextFrame,
     TranscriptionFrame,
     TTSAudioRawFrame,
@@ -240,6 +241,27 @@ class RoutingLLM(GuardedLLM):
     """Attach fresh task status to each request without growing the conversation."""
 
     investigation: InvestigationManager | None = None
+    _report_playback = None
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Propagate a report marker only through its own foreground response."""
+        if isinstance(frame, LLMContextFrame):
+            playback = frame.metadata.get("audio_playback")
+            if playback and playback.cancelled:
+                return
+            self._report_playback = playback
+            try:
+                await super().process_frame(frame, direction)
+            finally:
+                self._report_playback = None
+            return
+        await super().process_frame(frame, direction)
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Label the turn that will create the report's synthesis context."""
+        if isinstance(frame, LLMFullResponseStartFrame) and self._report_playback:
+            frame.metadata["audio_playback"] = self._report_playback
+        await super().push_frame(frame, direction)
 
     async def _process_context(self, context):
         if self.investigation is None:
@@ -372,6 +394,7 @@ async def run_bot(
         vad_analyzer=SileroVADAnalyzer(),
         user_turn_strategies=ExternalUserTurnStrategies(),
     )
+    output = transport.output()
     investigation = None
     if tasks:
 
@@ -382,7 +405,10 @@ async def run_bot(
             await tts.queue_frame(frame)
 
         assistant_aggregator = InvestigationAggregator(
-            context, is_current, queue_investigation_speech
+            context,
+            is_current,
+            queue_investigation_speech,
+            track_confirms_playback=isinstance(output, SmallWebRTCOutputTransport),
         )
         tts = InvestigationTTS(assistant_aggregator, api_key=voice_key, speaker=speaker)
         user_aggregator = InvestigationUserAggregator(context, user_params, assistant_aggregator)
@@ -412,7 +438,6 @@ async def run_bot(
         user_aggregator = LLMUserAggregator(context, params=user_params)
         assistant_aggregator = LLMAssistantAggregator(context, _realtime_service_mode=False)
 
-    output = transport.output()
     if isinstance(output, SmallWebRTCOutputTransport):
 
         @user_aggregator.event_handler("on_before_push_frame")

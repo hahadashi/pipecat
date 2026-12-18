@@ -30,7 +30,7 @@
 ## 交互约定
 
 - **前台优先。** 保持帧处理快速。耗时工作使用 Pipecat 管理的任务和 Worker。确认语与后台调查可以并行，前台占用期间只准备汇报文本，不抢先合成汇报音频。
-- **区分停播和取消。** 云端开口触发话轮和打断。送出首帧后清空该段剩余音频，不自动续播。插问时间可以保留仍在执行的调查。取消和改查要求作废旧版本。
+- **区分停播和取消。** 云端开口触发话轮和打断。调查汇报首帧前撤销本次播放并保留有效结论，前台空闲后复核。送出首帧后清空该段剩余音频，不自动续播。插问时间可以保留仍在执行的调查。取消和改查要求作废旧版本。
 - **区分调查和原生工具。** `delegate` 与前台异步 `list_commits` 各有回传路径。改动停说或推理触发逻辑时，两条路径分别测试，检查遗漏及重复汇报。
 - **保留证据边界。** 区分下载回执、文件正文、提交补丁和实际测试结果。工具返回成功或 SHA 命中只能说明部分事实。报告缺失项目，避免把未核实内容写成结论。
 - **分开记录状态。** 结论就绪、交付放行、收到合成首包、服务端发送首帧、正常播完分别取证。离线测试记录帧或事件，真实通话补充听感和页面表现。
@@ -55,7 +55,7 @@
 ```sh
 .venv/bin/python -B -m pytest -o addopts='' -p no:cacheprovider -q \
   tests/test_volcengine_output_guard.py tests/test_volcengine_routing.py tests/test_volcengine_targets.py \
-  tests/test_volcengine_investigations.py tests/test_volcengine_tts.py \
+  tests/test_volcengine_investigations.py tests/test_volcengine_playback.py tests/test_volcengine_tts.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
 ```

@@ -46,6 +46,10 @@ else:
 INVESTIGATION_TIMEOUT_SECS = 90
 _REPORT_MARK = re.compile(rf"(?m)^[ \t]*{re.escape(SPOKEN_MARK)}[ \t]*")
 
+# A malformed report can switch back to draft text after a lone "<".
+# Require a line break after it so ordinary comparisons survive token splits.
+_DRAFT_BOUNDARY = re.compile(r"(?m)(?:^|(?<=[。！？]))[ \t]*<[ \t]*\r?\n")
+
 
 def log_benchmark_event(task_id: str, event: str, **fields):
     if task_id:
@@ -205,6 +209,9 @@ class InvestigationSpeech:
     sentences: deque[str] = field(default_factory=deque)
     accepted: bool = False
     finished: bool = False
+    # The synthesis queue consumes sentences. Only the reviewed final answer
+    # can replace a stream interrupted before its first audible frame.
+    final_text: str = ""
 
 
 @dataclass(frozen=True)
@@ -240,6 +247,10 @@ class _FinalReportText:
                 self.pending = ""
             if not self.marked:
                 return []
+
+        if boundary := _DRAFT_BOUNDARY.search(self.pending):
+            self.pending = self.pending[: boundary.start()].rstrip()
+            self.rejected = True
 
         sentences = []
         # Restrict early submission to unambiguous Chinese sentence endings.
@@ -352,6 +363,7 @@ class InvestigationHarness:
                 report.sentences.append(policy.review_text(remaining, final=False))
             elif failed and report.accepted:
                 report.sentences.append("其余细节这次没能完整汇报。")
+            report.final_text = result if complete else "这次后台调查未能完成。"
             report.finished = True
             if report.accepted:
                 await emit(report)
@@ -403,7 +415,9 @@ class InvestigationHarness:
                         break
                     elif isinstance(event, BackendIdle):
                         if result:
-                            result = policy.review_text(result, final=True)
+                            result = _DRAFT_BOUNDARY.split(result, maxsplit=1)[0].rstrip()
+                            if result:
+                                result = policy.review_text(result, final=True)
                         log_benchmark_event(
                             task_id,
                             "ready",
