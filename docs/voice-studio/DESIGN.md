@@ -118,7 +118,7 @@ flowchart TD
     M -->|否| X("拒绝过期请求")
     M -->|是| K("核对操作")
     K -->|cancel| C("取消当前调查")
-    K -->|start 或 replace| V{"目标明确？"}
+    K -->|start 或 replace| V{"目标与候选依据一致？"}
     V -->|否| Q("前台澄清")
     V -->|是| P("检查任务冲突")
     P -->|已有调查运行时 start| Y("保留原调查")
@@ -140,7 +140,7 @@ flowchart TD
 ```
 
 1. **确认请求来源。** 推理开始时检查当前开口轮次是否已有对应转写。工具执行前再比对轮次、状态代次与快照。来源缺失或已过期则返回 `stale_request`，迟到的取消也不能影响新任务。
-2. **核对操作和目标。** 有效的取消直接处理已有调查。开始和替换还要校验任务类型、请求内容和目标。GitHub 已有展示候选时，核对原话、序号、提交 ID 和选择依据。前台和协调器共用仓库引用校验，避免把安装说明中的 `macOS/Windows` 当作切换仓库。若没有展示候选，当前实现会跳过候选比对。详见[目标校验](HARNESS.md#阶段-21-的目标校验)。
+2. **核对操作和目标。** 有效的取消直接处理已有调查。开始和替换还要校验任务类型、请求内容和目标。GitHub 按待澄清快照、明确展示的列表或调查受理时绑定的顺序解析序号。首次委派前也可用本轮前台查询的可靠顺序。确认语中提到的提交不改变列表。程序核对原话、提交 ID 和仓库。前台没有候选依据的新调查仍可由后台定位。详见[候选顺序与普通提及](HARNESS.md#候选顺序与普通提及)。
 3. **检查冲突后受理。** 已有调查运行时，`start` 返回 `investigation_in_progress`。有效的 `replace` 先使旧版本失效，再启动新版本。目标校验未通过时保留原调查。
 
 ### 插话发生在受理前还是受理后
@@ -420,7 +420,7 @@ flowchart TD
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付。 |
 | [volcengine_output_guard.py](../../examples/voice/volcengine_output_guard.py) | 前台和后台的流式 DSML 拦截、澄清问句检查和兜底。 |
-| [volcengine_target_context.py](../../examples/voice/volcengine_target_context.py) | 会话候选、已选目标、澄清状态与[请求快照](HARNESS.md#阶段-23-的请求隔离)。详见[委派前目标校验](HARNESS.md#阶段-21-的目标校验)。 |
+| [volcengine_target_context.py](../../examples/voice/volcengine_target_context.py) | 展示顺序、已受理调查的候选快照、选中项、提及项、澄清状态与[请求快照](HARNESS.md#阶段-23-的请求隔离)。详见[委派前目标校验](HARNESS.md#阶段-21-的目标校验)。 |
 | [volcengine_task_definition.py](../../examples/voice/volcengine_task_definition.py) | 任务注册、委派参数与默认策略。 |
 | [volcengine_github_files.py](../../examples/voice/volcengine_github_files.py) | GitHub 文件回执、资源身份、正文和完整性校验。 |
 | [volcengine_github_research.py](../../examples/voice/volcengine_github_research.py) | GitHub 调查提示词、工具名单、补丁识别与 SHA 引用判断。 |

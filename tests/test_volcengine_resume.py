@@ -402,3 +402,19 @@ async def test_late_frontend_replacement_is_stale_and_next_turn_can_cancel(monke
     call.out.queue_frame = AsyncMock()
     await call.manager._deliver(1, "已作废")
     call.out.queue_frame.assert_not_called()
+
+
+async def test_resumed_investigation_pins_lookup_order_for_later_replacement(monkeypatch):
+    call, coordinator = setup(monkeypatch)
+    await interrupt(call)
+    await lookup(call)
+    await answer(call)
+    coordinator.arbitration(1, 2, "decision", "CONTINUE")
+    await call.manager._current.task
+    target = call.manager.targets["github_research"]
+    assert target.selected.key == B
+    await call.reply("好，我来分析第二笔 78588c0。")
+    await call.say("改为分析第一笔")
+    assert await call.delegate(request=f"改查 org/project {A}", target_ids=[A]) == "delegated"
+    assert target.selected.key == A and call.manager.is_current(2)
+    assert call.worker.run.await_count == 2

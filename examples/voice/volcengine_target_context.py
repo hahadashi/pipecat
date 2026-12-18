@@ -34,7 +34,9 @@ class TargetContext:
     """Keep the presented choices separate from the entire tool response."""
 
     def __init__(self):
-        self.candidates: tuple[Candidate, ...] = ()
+        self.presented: tuple[Candidate, ...] = ()
+        self.bound: tuple[Candidate, ...] = ()
+        self.mentioned: tuple[Candidate, ...] = ()
         self.selected: Candidate | None = None
         self.user_text = ""
         self._revision = 0
@@ -49,9 +51,23 @@ class TargetContext:
     def observe_reply(self, text: str):
         """Resolve IDs mentioned in a foreground reply to presented choices."""
 
+    @property
+    def candidates(self) -> tuple[Candidate, ...]:
+        """Resolve ordinals against a presentation or the admitted task's frozen lookup."""
+        if self.pending and self.correction_source:
+            return self.correction_source.candidates
+        return self.presented or self.bound
+
+    def bind(self, choices: tuple[Candidate, ...], selected: Candidate | None):
+        """Pin immutable coordinates only after a worker has been scheduled."""
+        self.bound = choices
+        self.selected = selected
+
     def present(self, choices: tuple[Candidate, ...]):
         """Replace focus only when a new set of choices is actually presented."""
-        self.candidates = choices
+        self.presented = choices
+        if not choices:
+            self.bound = self.mentioned = ()
         self.selected = choices[0] if len(choices) == 1 else None
         self.clear_pending()
 
@@ -61,9 +77,14 @@ class TargetContext:
         self.user_text = text
         self.ask_now = False
 
-    def snapshot(self) -> RequestSnapshot:
+    def snapshot(self, *, choices: tuple[Candidate, ...] | None = None) -> RequestSnapshot:
         """Capture immutable choices without copying the conversation."""
-        return RequestSnapshot(self._revision, self.user_text, self.candidates, self.selected)
+        return RequestSnapshot(
+            self._revision,
+            self.user_text,
+            self.candidates if choices is None else choices,
+            self.selected,
+        )
 
     @property
     def pending_text(self) -> str:

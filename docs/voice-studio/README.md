@@ -92,13 +92,14 @@ mkdir -p log
 | `volcengine_tts ... event=synthesis_end` | `completed` 表示是否收到豆包合成完成事件。`last_audio_age_ms` 是结束时距离最后一包音频的时间，`audio_ms` 是累计收到的音频时长，`max_packet_gap_ms` 是本次 PCM 包的最大到达间隔。断连时记录本地与对端的关闭码、原因和关闭发起方。 |
 | `started_playout_discarded` | 服务端已送出首帧，随后因打断清理本地旧音频。结合 `playout_start`、`playout_stop` 排查，实际扬声器停声时间需要在浏览器侧测量。 |
 | `accepted`、`invalidated` | 后台调查的接收和失效事件。同一通话内按 `version` 追踪改查和取消，跨通话用 `investigation_benchmark` 中的 `task_id` 区分。 |
+| `target_rejected` | `target_mismatch` 检查候选顺序与提交 ID，`repository_mismatch` 检查是否夹带其他仓库，`unverified_order` 检查分页、过滤条件、重复或缺失的 SHA 及同轮列表冲突。 |
 | `result_held`、`result_dropped` | 前台忙时暂存，版本失效时丢弃。 |
 | `result_released`、`result_deferred` | 前者允许重述或合成，后者表示首帧前被打断并保留结论。同一版本重新放行时 `attempt` 递增。 |
 | `result_delivered`、`result_playout_ended` | 服务端音轨送出该汇报的首帧、该次播放结束。不能据此推断用户实际听到的时刻。 |
 | `result_interrupted`、`result_no_audio` | 首帧后打断，不自动续播。合成结束却没有首帧时，按未交付处理，不自动循环重试。 |
 
 ```sh
-rg 'voice_studio_mcp|voice_timing|investigation version=|investigation_benchmark|volcengine_tts|smallwebrtc_audio|Volcengine ASR|MCP startup failed|MCP tools ready' \
+rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation version=|investigation_benchmark|volcengine_tts|smallwebrtc_audio|Volcengine ASR|MCP startup failed|MCP tools ready' \
   log/pipecat-volc-timing.log
 ```
 
@@ -134,7 +135,7 @@ rg 'voice_studio_mcp|voice_timing|investigation version=|investigation_benchmark
 
 ### 仲裁观察配置
 
-当后台调查和请求跟踪均开启时，默认在符合条件的插话上额外调用一次方舟，产生模型费用。发送两轮原话、工具类别、阶段和已展示的候选 ID。若只需 B.1 统计，将仲裁模式设为 `off` 并重启。
+当后台调查和请求跟踪均开启时，默认在符合条件的插话上额外调用一次方舟，产生模型费用。发送两轮原话、工具类别、阶段和原轮可引用的候选 ID。若只需 B.1 统计，将仲裁模式设为 `off` 并重启。
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -199,6 +200,8 @@ Windows PowerShell 使用项目虚拟环境，按实际位置替换录音目录�
 | `list` | 06「列出最近两笔提交」 | 前台调用 `list_commits` 并播放答复，无后台调查。 |
 | `cough` | 01 + 07 咳嗽，放行后 | 观察是否开口、是否形成定稿。 |
 | `supplement` | 01 + 03「重点看看性能风险」，前台开始查列表时 | 观察委派前的补充要求，人工复核最终结论是否采纳。 |
+
+验收 `replace` 时先确认谁查了列表。若前台 `RoutingLLM` 先调用 `list_commits`，对照原始列表、实际展示顺序、两次 `delegate` 的目标和后台 `get_commit` 的 SHA。若第一步就委派，只有后台查了列表，这通可以验证替换和交付，不能用来证明前台的[候选顺序](HARNESS.md#候选顺序与普通提及)正确。另查确认语是否真的提到了第二笔的 SHA 或标题。
 
 插话按[云端实际检测到开口时的区域](#判定调查汇报的插话时机)归类。举例来说，已经发出 02 录音，云端检测到开口前调查首帧却已送出，这次 `before-frame` 会记为 `miss`。等不到触发事件就不播放第二段。用 `--delay-ms` 调整触发后的等待时间（默认 40 ms），`--trigger-timeout` 限制等待触发事件的时间（90 秒），`--timeout` 限制最后一段录音结束后的观察时间（300 秒）。达到通过条件后再观察 `--settle` 秒（默认 4 秒），检查是否有重复交付。
 

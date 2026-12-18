@@ -132,6 +132,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._reply_turn = 0
         self._reply_has_tools = False
         self._reply_tool_ids: set[str] = set()
+        self._tool_turns: dict[str, int] = {}
         self._reply_can_speak = True
         self._reply_has_spoken_text = False
         self._reply_drained = False
@@ -205,8 +206,11 @@ class InvestigationAggregator(LLMAssistantAggregator):
             ):
                 self.tracker.tools_started(origin[0], [frame])
         elif isinstance(frame, FunctionCallsStartedFrame):
-            if self.tracker and (origin := self.inference_origin.get()):
-                self.tracker.tools_started(origin[0], frame.function_calls)
+            if origin := self.inference_origin.get():
+                for call in frame.function_calls:
+                    self._tool_turns[call.tool_call_id] = origin[0]
+                if self.tracker:
+                    self.tracker.tools_started(origin[0], frame.function_calls)
             self._reply_has_tools = True
             self._reply_tool_ids.update(call.tool_call_id for call in frame.function_calls)
         elif isinstance(frame, LLMFullResponseEndFrame):
@@ -233,13 +237,17 @@ class InvestigationAggregator(LLMAssistantAggregator):
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Recheck delivery after speech stops or the final foreground reply drains."""
-        if (
-            isinstance(frame, FunctionCallResultFrame)
-            and not frame.error
-            and (frame.properties is None or frame.properties.is_final)
+        if isinstance(frame, FunctionCallCancelFrame):
+            self._tool_turns.pop(frame.tool_call_id, None)
+        elif isinstance(frame, FunctionCallResultFrame) and (
+            frame.properties is None or frame.properties.is_final
         ):
-            for target in self.targets.values():
-                target.observe_tool(frame.function_name, frame.arguments, frame.result)
+            # A late result still goes to its original tracker and coordinator.
+            # It cannot supply a fresh ordinal order for another user request.
+            origin = self._tool_turns.pop(frame.tool_call_id, self._turn)
+            if origin == self._turn and not frame.error:
+                for target in self.targets.values():
+                    target.observe_tool(frame.function_name, frame.arguments, frame.result)
         if self.tracker:
             if isinstance(frame, FunctionCallCancelFrame):
                 self.tracker.result(
@@ -862,6 +870,8 @@ class InvestigationManager:
         self._generation += 1
         for target in self.targets.values():
             target.clear_pending()
+            if reason in ("cancel", "disconnected"):
+                target.bind((), None)
         previous, self._current = self._current, None
         if previous is None:
             return None
@@ -990,6 +1000,7 @@ class InvestigationManager:
         if not request:
             return "unverified"
         investigation = self._accept(parent, task_type, request, "resume", recovery=window)
+        target.bind(intent.lookup if intent.lookup_id else intent.presented, candidate)
         intent.resumed_version = investigation.version
         return "accepted"
 

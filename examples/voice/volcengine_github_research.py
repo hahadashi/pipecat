@@ -314,12 +314,49 @@ def _ordinal(token, count):
     )
 
 
+_LIST_ITEM = re.compile(
+    r"第\s*([一二三四五六七八九十两\d]+)\s*(?:笔|条|个|项|次|份)"
+    r"|(?:^|[\n，,。；;：:])\s*(\d{1,2})[.、](?!\d)"
+)
+_LIST_LEAD = re.compile(
+    r"([一二三四五六七八九十两\d]+)\s*(?:笔|条|个|项|次)(?:提交|改动)?\s*"
+    r"(?:分别是|依次是|依次为|分别为|如下|是|[：:])"
+)
+_CANDIDATE_LEAD = re.compile(
+    r"候选(?:提交|目标|项)?(?:共有|有|共|是|为)?\s*([一二三四五六七八九十两\d]+)\s*(?:笔|条|个|项)?\s*[，,：:]"
+)
+
+
+def _presentation(text: str, positions: dict[Candidate, int]) -> tuple[Candidate, ...]:
+    """Require explicit list structure. A partial or ambiguous reply cannot renumber choices."""
+    if len(positions) < 2 or len(set(positions.values())) != len(positions):
+        return ()
+    if re.search(r"对比|比较|相比|区别|差异", text):
+        return ()
+    items = list(_LIST_ITEM.finditer(text))
+    order = tuple(sorted(positions, key=positions.get))
+    if items:
+        if len(items) != len(order):
+            return ()
+        for i, (marker, commit) in enumerate(zip(items, order, strict=True)):
+            ordinal = _ordinal(marker, len(order)) if marker[1] else int(marker[2])
+            end = items[i + 1].start() if i + 1 < len(items) else len(text)
+            if ordinal != i + 1 or not marker.end() <= positions[commit] < end:
+                return ()
+        return order
+    lead = _LIST_LEAD.search(text) or _CANDIDATE_LEAD.search(text)
+    if lead and _ordinal(lead, len(order)) == len(order) and lead.end() <= positions[order[0]]:
+        return order
+    return ()
+
+
 class GitHubTargets(TargetContext):
     """Bind references to listed commits in assistant presentation order."""
 
     def __init__(self):
         super().__init__()
         self._known: tuple[Candidate, ...] = ()
+        self._lookup: tuple[Candidate, ...] | None = None
         self._expected: tuple[Candidate, ...] = ()
 
     def observe_tool(self, name, arguments, result):
@@ -344,27 +381,50 @@ class GitHubTargets(TargetContext):
             commit = row.get("commit")
             label = commit.get("message", "") if isinstance(commit, dict) else ""
             known[key] = Candidate(source, key, str(label).split("\n")[0][:180])
-        if self._known and self._known[0].source.lower() != source.lower():
+        prior = self.candidates or self._known
+        if prior and prior[0].source.lower() != source.lower():
             self.present(())
+            self._expected = ()
         self._known = tuple(known.values())
+        # Filtering invalid rows would change ordinal positions. Only one complete
+        # first-page lookup in this turn can supply a previously unlisted order.
+        ordered = self._known if coordination_choices(arguments, rows) else ()
+        self._lookup = ordered if self._lookup is None or self._lookup == ordered else ()
+        self._revision += 1
 
     def observe_reply(self, text):
-        if self.pending or not self._known:
+        catalogue = self._known or self.bound
+        if self.pending or not catalogue:
             return
         # A list response can include more rows than the assistant discussed.
         mentions = {}
         for match in _SHA.finditer(text):
-            matches = [item for item in self._known if item.key.startswith(match[0].lower())]
+            matches = [item for item in catalogue if item.key.startswith(match[0].lower())]
             if len(matches) == 1:
                 mentions.setdefault(matches[0], match.start())
-        for item in self._known:
+        for item in catalogue:
             if len(item.label) >= 4 and item.label in text:
                 mentions.setdefault(item, text.index(item.label))
-        if mentions:
-            self.present(tuple(sorted(mentions, key=mentions.get)))
+        if not mentions:
+            return
+        self.mentioned = tuple(sorted(mentions, key=mentions.get))
+        order = _presentation(text, mentions)
+        if order:
+            self.present(order)
+        elif len(self.mentioned) == 1 and self._lookup and not self.candidates:
+            if len(self._lookup) == 1:
+                self.present(self.mentioned)
+            elif not (
+                self.selected
+                or _INDEX.search(self.user_text)
+                or _LIST_ITEM.search(text)
+                or _LIST_LEAD.search(text)
+                or _CANDIDATE_LEAD.search(text)
+            ):
+                # A single answer can support “that one” without making it “the first”.
+                self.selected = self.mentioned[0]
 
-    def _resolve(self, text):
-        choices = self.candidates
+    def _resolve(self, text, choices):
         if _ALL.search(text):
             if re.search(r"[两二2]", text) and len(choices) != 2:
                 self.clarify("ambiguous_range")
@@ -407,6 +467,7 @@ class GitHubTargets(TargetContext):
 
     def begin_turn(self, text):
         super().begin_turn(text)
+        self._lookup = None
         self._expected = ()
         self.dismissed = False
         if not text:
@@ -419,6 +480,8 @@ class GitHubTargets(TargetContext):
             self.clear_pending()
             return
         if source and "改查" in text:
+            if self.pending and not (self.presented or self.bound):
+                self._lookup = source.candidates
             self.clear_pending()
             source = None
         if source:
@@ -437,21 +500,28 @@ class GitHubTargets(TargetContext):
                 self.pending = True
         # Re-listing from conversation history may not generate another tool
         # result. Only a scope change invalidates the verified ID catalogue.
-        if self._known and (
+        scope = self.candidates or self._known
+        if scope and (
             re.search("换(?:个)?仓库|切换仓库|上游", text)
-            or _references_other_repository(text, self._known[0].source, allow_file_paths=True)
+            or _references_other_repository(text, scope[0].source, allow_file_paths=True)
         ):
             self._known = ()
+            self._lookup = None
             self.present(())
-            return
-        if not self.candidates:
             return
         if (
             _REFRESH.search(text)
             and not _POINTER.search(text)
             and re.search(r"提交|仓库|改动|修改|优化|代码|一笔|两笔|刷新|重新查", text)
         ):
+            self._lookup = None
             self.present(())
+            return
+        if not self.candidates:
+            # An incomplete list cannot establish order but a verified SHA can
+            # resolve a clarification without an ordinal or another lookup.
+            if self.pending and not _INDEX.search(text) and _SHA.search(text):
+                self._expected = self._resolve(text, self._known)
             return
         # Preserve intent before inference can be interrupted. A passive snapshot
         # allows an explicit correction without holding up background delivery.
@@ -463,7 +533,7 @@ class GitHubTargets(TargetContext):
             or _ALL.search(text)
             or _SHA.search(text)
         ):
-            self._expected = self._resolve(text)
+            self._expected = self._resolve(text, self.candidates)
             if not self.pending and (self._expected or _POINTER.search(text) or "改查" in text):
                 self.correction_source = self.snapshot()
         if (
@@ -483,9 +553,21 @@ class GitHubTargets(TargetContext):
 
     def hint(self):
         if not self.candidates:
+            if self.ask_now:
+                return "当前无法核实提交顺序，请用一句话询问用户要查的提交号或主题。"
+            if self._lookup and _INDEX.search(self.user_text):
+                target = coordination_target(self.user_text, self._lookup)
+                if target:
+                    return (
+                        f"本轮查询按序号定位到 {target.source} 的提交 {target.key}。"
+                        "委派时沿用该仓库和提交，不自行增加上游仓库对比。"
+                    )
+            if self.selected:
+                return f"刚才提到的提交为 {self.selected.source} {self.selected.key}。"
             return ""
         choices = "、".join(f"{i}={c.key}" for i, c in enumerate(self.candidates, 1))
-        hint = f"上次展示的提交顺序（{self.candidates[0].source}）：{choices}。"
+        basis = "上次展示" if self.presented else "本次选择依据"
+        hint = f"{basis}的提交顺序（{self.candidates[0].source}）：{choices}。"
         if self.dismissed:
             return "用户放弃本次选择，保留之前的任务。"
         if self.ask_now:
@@ -535,11 +617,37 @@ class GitHubTargets(TargetContext):
 
     def accepted(self):
         if self._expected:
-            self.selected = self._expected[0] if len(self._expected) == 1 else None
+            choices = self.candidates or self._lookup or ()
+            self.bind(choices, self._expected[0] if len(self._expected) == 1 else None)
+        else:
+            self.bind((), None)
 
     def validate(self, arguments):
         request = arguments["request"].strip()
-        if not self.candidates:
+        choices = self.candidates
+        ordinal = _INDEX.search(self.user_text)
+        if not choices and self.pending and self._expected:
+            choices = self._known
+        if not choices and ordinal and self._lookup == ():
+            return "", self.clarify("unverified_order")
+        if (
+            not choices
+            and self._lookup
+            and (ordinal or _SHA.search(self.user_text) or arguments.get("target_ids"))
+        ):
+            choices = self._lookup
+            # The first tool call can precede any spoken list. A rejected choice
+            # still needs its original order when the user answers a clarification.
+            self.correction_source = self.snapshot(choices=choices)
+            self._expected = self._resolve(self.user_text, choices)
+        if (
+            not choices
+            and self.selected
+            and not ordinal
+            and (_POINTER.search(self.user_text) or arguments.get("selection_type") == "reference")
+        ):
+            choices = (self.selected,)
+        if not choices and not self.pending:
             return request, None
 
         def reject(reason):
@@ -571,9 +679,7 @@ class GitHubTargets(TargetContext):
                 # Semantic descriptions need the model, but it cannot invent IDs
                 # or claim a different commit in the free-form instructions.
                 if ids:
-                    matched = [
-                        c for c in self.candidates if any(c.key.startswith(i.lower()) for i in ids)
-                    ]
+                    matched = [c for c in choices if any(c.key.startswith(i.lower()) for i in ids)]
                     if len(matched) != len(ids):
                         return reject("invalid_target")
                     expected = tuple(matched)
@@ -596,7 +702,7 @@ class GitHubTargets(TargetContext):
                 continue
             resolved = set()
             for prefix in group:
-                matches = [c for c in self.candidates if c.key.startswith(prefix.lower())]
+                matches = [c for c in choices if c.key.startswith(prefix.lower())]
                 if len(matches) != 1:
                     return reject("target_mismatch")
                 resolved.add(matches[0])

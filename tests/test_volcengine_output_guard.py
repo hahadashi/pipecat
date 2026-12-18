@@ -24,7 +24,7 @@ async def replay(parts, count=0):
     llm = object.__new__(GuardedLLM)
     llm._reports_ttfat = False
     target = GitHubTargets()
-    target.candidates = (None,) * count
+    target.present((None,) * count)
     llm.clarification_target = lambda: target if count else None
     llm.clarification_timeout = 0.1
     llm.push_frame = AsyncMock()

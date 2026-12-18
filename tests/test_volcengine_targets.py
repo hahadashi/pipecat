@@ -77,16 +77,22 @@ class Call:
 
     async def introduce(self, text=LIST):
         await self.say("列出最近两笔提交")
+        await self.lookup()
+        await self.reply(text)
+
+    async def lookup(self, rows=ROWS, *, owner="hahadashi"):
         with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
             await self.out.process_frame(
                 FunctionCallResultFrame(
                     "list_commits",
                     "list",
-                    {"owner": "hahadashi", "repo": "pipecat"},
-                    json.dumps(ROWS),
+                    {"owner": owner, "repo": "pipecat"},
+                    json.dumps(rows),
                 ),
                 FrameDirection.DOWNSTREAM,
             )
+
+    async def reply(self, text):
         with patch.object(
             LLMAssistantAggregator, "_add_aggregation_to_context", AsyncMock(return_value=text)
         ):
@@ -816,3 +822,282 @@ async def test_late_arbitration_compares_real_acceptance_without_executing(
         call.worker.run.assert_awaited_once()
     call.manager.invalidate("disconnected")
     await observer.close()
+
+
+async def directly_investigate_second(call):
+    await call.say("帮我深入分析一下最近第二笔提交。")
+    await call.lookup()
+    assert (
+        await call.delegate(
+            request=f"深入分析提交 {B}",
+            operation="start",
+            selection_type="reference",
+            target_ids=[B],
+            selection_evidence="最近第二笔提交",
+        )
+        == "delegated"
+    )
+    await call.reply("好，最近第二笔是 78588c0——Brave MCP 优化，深入分析已经派出去了。")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("proposed", [A, B])
+async def test_replace_after_single_confirmation_checks_the_original_order(proposed):
+    call = Call()
+    await directly_investigate_second(call)
+    previous = call.manager._current
+    await call.say("等一下还是分析第一笔吧。")
+    status = await call.delegate(
+        request=f"深入分析提交 {proposed}",
+        target_ids=[proposed],
+        selection_type="explicit",
+        selection_evidence="分析第一笔",
+    )
+    if proposed == A:
+        assert status == "delegated"
+        assert call.manager.is_current(2)
+        assert A in call.worker.run.await_args.args[1]
+        assert call.worker.run.await_count == 2
+    else:
+        assert status == "clarification_required"
+        assert call.manager._current is previous
+        call.worker.run.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "好，已开始调查第二笔 78588c0。",
+        "Brave MCP 优化主要涉及启动过程。",
+        "78588c0 和 6a8875a 的区别在于启动方式。",
+        "比较这两笔，第二笔 78588c0 比第一笔 6a8875a 多了测试。",
+        "这两笔提到了 78588c0 和 6a8875a。",
+        "第一笔已讲完，第二笔 78588c0 是关于搜索的。",
+    ],
+)
+async def test_mentions_do_not_replace_presentation_or_selection(reply):
+    call = Call()
+    await call.introduce()
+    await call.say("帮我调查第二笔")
+    assert await call.delegate("分析" + B) == "delegated"
+    target = call.manager.targets["github_research"]
+    before = target.snapshot()
+    await call.reply(reply)
+    assert target.snapshot() == before
+    await call.say("上海几点了")
+    await call.say("改查第一笔")
+    assert await call.delegate(target_ids=[A]) == "delegated"
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "reply",
+    [
+        "重新排一下，第一笔是 ddddddd，第二笔是 6a8875a。",
+        "最近两笔分别是 ddddddd 和 6a8875a。",
+        "1. ddddddd\n2. 6a8875a",
+        "第一笔是其他提交，第二笔是环境变量整理。",
+    ],
+)
+async def test_explicit_presentation_takes_priority_over_frozen_order(reply):
+    call = Call()
+    await directly_investigate_second(call)
+    target = call.manager.targets["github_research"]
+    assert target.mentioned == (target.selected,)
+    assert not target.presented
+    assert [c.key for c in target.bound] == [A, B, "d" * 40]
+    await call.say("重新排一下这几笔")
+    await call.reply(reply)
+    assert [c.key for c in target.presented] == ["d" * 40, A]
+    assert target.bound[0].key == A
+    await call.say("改查第一笔")
+    assert await call.delegate(request="调查" + "d" * 40) == "delegated"
+    assert target.selected.key == "d" * 40
+
+
+@pytest.mark.asyncio
+async def test_lookup_does_not_mutate_admitted_order_and_repeated_replacements_keep_it():
+    call = Call()
+    await directly_investigate_second(call)
+    target = call.manager.targets["github_research"]
+    initial = target.bound
+    await call.say("查一下提交数量")
+    await call.lookup(ROWS[::-1])
+    await call.reply("我查了一下，一共有三笔。")
+    for utterance, key in (("第三笔", "d" * 40), ("第一笔", A), ("第二笔", B)):
+        await call.say("改查" + utterance)
+        assert await call.delegate(request="分析" + key) == "delegated"
+        await call.reply("已经改查 " + key[:7])
+        assert target.bound == initial
+        assert target.selected.key == key
+    assert call.worker.run.await_count == 4
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("reset", ["刷新最近两笔提交", "切换仓库到 other/demo", "取消", "断开"])
+async def test_old_admission_cannot_reappear_after_scope_reset(reset):
+    call = Call()
+    await directly_investigate_second(call)
+    target = call.manager.targets["github_research"]
+    if reset in ("取消", "断开"):
+        call.manager.invalidate("cancel" if reset == "取消" else "disconnected")
+    else:
+        await call.say(reset)
+    assert not target.candidates and not target.bound and target.selected is None
+
+
+@pytest.mark.asyncio
+async def test_first_delegation_must_match_current_lookup_before_a_confirmation():
+    call = Call()
+    await call.say("分析最近第二笔提交")
+    await call.lookup()
+    assert await call.delegate(target_ids=[A]) == "clarification_required"
+    call.worker.run.assert_not_called()
+    await call.say("上海几点了")
+    await call.say("是第二笔")
+    assert await call.delegate(target_ids=[A]) == "clarification_required"
+    await call.say("第二笔")
+    assert await call.delegate(request="调查" + B) == "delegated"
+    assert call.manager.targets["github_research"].selected.key == B
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rows", [[ROWS[0], ROWS[0], ROWS[1]], [None, *ROWS], []])
+async def test_incomplete_lookup_does_not_authorize_guessed_ordinal(rows):
+    call = Call()
+    await call.say("深入分析第二笔提交")
+    await call.lookup(rows)
+    assert await call.delegate(request="分析" + B, target_ids=[B]) == "clarification_required"
+    call.worker.run.assert_not_called()
+
+
+@pytest.mark.asyncio
+async def test_contradictory_fresh_orders_cannot_authorize_an_ordinal():
+    call = Call()
+    await call.say("调查最近第一笔提交")
+    await call.lookup()
+    await call.lookup(ROWS[::-1])
+    assert await call.delegate(target_ids=[A]) == "clarification_required"
+    assert call.manager._current is None
+
+
+@pytest.mark.asyncio
+async def test_one_verified_result_can_be_presented_as_a_single_choice():
+    call = Call()
+    await call.say("列出最近提交")
+    await call.lookup(ROWS[1:2])
+    await call.reply("一共只有一笔 78588c0。")
+    target = call.manager.targets["github_research"]
+    assert [c.key for c in target.presented] == [B]
+    await call.say("分析第一笔")
+    assert await call.delegate(request="调查" + B) == "delegated"
+
+
+@pytest.mark.asyncio
+async def test_counted_candidates_remain_ambiguous_without_selection():
+    call = Call()
+    await call.introduce("候选有两个，78588c0 和 6a8875a，都涉及配置。")
+    target = call.manager.targets["github_research"]
+    assert [c.key for c in target.presented] == [B, A]
+    await call.say("打开那笔的细节看看")
+    assert target.ask_now
+    assert await call.delegate() == "clarification_required"
+    await call.say("第一笔")
+    assert await call.delegate(request=f"调查 {B}") == "delegated"
+
+
+@pytest.mark.asyncio
+async def test_first_lookup_can_bind_explicit_sha_without_speaking_the_list():
+    call = Call()
+    await call.say("深入分析 78588c0")
+    await call.lookup()
+    assert (
+        await call.delegate(operation="start", request=f"调查 {B}", target_ids=[B]) == "delegated"
+    )
+    await call.reply("正在调查 78588c0。")
+    await call.say("改查第一笔")
+    assert await call.delegate(target_ids=[A]) == "delegated"
+
+
+@pytest.mark.asyncio
+async def test_explicit_replace_rechecks_original_order_even_after_first_rejection():
+    call = Call()
+    await call.say("分析最近第二笔提交")
+    await call.lookup()
+    assert await call.delegate(target_ids=[A]) == "clarification_required"
+    await call.say("还是改查第一笔")
+    assert await call.delegate(request=f"改查 {B}", target_ids=[B]) == "clarification_required"
+    call.worker.run.assert_not_called()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "utterance,owner",
+    [("改查上游仓库第一笔提交", "pipecat-ai"), ("改查最近第一笔提交", "hahadashi")],
+)
+async def test_explicit_replace_does_not_reuse_pending_order_after_scope_reset(utterance, owner):
+    call = Call()
+    await call.say("分析最近第二笔提交")
+    await call.lookup()
+    assert await call.delegate(target_ids=[A]) == "clarification_required"
+    await call.say(utterance)
+    target = call.manager.targets["github_research"]
+    assert A not in target.hint()
+    await call.lookup(list(reversed(ROWS[:2])), owner=owner)
+    assert (
+        await call.delegate(request=f"分析 {owner}/pipecat 提交 {B}", target_ids=[B]) == "delegated"
+    )
+
+
+@pytest.mark.asyncio
+async def test_first_lookup_anchors_prompt_and_still_rejects_cross_repository_request():
+    call = Call()
+    await call.say("帮我深入分析一下最近第二笔提交。")
+    await call.lookup()
+    hint = call.manager.routing_state()
+    assert B in hint and A not in hint and "Brave MCP 优化" not in hint
+    assert (
+        await call.delegate(request=f"深入分析提交 {B}，对照上游 other/repo", operation="start")
+        == "clarification_required"
+    )
+    call.worker.run.assert_not_called()
+    await call.say("只查第二笔")
+    assert await call.delegate(request=f"深入分析提交 {B}", operation="start") == "delegated"
+
+
+@pytest.mark.asyncio
+async def test_invalid_order_can_be_clarified_by_verified_sha_without_reusing_positions():
+    call = Call()
+    await call.say("调查第二笔")
+    await call.lookup([ROWS[0], None, ROWS[1]])
+    assert await call.delegate(request="分析" + B) == "clarification_required"
+    await call.say("分析 78588c0")
+    assert await call.delegate(request="分析" + B) == "delegated"
+    target = call.manager.targets["github_research"]
+    assert target.selected.key == B and not target.candidates
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["off", "observe"])
+async def test_late_lookup_cannot_overwrite_a_new_turns_repository_or_order(monkeypatch, mode):
+    monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", mode)
+    call = Call()
+    await start_list(call)
+    await call.say("换仓库，分析 other/project 的第一笔提交")
+    with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
+        await call.out.process_frame(
+            FunctionCallResultFrame(
+                "list_commits",
+                "new",
+                {"owner": "other", "repo": "project"},
+                json.dumps(ROWS[1::-1]),
+            ),
+            FrameDirection.DOWNSTREAM,
+        )
+    await call.lookup()  # Original call "list" arrives after the new lookup.
+    assert await call.delegate(request="调查 other/project " + B, target_ids=[B]) == "delegated"
+    target = call.manager.targets["github_research"]
+    assert [v.key for v in target.bound] == [B, A]
+    assert target.selected.source == "other/project"
+    assert not call.out._tool_turns
