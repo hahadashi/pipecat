@@ -296,7 +296,11 @@ async def test_logs_exclude_call_ids_text_and_targets():
     assert "秘密" not in logs and B not in logs and "org/project" not in logs
 
 
-async def test_env_only_permits_observation(monkeypatch):
+async def test_env_defaults_to_observe_and_requires_explicit_resume(monkeypatch):
+    monkeypatch.delenv("VOLCENGINE_DELEGATION_COORDINATOR_MODE", raising=False)
+    assert DelegationCoordinator.from_env(*ARGS).mode == "observe"
+    monkeypatch.setenv("VOLCENGINE_DELEGATION_COORDINATOR_MODE", "resume")
+    assert DelegationCoordinator.from_env(*ARGS).mode == "resume"
     for mode in ("enforce", "unknown", "off"):
         monkeypatch.setenv("VOLCENGINE_DELEGATION_COORDINATOR_MODE", mode)
         assert DelegationCoordinator.from_env(*ARGS) is None

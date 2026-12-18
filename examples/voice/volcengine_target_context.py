@@ -91,6 +91,18 @@ class TargetContext:
         """Only include trusted coordinates in system instructions."""
         return ""
 
+    def resume_request(
+        self,
+        original: str,
+        incoming: str,
+        target: Candidate,
+        *,
+        choices: tuple[Candidate, ...],
+        selected: str | None,
+    ) -> str | None:
+        """Opt in only when the original goal and one source-specific target can be verified."""
+        return None
+
     def accepted(self):
         """Record the selection only after the manager accepts this request."""
 

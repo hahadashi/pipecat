@@ -16,6 +16,9 @@ flowchart TD
     LLM <-->|前台查询| MCP("时间 · Brave · GitHub MCP")
     LLM -->|直接回复| TTS("豆包双向流式 TTS")
     LLM -->|委派| Manager("InvestigationManager")
+    User -.->|插话且有候选| Coordinator("独立仲裁与委派协调")
+    LLM -.->|前台处理状态| Coordinator
+    Coordinator -->|可选补派| Manager
     Manager --> Harness("InvestigationHarness")
     Harness <-->|工具事件与汇报| Worker("后台 Worker · 独立上下文")
     Worker <-->|取证| Git("GitHub 只读工具")
@@ -67,7 +70,10 @@ flowchart TD
     S --> R("工具结果回到前台")
     A --> R
     R -->|按需再次推理| P("前台生成回复")
-    D -->|校验并受理| H("Harness")
+    D -->|校验| M("调查管理器受理")
+    R -.->|插话且漏派| C("协调器复核原请求")
+    C -->|仅开启 resume 且符合条件| M
+    M --> H("Harness")
     H --> W("后台 Agent")
     W <-->|取证| G("只读 MCP")
     W --> B("结果交付检查")
@@ -79,7 +85,7 @@ flowchart TD
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class F,S,A,R front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class D,H,W,G task
+    class D,M,H,W,G task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
     class B decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
@@ -96,7 +102,7 @@ flowchart TD
 
 **同步和异步描述工具如何响应打断。** 工具注册时决定是否随打断取消。同一批工具默认可以并行执行。停止本地调用后，远端是否继续取决于服务端。详见 [MCP 工具](#mcp-工具)。
 
-**委派的标志是调查被正式受理。** 同样调用 `list_commits`，列出标题后就可以回答用户；若用户还要求分析代码，列表只是定位目标的前置结果。只有 `delegate(start)` 或 `delegate(replace)` 受理成功才会启动新的后台执行。`delegate(cancel)` 管理已有调查。
+**委派的标志是调查被正式受理。** 同样调用 `list_commits`，列出标题后就可以回答用户；若用户还要求分析代码，列表只是定位目标的前置结果。前台通过 `delegate(start)` 或 `delegate(replace)` 发起调查。可选的补派路径通过调查管理器的同一受理入口启动后台执行。`delegate(cancel)` 管理已有调查。
 
 ### 委派请求有效性校验
 
@@ -114,6 +120,9 @@ flowchart TD
     V -->|是| P("检查任务冲突")
     P -->|已有调查运行时 start| Y("保留原调查")
     P -->|允许启动或替换| H("受理新版本")
+    R("协调器建议 RESUME") --> Z{"已开启恢复且复核通过？"}
+    Z -->|否| S("保留前台处理结果")
+    Z -->|是| H
     H --> W("Harness 启动后台调查")
     classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
@@ -135,7 +144,7 @@ flowchart TD
 
 以“分析第二笔提交”后插问“上海几点了”为例。若前台刚拿到列表，历史里有原问题和工具结果，仍可能只回答时间。若调查已经受理，后台可继续取证，结果经过[交付检查](#后台调查与结果交付)后汇报。若汇报音频已经开播，打断会清空剩余音频，不自动续播。
 
-[阶段 2.3 的请求隔离](HARNESS.md#阶段-23-的请求隔离)保护已创建的请求快照。尚未完成的调查意图如何恢复，见[后续规划](HARNESS.md#阶段-23-后续规划未实施)。独立语义仲裁只在下图的观察路径运行。
+[阶段 2.3 的请求隔离](HARNESS.md#阶段-23-的请求隔离)保护已创建的请求快照。开启 `resume` 后，管理器可用原始意图和已验证的提交重新受理调查，旧推理中已过期的工具调用仍会被拒绝。见[补派规则](HARNESS.md#自动恢复遗漏的调查)。
 
 ### 委派前请求观察
 
@@ -161,13 +170,16 @@ flowchart TD
     R -.->|调用归属和受理版本| J
     L -.->|前台回复状态| J
     J --> P("记录建议动作与原因")
+    P -->|开启 resume 且建议补派| B("B.3.2 管理器复核目标、轮次与任务冲突")
+    B -->|通过| H("受理并启动 Harness")
+    B -->|不通过| S("记录放弃原因")
     O --> E("结束、失效或到期后清理")
     classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
     classDef observe fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class O,W,A,V,J,P observe
 ```
 
-例如第一轮正在查提交列表，第二轮插问时间。列表晚到时仍记在第一轮，时间回答结束只清理第二轮。B.2 独立模型建议继续时，B.3.1 再核对列表与前台的实际受理情况。目标唯一且漏派则记录 `RESUME`，已经正确受理则记 `KEEP`。前台不等待协调器，建议只写日志。见[观察规则](HARNESS.md#委派前请求观察)和[日志读法](README.md#委派前请求观察)。
+例如第一轮正在查提交列表，第二轮插问时间。列表晚到时仍记在第一轮，时间回答结束只清理第二轮。B.2 独立模型建议继续时，B.3.1 再核对列表与前台的实际受理情况。目标唯一且漏派则记录 `RESUME`，已经正确受理则记 `KEEP`。前台不等待协调器。默认仅记录建议，开启 `resume` 后只有 `RESUME` 进入受理前复核。见[观察规则](HARNESS.md#委派前请求观察)和[日志读法](README.md#委派前请求观察)。
 
 ## 开口、打断和判停
 
@@ -327,7 +339,7 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 默认只启用 GitHub 调查所需的三种后台工具。Brave 仍用于前台搜索。离线测试通过本地时间 MCP 验证无 GitHub 的注册路径。
 
-阶段 2.3.B.3.1 已接入[委派协调观察](HARNESS.md#委派协调观察)，下一步验证受控执行。阶段 3 计划接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
+阶段 2.3.B.3.2 已支持[自动恢复遗漏的调查](HARNESS.md#自动恢复遗漏的调查)，默认仍为观察模式。阶段 3 计划接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
 
 跨来源证据结构和预算尚未确定。详见 [目标架构](HARNESS.md#3-规划中的职责划分) 与 [实施计划](PROGRESS.md#通用化实施计划)。
 
@@ -369,7 +381,7 @@ flowchart TD
 | 文件 | 职责 |
 | --- | --- |
 | [volcengine-cascade.py](../../examples/voice/volcengine-cascade.py) | 服务组装、话轮策略、MCP 注册、时序事件上报。 |
-| [volcengine_delegation_coordinator.py](../../examples/voice/volcengine_delegation_coordinator.py) | 汇合语义仲裁、前台处理和候选证据，记录模拟决策与冲突。 |
+| [volcengine_delegation_coordinator.py](../../examples/voice/volcengine_delegation_coordinator.py) | 汇合语义仲裁、前台处理和候选证据，按模式记录建议或提交恢复请求。 |
 | [volcengine_intent_arbitration.py](../../examples/voice/volcengine_intent_arbitration.py) | 独立请求、结构化分类、结果校验、超时和过期丢弃。 |
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付。 |

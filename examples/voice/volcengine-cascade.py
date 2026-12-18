@@ -485,6 +485,10 @@ async def run_bot(
             )
             if tracker.coordinator:
                 observer.on_result = tracker.coordinator.arbitration
+                if tracker.coordinator.mode == "resume":
+                    tracker.coordinator.on_resume = lambda window, target: investigation.resume(
+                        worker, window, target
+                    )
     try:
         await runner.run()
     finally:

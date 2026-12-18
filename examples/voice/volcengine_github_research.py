@@ -503,6 +503,36 @@ class GitHubTargets(TargetContext):
             hint += "之前的目标仍待澄清，插问正常回答。"
         return hint
 
+    def resume_request(self, original, incoming, target, *, choices, selected):
+        """Bind the original investigation to one verified commit without consuming the aside."""
+        if not re.search(r"分析|调查|核实|核对|深入|研究|解读", original):
+            return None
+        if re.search(
+            r"不用|不必|无需|取消|算了|先别|别再|改查|换成|改成|改为|停止|换仓库|切换仓库"
+            r"|(?:不要?|别|不再)(?:再|继续|去)?(?:查|调查|分析|看|汇报|研究|核实|核对|解读)",
+            original + " " + incoming,
+        ):
+            return None
+        if (
+            _INDEX.search(incoming)
+            or _SHA.search(incoming)
+            or _ALL.search(incoming)
+            or _references_other_repository(incoming, target.source)
+        ):
+            return None
+        if not re.fullmatch("[a-f0-9]{40}", target.key):
+            return None
+        if coordination_target(original, choices, selected=selected) != target:
+            return None
+        if (
+            self.candidates
+            and coordination_target(original, self.candidates, selected=selected) != target
+        ):
+            return None
+        return (
+            f"限定仓库 {target.source}，目标提交 {target.key}。只调查该提交。原始要求：{original}"
+        )
+
     def accepted(self):
         if self._expected:
             self.selected = self._expected[0] if len(self._expected) == 1 else None

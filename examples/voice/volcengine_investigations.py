@@ -11,6 +11,7 @@ from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
+from time import monotonic
 from uuid import uuid4
 
 from loguru import logger
@@ -51,11 +52,15 @@ from pipecat.workers.llm.backend_llm_worker import BackendToolCall
 
 if __package__:
     from . import volcengine_investigation_harness as investigation_harness
+    from .volcengine_delegation_coordinator import DecisionWindow
     from .volcengine_request_tracker import RequestTracker
+    from .volcengine_target_context import Candidate
     from .volcengine_task_definition import delegation_tool
 else:
     import volcengine_investigation_harness as investigation_harness
+    from volcengine_delegation_coordinator import DecisionWindow
     from volcengine_request_tracker import RequestTracker
+    from volcengine_target_context import Candidate
     from volcengine_task_definition import delegation_tool
 
 INVESTIGATION_REPORT_TEXT_TYPE = "investigation-report"
@@ -92,6 +97,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._is_current = is_current
         self._queue_speech = queue_speech
         self._pending_result: InvestigationResultFrame | None = None
+        self.delivered_version: int | None = None
         self.targets = {}
         self.tracker: RequestTracker | None = None
         self.inference_origin = ContextVar("investigation_origin", default=None)
@@ -339,6 +345,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
             await self._queue_speech(InvestigationSpeechUpdate(report))
 
     def _log_delivery(self, frame: InvestigationResultFrame, mode: str):
+        self.delivered_version = frame.version
         logger.info("investigation version={} event=result_delivered mode={}", frame.version, mode)
         investigation_harness.log_benchmark_event(frame.task_id, "delivered", mode=mode)
 
@@ -523,6 +530,7 @@ class Investigation:
     task_type: str = ""
     task_id: str = ""
     origin_turn: int | None = None
+    resumed_from: int | None = None
 
 
 class InvestigationManager:
@@ -671,6 +679,17 @@ class InvestigationManager:
                 {"status": "invalid_task_type", "available": list(self._harnesses)}
             )
             return
+        # A late inference from this aside cannot replace its own recovery.
+        if (
+            self._current
+            and self._current.resumed_from is not None
+            and self._current.origin_turn == self._aggregator.current_turn
+        ):
+            await params.result_callback(
+                {"status": "investigation_in_progress"},
+                properties=FunctionCallResultProperties(run_llm=False),
+            )
+            return
         target = self.targets.get(task_type)
         if target:
             request, refusal = target.validate(params.arguments)
@@ -687,35 +706,12 @@ class InvestigationManager:
                 await params.result_callback({"status": "investigation_in_progress"})
                 return
 
-        if target:
-            target.accepted()
-        self.invalidate(operation)
-        self._version += 1
-        investigation = self._current = Investigation(
-            self._version,
-            task_type=task_type,
-            task_id=uuid4().hex,
-            origin_turn=self._aggregator.current_turn,
-        )
-        if self._tracker:
-            if self._tracker.coordinator:
-                self._tracker.coordinator.accepted(
-                    investigation.origin_turn,
-                    task_type,
-                    request,
-                    params.arguments.get("target_ids", []),
-                    investigation.version,
-                )
-            self._tracker.reset("accepted")
-        investigation_harness.log_benchmark_event(
-            investigation.task_id, "accepted", version=investigation.version, task_type=task_type
-        )
-        investigation.task = self._frontend.create_task(
-            self._run(params.pipeline_worker, investigation, request),
-            f"investigation-{investigation.version}",
-        )
-        logger.info(
-            "investigation version={} event=accepted operation={}", self._version, operation
+        investigation = self._accept(
+            params.pipeline_worker,
+            task_type,
+            request,
+            operation,
+            ids=params.arguments.get("target_ids", []),
         )
         result = {"status": "delegated", "version": investigation.version}
         if self._aggregator.can_reuse_confirmation(params.tool_call_id):
@@ -727,6 +723,113 @@ class InvestigationManager:
             )
         else:
             await params.result_callback(result)
+
+    def resume(self, parent: PipelineWorker, window: DecisionWindow, candidate: Candidate) -> str:
+        """Recheck eligibility and admit at most one missed request without a synthetic tool call."""
+        tracker = self._tracker
+        intent = window.intent
+        if not tracker or not tracker.coordinator or tracker.coordinator.mode != "resume":
+            return "disabled"
+        if (
+            not tracker.can_resume(window)
+            or window.decision != "CONTINUE"
+            or window.frontend != "answered"
+            or window.accepted
+            or window.lookup_cancelled
+            or window.queries
+            or window.running
+            or intent.resume_blocked
+            or intent.revision != 1
+            or intent.resumed_version is not None
+            or intent.proposed
+            or monotonic() >= window.deadline
+            or self._aggregator.current_turn != window.turn
+            or self._aggregator.transcript_turn != window.turn
+            or self._aggregator._input_open
+        ):
+            return "stale"
+        current = self._current
+        if current and (
+            not current.task
+            or not current.task.done()
+            or current.version != self._aggregator.delivered_version
+        ):
+            return "occupied"
+        task_type = tracker.coordinator.task_type
+        target = self.targets.get(task_type)
+        if not target or task_type not in self._harnesses or target.pending or target.dismissed:
+            return "unavailable"
+        request = target.resume_request(
+            intent.text,
+            window.incoming,
+            candidate,
+            choices=intent.lookup if intent.lookup_id else intent.presented,
+            selected=intent.selected,
+        )
+        if not request:
+            return "unverified"
+        investigation = self._accept(parent, task_type, request, "resume", recovery=window)
+        intent.resumed_version = investigation.version
+        return "accepted"
+
+    def _accept(
+        self,
+        parent: PipelineWorker,
+        task_type: str,
+        request: str,
+        operation: str,
+        *,
+        ids=(),
+        recovery: DecisionWindow | None = None,
+    ) -> Investigation:
+        """Commit the version and schedule the worker in the same event-loop turn as validation."""
+        investigation = Investigation(
+            self._version + 1,
+            task_type=task_type,
+            task_id=uuid4().hex,
+            origin_turn=self._aggregator.current_turn,
+            resumed_from=recovery.intent.turn if recovery else None,
+        )
+        # Scheduling may fail during shutdown. Keep the prior task and version intact on failure.
+        work = self._run(parent, investigation, request)
+        try:
+            investigation.task = self._frontend.create_task(
+                work, f"investigation-{investigation.version}"
+            )
+        except Exception:
+            work.close()
+            raise
+        if not recovery and (target := self.targets.get(task_type)):
+            target.accepted()
+        self.invalidate(operation)
+        self._current = investigation
+        self._version = investigation.version
+        if self._tracker:
+            if not recovery and self._tracker.coordinator:
+                self._tracker.coordinator.accepted(
+                    investigation.origin_turn, task_type, request, ids, investigation.version
+                )
+            self._tracker.reset("resumed" if recovery else "accepted")
+        investigation_harness.log_benchmark_event(
+            investigation.task_id,
+            "accepted",
+            version=investigation.version,
+            task_type=task_type,
+            **(
+                {
+                    "intent_id": recovery.intent.id,
+                    "origin_turn": recovery.intent.turn,
+                    "turn": recovery.turn,
+                    "operation": "resume",
+                }
+                if recovery
+                else {}
+            ),
+        )
+        logger.info(
+            "investigation version={} event=accepted operation={}", self._version, operation
+        )
+        return investigation
 
     async def _run(self, parent: PipelineWorker, investigation: Investigation, request: str):
         version = investigation.version

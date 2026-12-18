@@ -4,12 +4,13 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Observe pre-delegation decisions without access to the worker or the speech pipeline."""
+"""Join pre-delegation evidence and optionally submit a verified recovery for admission."""
 
 import asyncio
 import math
 import os
 from collections import Counter
+from collections.abc import Callable
 from dataclasses import dataclass, field
 from time import monotonic
 
@@ -23,7 +24,7 @@ else:
 
 @dataclass
 class Intent:
-    """Per-request simulation state. Coordinates come from the original turn only."""
+    """Per-request coordination state. Coordinates come from the original turn only."""
 
     id: str
     turn: int
@@ -35,6 +36,8 @@ class Intent:
     lookup_id: str | None = field(default=None, repr=False)
     lookup_returned: bool = False
     proposed: str | None = None
+    resume_blocked: bool = False
+    resumed_version: int | None = None
     target: Candidate | None = field(default=None, repr=False)
     additions: tuple[str, ...] = field(default=(), repr=False)
 
@@ -83,9 +86,13 @@ class DecisionWindow:
 
 
 class DelegationCoordinator:
-    """Join one window's independent observations. Only logs and counters leave this object."""
+    """Coordinate a single interruption. Only RESUME can reach the session's admission callback."""
 
-    def __init__(self, session, task_type, lookup_tool, parse_choices, resolve, timeout=10):
+    def __init__(
+        self, session, task_type, lookup_tool, parse_choices, resolve, timeout=10, *, mode="observe"
+    ):
+        self.mode = mode
+        self.on_resume: Callable[[DecisionWindow, Candidate], str] | None = None
         self.session = session
         self.task_type = task_type
         self.lookup_tool = lookup_tool
@@ -99,7 +106,7 @@ class DelegationCoordinator:
     @classmethod
     def from_env(cls, *args):
         mode = os.getenv("VOLCENGINE_DELEGATION_COORDINATOR_MODE", "observe").strip().lower()
-        if mode != "observe":
+        if mode not in ("observe", "resume"):
             if mode != "off":
                 logger.warning("delegation_coordinator event=unsupported_mode fallback=off")
             return None
@@ -110,7 +117,7 @@ class DelegationCoordinator:
         except ValueError:
             logger.warning("delegation_coordinator event=invalid_timeout fallback_secs=10")
             timeout = 10
-        return cls(*args, timeout=timeout)
+        return cls(*args, timeout=timeout, mode=mode)
 
     def open(self, previous, turn, text, remaining):
         self.invalidate("new_turn")
@@ -271,6 +278,8 @@ class DelegationCoordinator:
             return Plan("KEEP", "already_accepted", target)
         if decision == "AUGMENT" and w.incoming not in original.additions:
             return Plan("UPDATE", "supplement", target)
+        if original.resumed_version is not None:
+            return Plan("KEEP", "already_resumed", target)
         if original.target == target:
             return Plan("KEEP", "already_planned", target)
         if decision == "REPLACE":
@@ -302,11 +311,47 @@ class DelegationCoordinator:
             intent.revision += 1
             if w.decision == "AUGMENT":
                 intent.additions += (w.incoming,)
-        if plan.action in ("UPDATE", "REPLACE", "RESUME", "CANCEL"):
+        # A later aside cannot authorize an unresolved cancellation or change of goal.
+        if self.mode == "resume" and plan.action != "RESUME":
+            intent.resume_blocked = True
+        if plan.action in ("UPDATE", "REPLACE", "CANCEL") or (
+            plan.action == "RESUME" and self.mode == "observe"
+        ):
             intent.proposed = plan.action
             intent.target = plan.target
         self.last_plan = plan
         self._log(w, plan)
+        if self.mode == "resume" and plan.action == "RESUME":
+            self._resume(w, plan.target)
+
+    def _resume(self, w: DecisionWindow, target: Candidate):
+        intent = w.intent
+        if intent.resume_blocked or intent.revision != 1 or intent.resumed_version is not None:
+            outcome = "stale_intent"
+        elif not self.on_resume:
+            outcome = "unavailable"
+        else:
+            try:
+                outcome = self.on_resume(w, target)
+            except Exception as exc:
+                logger.warning(
+                    "delegation_coordinator event=resume_error type={}", type(exc).__name__
+                )
+                outcome = "failed"
+        if outcome in ("unverified", "stale", "occupied", "unavailable"):
+            intent.resume_blocked = True
+        self.counts["resume_" + outcome] += 1
+        logger.info(
+            "delegation_coordinator session={} mode=resume event=resume intent_id={} "
+            "origin_turn={} turn={} outcome={} version={} elapsed_ms={}",
+            self.session,
+            intent.id,
+            intent.turn,
+            w.turn,
+            outcome,
+            intent.resumed_version or "-",
+            round((monotonic() - w.started) * 1000),
+        )
 
     def _log(self, w, plan):
         self.counts[plan.action] += 1
@@ -317,10 +362,11 @@ class DelegationCoordinator:
         if plan.action == "KEEP" and plan.reason in ("already_planned", "already_accepted"):
             self.counts["duplicate_avoided"] += 1
         logger.info(
-            "delegation_coordinator session={} mode=observe intent_id={} revision={} origin_turn={} turn={} "
+            "delegation_coordinator session={} mode={} intent_id={} revision={} origin_turn={} turn={} "
             "arbitration={} frontend={} version={} action={} reason={} target_verified={} "
             "stop_tool={} suppress_delivery={} conflict={} elapsed_ms={}",
             self.session,
+            self.mode,
             w.intent.id,
             w.intent.revision,
             w.intent.turn,
@@ -340,6 +386,7 @@ class DelegationCoordinator:
     def close(self):
         self.invalidate("disconnected")
         self.last_plan = None
+        self.on_resume = None
         logger.info(
             "delegation_coordinator session={} event=summary counts={}",
             self.session,

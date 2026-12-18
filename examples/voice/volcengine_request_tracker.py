@@ -18,9 +18,9 @@ from uuid import uuid4
 from loguru import logger
 
 if __package__:
-    from .volcengine_delegation_coordinator import DelegationCoordinator, Intent
+    from .volcengine_delegation_coordinator import DecisionWindow, DelegationCoordinator, Intent
 else:
-    from volcengine_delegation_coordinator import DelegationCoordinator, Intent
+    from volcengine_delegation_coordinator import DecisionWindow, DelegationCoordinator, Intent
 
 
 @dataclass
@@ -100,7 +100,11 @@ class RequestTracker:
             self.pending = None
             # An accepted or superseding foreground call is evidence for the
             # independent window. Its arbitration can still reveal a conflict.
-            if self.observer and not (self.coordinator and self.coordinator.window):
+            if (
+                reason != "resumed"
+                and self.observer
+                and not (self.coordinator and self.coordinator.window)
+            ):
                 self.observer.invalidate()
 
     def _expire(self):
@@ -195,6 +199,8 @@ class RequestTracker:
                 and call.arguments.get("operation") in ("start", "replace")
             )
             if self.is_cancel_tool(name):
+                if self.pending and self.pending.intent:
+                    self.pending.intent.resume_blocked = True
                 self._event("cancel_requested", req, name, len(req.calls) + 1)
             elif delegate or name in self.tools:
                 self._promote(req, "delegating" if delegate else "querying")
@@ -208,8 +214,10 @@ class RequestTracker:
 
     def result(self, key, outcome, *, receipt=None, arguments=None, followup=True):
         """Correlate by call ID, even when a different turn owns the foreground."""
+        owner = next((r for r in (self.pending, self.current) if r and key in r.active), None)
+        if owner:
+            self._record_result(owner, key, outcome, receipt)
         if self.coordinator:
-            owner = next((r for r in (self.pending, self.current) if r and key in r.active), None)
             self.coordinator.result(
                 key,
                 outcome,
@@ -219,35 +227,44 @@ class RequestTracker:
                 receipt=receipt,
                 followup=followup,
             )
-        for req in (self.pending, self.current):
-            if req and key in req.active:
-                req.active.remove(key)
-                name = req.calls[key]
-                call = tuple(req.calls).index(key) + 1
-                self._event(outcome, req, name, call)
-                if self.is_cancel_tool(name):
-                    if outcome != "tool_returned" or not isinstance(receipt, Mapping):
-                        status = "cancel_error"
-                    elif receipt.get("cancelled"):
-                        status = "cancel_succeeded"
-                    elif receipt.get("running"):
-                        status = "cancel_ambiguous"
-                    elif (
-                        receipt.get("reason")
-                        == f"no {name.removeprefix('cancel_')} call is running"
-                    ):
-                        status = "cancel_not_running"
-                    else:
-                        status = "cancel_unconfirmed"
-                    self._event(status, req, name, call)
-                elif name != "other" and req.stage != "clarification":
-                    if outcome == "tool_returned":
-                        req.stage = "returned"
-                    elif req.stage != "returned" and not any(
-                        req.calls[k] in self.tools or req.calls[k] == "delegate" for k in req.active
-                    ):
-                        self._drop(req, "failed")
-                return
+
+    def _record_result(self, req, key, outcome, receipt):
+        req.active.remove(key)
+        name = req.calls[key]
+        call = tuple(req.calls).index(key) + 1
+        self._event(outcome, req, name, call)
+        if self.is_cancel_tool(name):
+            if outcome != "tool_returned" or not isinstance(receipt, Mapping):
+                status = "cancel_error"
+            elif receipt.get("cancelled"):
+                status = "cancel_succeeded"
+            elif receipt.get("running"):
+                status = "cancel_ambiguous"
+            elif receipt.get("reason") == f"no {name.removeprefix('cancel_')} call is running":
+                status = "cancel_not_running"
+            else:
+                status = "cancel_unconfirmed"
+            self._event(status, req, name, call)
+        elif name != "other" and req.stage != "clarification":
+            if outcome == "tool_returned":
+                req.stage = "returned"
+            elif req.stage != "returned" and not any(
+                req.calls[k] in self.tools or req.calls[k] == "delegate" for k in req.active
+            ):
+                self._drop(req, "failed")
+
+    def can_resume(self, window: DecisionWindow) -> bool:
+        """Only the live, settled original candidate can authorize an admission."""
+        req = self.pending
+        return bool(
+            not self._closed
+            and self.turn == window.turn
+            and req
+            and req.intent is window.intent
+            and not req.active
+            and req.stage != "clarification"
+            and self.clock() - req.started < self.ttl
+        )
 
     def answered(self, turn):
         req = self.current
@@ -268,7 +285,7 @@ class RequestTracker:
             self.coordinator.cancelled(self.turn)
         if self.pending is not self.current:
             self._drop(self.pending, "retired" if reason == "accepted" else reason)
-        self._drop(self.current, reason)
+        self._drop(self.current, "answered" if reason == "resumed" else reason)
         if self._closed:
             logger.info(
                 "request_tracker session={} event=summary counts={}",

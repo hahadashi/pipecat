@@ -131,16 +131,23 @@ rg 'voice_studio_mcp|voice_timing|investigation version=|investigation_benchmark
 
 ### 委派协调观察配置
 
-B.3.1 需要请求跟踪和独立仲裁同时开启，且已注册的后台任务只有 GitHub 调查。复用同一次仲裁，不新增模型调用。前台先受理时允许这次仲裁返回以核对差异。修改配置后重启服务。
+B.3.2 需要请求跟踪和独立仲裁同时开启，且已注册的后台任务只有 GitHub 调查。判断是否补派复用同一次仲裁。补派成功会发生正常的后台模型调用和只读 MCP 查询。前台先受理时允许这次仲裁返回以核对差异。修改配置后重启服务。
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `VOLCENGINE_DELEGATION_COORDINATOR_MODE` | `observe` | 仅记录建议。设为 `off` 保留 B.2，其他未知值也关闭协调 |
+| `VOLCENGINE_DELEGATION_COORDINATOR_MODE` | `observe` | `observe` 仅记录建议，`resume` 只允许补派符合条件的 GitHub 单提交调查，`off` 或未知值关闭协调，保留 B.2 |
 | `VOLCENGINE_COORDINATION_TIMEOUT_SECS` | 10 | 有限正数，非法值回退至 10 秒，窗口不超过原候选剩余有效期 |
 
 在 `delegation_coordinator` 中按同一会话、`origin_turn` 和 `turn` 对齐仲裁与前台。用 `intent_id` 关联连续插话，`revision` 是模拟修订号，`version` 是当前窗口观察到的实际受理版本。用 `action`、`reason`、`target_verified` 和 `conflict` 判断依据。取消时分别查看 `stop_tool` 和 `suppress_delivery`。这些字段仅表示建议。
 
 `elapsed_ms` 从新一轮提交并打开窗口起算。汇总中的 `opened` 是窗口数，`WAIT` 按等待原因变化计数。查看漏派时筛选 `action=RESUME reason=missing_delegation`，实际受理仍以调查管理器日志为准。见[协调决策表](HARNESS.md#委派协调观察)。
+
+如需体验自动恢复，在 `.env` 中设置 `VOLCENGINE_DELEGATION_COORDINATOR_MODE=resume` 并重启。默认观察模式可用于同一句话的对照。为方便按同一意图排查，依次查看以下事件。
+
+1. `action=RESUME` 表示建议补派。若是 `KEEP / already_accepted`，前台已经受理，协调器无需启动任务。
+2. `event=resume outcome=accepted` 表示恢复成功。按同一 `intent_id` 查找 `investigation_benchmark` 的 `accepted` 事件，取得实际 `task_id` 和版本。补派直接进入管理器，前端不会多出一条模拟的 `delegate` 调用。
+3. `stale` 或 `stale_intent` 表示轮次或候选失效，`occupied` 表示已有调查执行中或尚未交付，`unverified` 表示证据不足或有冲突，`unavailable` 表示入口不可用或仍待澄清，`failed` 表示启动异常。以上均不算成功受理。
+4. 按任务 ID 查看 `tool_called`、`ready` 和 `delivered`。客户端是否开始和结束播放还需单独检查。详见[补派条件](HARNESS.md#自动恢复遗漏的调查)。
 
 ## 采集后台调查基线
 
