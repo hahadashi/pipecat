@@ -363,6 +363,10 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 首帧前保留的是已受理调查的结果。[自动补派](HARNESS.md#自动恢复遗漏的调查)仅处理尚未受理的请求，开关独立。
 
+### 录音回放的判定边界
+
+[自动录音回放](README.md#自动录音回放)位于通话链路之外。独立客户端持续发送麦克风音频，观察服务日志决定何时送入第二段录音。它以同机时间对齐 ASR 开口、服务端事件、RTVI 工具通知和接收音频。每通使用独立服务实例，按调查 ID 区分任务，按版本核对失效，按播放尝试编号核对放行、首帧和播完。连接关闭后的清理事件不参与判定。单独记录触发与实际开口的时差，使错过插话窗口的样本可以与交付错误分开排查。
+
 ## Harness 通用化方向
 
 **已实现。** 按来源绑定已发现的处理函数，工具齐全的任务独立注册。前台看到一个带类型的 `delegate`，每种类型对应一个 Harness，每次运行创建单独的 Worker、证据策略与缓存。切换目标前先验证类型和请求，校验失败时原任务继续。
@@ -433,4 +437,6 @@ flowchart TD
 | [llm_response_universal.py](../../src/pipecat/processors/aggregators/llm_response_universal.py) | 原生用户与助手聚合器、工具结果和推理触发。 |
 | [user_turn_controller.py](../../src/pipecat/turns/user_turn_controller.py) | 话轮状态和判停兜底条件。 |
 | [backend_llm_worker.py](../../src/pipecat/workers/llm/backend_llm_worker.py) | Pipecat 后台会话与 Worker 事件。 |
+| [回放入口](../../scripts/volcengine_replay/__main__.py) · [场景](../../scripts/volcengine_replay/__init__.py) | 选择录音、隔离服务进程、保存报告和离线复核。 |
+| [回放客户端](../../scripts/volcengine_replay/client.py) · [判定规则](../../scripts/volcengine_replay/checks.py) | 发送音频、触发插话、对齐事件并按场景判定。 |
 | [volcengine-investigation-benchmark.py](../../scripts/volcengine-investigation-benchmark.py) | 固定问题、事件对齐和指标汇总。 |

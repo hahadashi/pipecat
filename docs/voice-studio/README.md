@@ -6,6 +6,7 @@
 | --- | --- |
 | 第一次体验语音助手 | [Voice Studio 二次开发体验指南](../../Voice%20Studio%20二次开发体验指南.md) · 安装配置、启动、推荐对白与后台调查 |
 | 在本机通话、定位延迟、采集对照数据 | [本地运行](#本地运行) · [指标与排查](#指标与排查) · [采集后台调查基线](#采集后台调查基线) |
+| 用录音测试插话时机、复核交付结果 | [自动录音回放](#自动录音回放) |
 | 开始开发或交接任务 | [AGENTS.md](AGENTS.md) · 开发约束、回归命令、提交前检查 |
 | 区分直接回答、同步工具、异步工具和后台委派 | [四条执行路径](DESIGN.md#前台决策与任务执行架构) · [委派请求有效性校验](DESIGN.md#委派请求有效性校验) |
 | 理解一次打断或委派如何执行 | [DESIGN.md](DESIGN.md) · 管道、上下文、交付时序和代码入口 |
@@ -163,6 +164,58 @@ B.3.2 需要请求跟踪和独立仲裁同时开启，且已注册的后台任�
 2. `event=resume outcome=accepted` 表示恢复成功。按同一 `intent_id` 查找 `investigation_benchmark` 的 `accepted` 事件，取得实际 `task_id` 和版本。补派直接进入管理器，前端不会多出一条模拟的 `delegate` 调用。
 3. `stale` 或 `stale_intent` 表示轮次或候选失效，`occupied` 表示已有调查执行中或尚未交付，`unverified` 表示证据不足或有冲突，`unavailable` 表示入口不可用或仍待澄清，`failed` 表示启动异常。以上均不算成功受理。
 4. 按任务 ID 查看 `tool_called`、`ready`、`released`、`deferred` 和 `delivered`。流式首句可能先于 `ready` 放行。客户端是否开始和结束播放还需单独检查。详见[补派条件](HARNESS.md#自动恢复遗漏的调查)。
+
+## 自动录音回放
+
+[回放工具](../../scripts/volcengine_replay)用本地 WAV 模拟麦克风。每通电话在 `127.0.0.1` 的临时端口启动独立工作台，等欢迎语结束后送入录音，结束时关闭该实例。可以保留日常工作台和原来的 `.env`。
+
+从仓库根目录运行。先按[本地运行](#本地运行)安装依赖，用 `--check` 校验所选录音。`--list`、`--check` 和 `--analyze` 均可离线使用。**移除 `--check` 后将把语音发送到云端，调用语音、方舟和 GitHub MCP，可能产生费用。** 需配置 `VOLCENGINE_VOICE_API_KEY`、`VOLCENGINE_TTS_SPEAKER`、`ARK_API_KEY`、`GITHUB_PERSONAL_ACCESS_TOKEN`。终端变量优先于同名的 `.env` 配置。
+
+```sh
+clips="$HOME/Workspace/datas/voice_agent"
+.venv/bin/python -m scripts.volcengine_replay --list
+.venv/bin/python -m scripts.volcengine_replay --recordings "$clips" --case before-frame cancel --check
+.venv/bin/python -m scripts.volcengine_replay --recordings "$clips" --case before-frame cancel
+```
+
+Windows PowerShell 使用项目虚拟环境，按实际位置替换录音目录。
+
+```powershell
+.\.venv\Scripts\python.exe -m scripts.volcengine_replay --recordings 'D:\voice_agent' --case before-frame --check
+```
+
+### 录音和场景
+
+每段使用单声道、16 kHz、16 位 PCM WAV，文件名以两位编号加下划线开头，如 `01_调查请求.wav`。每个所需编号只能有一个文件。首尾各留约 100 ms 以内的静音即可。客户端每 20 ms 发送一帧，空档自动补静音。01 建议录“帮我深入分析一下最近第二笔提交”，02 录“上海现在几点了”。其他片段各录一条独立请求。
+
+| 场景 | 录音和第二段触发时机 | 如何判定 |
+| --- | --- | --- |
+| `normal` | 01 | 一次调查，有补丁证据、合成结束、音轨首帧、客户端音频和播完事件。 |
+| `before-release` | 01 + 02，调查受理后 | 区域一，插问先答，汇报随后完整播放。 |
+| `before-frame` | 01 + 02，汇报放行后 | 区域二，撤销首次播放，答完后同一任务重新放行，仅交付一次。 |
+| `after-frame` | 01 + 02，汇报首帧送出后 | 区域三，已开播的汇报被打断，回答时间，观察期内不续播。 |
+| `cancel` | 01 + 05「不用查了」，放行后 | 首帧前旧版本失效，丢弃结果，有前台答复，旧汇报零交付。 |
+| `replace` | 01 + 04「改查第一笔」，放行后 | 首帧前旧版本失效，新任务独立受理并汇报。若进入目标澄清，单独标记 `clarification_required`。 |
+| `list` | 06「列出最近两笔提交」 | 前台调用 `list_commits` 并播放答复，无后台调查。 |
+| `cough` | 01 + 07 咳嗽，放行后 | 观察是否开口、是否形成定稿。 |
+| `supplement` | 01 + 03「重点看看性能风险」，前台开始查列表时 | 观察委派前的补充要求，人工复核最终结论是否采纳。 |
+
+插话按[云端实际检测到开口时的区域](#判定调查汇报的插话时机)归类。举例来说，已经发出 02 录音，云端检测到开口前调查首帧却已送出，这次 `before-frame` 会记为 `miss`。等不到触发事件就不播放第二段。用 `--delay-ms` 调整触发后的等待时间（默认 40 ms），`--trigger-timeout` 限制等待触发事件的时间（90 秒），`--timeout` 限制最后一段录音结束后的观察时间（300 秒）。达到通过条件后再观察 `--settle` 秒（默认 4 秒），检查是否有重复交付。
+
+`--repeat 3` 将所选场景按顺序重复三轮。回放子进程启用后台调查、请求跟踪和语义仲裁观察，协调器默认为 `--mode resume`，可用 `--mode observe` 对照。多次运行时，模型选择、最新提交、网络时延都可能变化。
+
+### 读取报告
+
+命令打印本地批次目录 `log/voice-replay/<批次>`。`summary.jsonl` 每通一行。每通子目录中 `run.json` 记录运行参数、代码版本、录音指纹和 RTP 统计，`events.jsonl` 记录判定事件，`server.log` 保留原始日志。只有指定 `--save-audio` 时才写入客户端解码的 `reply.wav`。日志可能包含对话和工具返回值，请保留在 Git 忽略的 `log/` 下，输入录音放在仓库外。
+
+```sh
+# 将路径替换为命令打印的批次目录，也可以指定其中一通的子目录
+.venv/bin/python -m scripts.volcengine_replay --analyze "log/voice-replay/<批次>"
+```
+
+离线复核只读取运行信息和事件，按当前规则重新计算，不覆盖原报告。`pass` 表示满足该场景的交付条件，`fail` 表示发生明确违例，`miss` 表示未命中时机，`incomplete` 表示证据不足、需要澄清或观察提前结束。`observed` 仅记录现象，`error` 表示运行异常并停止后续通话。只有整批均为 `pass` 才返回退出码 0，观察类场景应单独运行。
+
+`trigger_to_open_ms` 从触发事件计到 ASR 开口，`reply_stop_to_report_ms` 从插问答复结束计到汇报首帧，`release_to_first_frame_ms` 从目标任务首次放行计到交付，可能包含插话等待。`report_ms` 从汇报首帧计到播完。客户端音频活动只能佐证收到非静音信号，无法证明扬声器听感、转写语义、提交目标和结论内容正确。
 
 ## 采集后台调查基线
 
