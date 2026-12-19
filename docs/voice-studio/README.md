@@ -42,7 +42,7 @@
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
-| `VOLCENGINE_WEB_EVIDENCE_MODE` | 默认 `observe`，额外记录可用的来源和时间等字段。`off` 仅保留基础统计。两种模式下模型都只看到原有工具结果格式。 |
+| `VOLCENGINE_WEB_EVIDENCE_MODE` | 默认 `observe`，按每条搜索结果记录[来源类型和日期线索](HARNESS.md#来源与日期观察)。`off` 仅保留基础统计。两种模式下模型都只看到原有工具结果格式。 |
 | `VOLCENGINE_BACKGROUND_DEMO` | 默认关闭。设为 `1` 后可以单独测试原生异步工具。 |
 | `VOLCENGINE_STREAM_INVESTIGATION_REPORT` | 默认 `1`，允许有证据支撑的 GitHub 调查首句提前送 TTS。设为 `0` 等待完整稿。网页调查始终等待完整稿。 |
 
@@ -131,7 +131,7 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 
 ### 网页证据统计
 
-阶段 3.2.1 随后台网页调查自动统计，无需额外配置。搜索日志中的 `web_evidence_summary`，按 `task_id` 与 `accepted`、`ready`、`invalidated` 对齐。每次后台网页调查退出时记录一次，包含主动取消和失败的任务。普通前台搜索和 GitHub 任务不会生成此事件。它独立于 `VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE` 的预算设置。
+后台网页调查自动记录基础统计。`VOLCENGINE_WEB_EVIDENCE_MODE=observe` 时，有合格摘要就会附加元数据覆盖、来源和日期统计。搜索日志中的 `web_evidence_summary`，按 `task_id` 与 `accepted`、`ready`、`invalidated` 对齐。每次后台网页调查退出时记录一次，包含主动取消和失败的任务。普通前台搜索和 GitHub 任务不会生成此事件。它独立于 `VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE` 的预算设置。
 
 ```sh
 rg 'web_evidence_summary|web_snippets_received|mcp_call_started|tool_reused' log/pipecat-volc-timing.log
@@ -146,10 +146,16 @@ rg 'web_evidence_summary|web_snippets_received|mcp_call_started|tool_reused' log
 | `duplicate_content_count`、`content_duplicate_ratio` | 有效摘要总数减去不同指纹数，再除以有效摘要总数得到重复比例。没有摘要时比例记为 0。 |
 | `source_name_count`、`page_age_count`、`article_date_count` | 开启元数据观察且有合格结果时，统计各字段非空的结果条数。页面日期可能来自最后修改时间，未做时效性判定。 |
 | `extra_snippet_count` | 同一条件下记录补充摘要总段数，不计作独立页面，也不添加到后台模型上下文。 |
-| `processing_ms` | 本次任务内规范化、计算指纹和记录来源的累计毫秒数，不含联网、模型推理和播报。 |
+| `analyzed_count`、`source_type_counts`、`page_kind_counts` | 分析成功的记录条数、来源类型分布、页面类型分布。都按出现次数计算，包含重复结果。标签 `unknown` 表示未能分类。 |
+| `page_date_parsed_count`、`article_date_parsed_count` | 页面和文章各自成功解析为绝对日期的条数。 |
+| `date_missing_count`、`date_invalid_count` | 前者统计页面和文章两个字段都缺失的记录，后者统计至少一个字段无法解析的记录。 |
+| `date_comparable_count`、`date_disagreement_count` | 前者为两项绝对日期都可用的条数，后者是其中日历日不同的条数。相差一天也计入。 |
+| `date_future_count`、`relative_age_count` | 前者统计页面或文章日期晚于检索日的记录，后者统计显示时间 `age` 为已识别相对时长的记录。 |
+| `processing_ms`、`analysis_ms` | 前者为索引处理累计毫秒数，包含规范化、指纹、分析和记录。后者为其中逐条特征分析的耗时。均不含任务结束汇总、联网、模型推理及播报。 |
+| `analysis_errors`、`analysis_summary_error` | 逐条分析异常数。若特征汇总异常，另记 `analysis_summary_error=1`，仍保留基础统计。 |
 | `observation_errors` | 仅在索引记录异常时出现。此时统计可能不完整，原有搜索响应继续返回模型。 |
 
-`web_snippets_received` 来自 Worker 工具事件，命中缓存也可能出现，不能累加该事件推算真实搜索次数。汇总只包含统计量，原有调试日志仍可能含对话和搜索内容。数据例子见[基础统计](PROGRESS.md#网页证据观察验证)和[两种数据源对照](PROGRESS.md#网页搜索数据源切换验证)。
+`web_snippets_received` 来自 Worker 工具事件，命中缓存也可能出现，不能累加该事件推算真实搜索次数。汇总只包含统计量，原有调试日志仍可能含对话和搜索内容。数据例子见[基础统计](PROGRESS.md#网页证据观察验证)、[两种数据源对照](PROGRESS.md#网页搜索数据源切换验证)和[来源与日期回放](PROGRESS.md#网页来源与日期验证)。
 
 ### 判定调查汇报的插话时机
 

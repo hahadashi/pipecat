@@ -11,11 +11,14 @@ import html
 import re
 from dataclasses import dataclass, field
 from time import perf_counter_ns
+from typing import Any
 from urllib.parse import urlsplit
 
 if __package__:
+    from . import volcengine_web_analysis as analysis
     from .volcengine_search_provider import SearchMetadata, SearchResult
 else:
+    import volcengine_web_analysis as analysis
     from volcengine_search_provider import SearchMetadata, SearchResult
 
 # Keep business parameters, their order, escaped values and fragment-based routes intact.
@@ -54,6 +57,7 @@ class WebObservation:
     title: str
     description: str
     metadata: SearchMetadata | None = field(default=None, repr=False)
+    features: analysis.WebAnalysis | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -73,6 +77,23 @@ class WebEvidenceIndex:
     def __init__(self):
         self.entries: dict[tuple[str, str], WebEvidence] = {}
         self._processing_ns = 0
+        self._analysis_ns = 0
+        self._analysis_errors = 0
+
+    def _analyze(
+        self, snippet: SearchResult, retrieved_at: str | None
+    ) -> analysis.WebAnalysis | None:
+        if snippet.metadata is None:
+            return None
+        start = perf_counter_ns()
+        try:
+            return analysis.analyze(snippet.url, snippet.metadata, retrieved_at)
+        except Exception:
+            # Preserve the raw occurrence and continue with the rest of the batch.
+            self._analysis_errors += 1
+            return None
+        finally:
+            self._analysis_ns += perf_counter_ns() - start
 
     def record(
         self, query: str, retrieved_at: str | None, snippets: tuple[SearchResult, ...]
@@ -91,25 +112,41 @@ class WebEvidenceIndex:
                     content_hash=digest,
                 )
             self.entries[key].observations.append(
-                WebObservation(query, retrieved_at, **snippet.snippet(), metadata=snippet.metadata)
+                WebObservation(
+                    query,
+                    retrieved_at,
+                    **snippet.snippet(),
+                    metadata=snippet.metadata,
+                    features=self._analyze(snippet, retrieved_at),
+                )
             )
         self._processing_ns += perf_counter_ns() - start
 
-    def summary(self, search_count: int) -> dict[str, int | float]:
+    def summary(self, search_count: int) -> dict[str, Any]:
         """Return aggregate counts only. Domains do not imply independent sources."""
         entries = self.entries.values()
-        rows = sum(len(e.observations) for e in entries)
+        observations = [o for e in entries for o in e.observations]
+        rows = len(observations)
         contents = len({e.content_hash for e in entries})
         duplicates = rows - contents
-        metadata = [o.metadata for e in entries for o in e.observations if o.metadata is not None]
+        metadata = [o.metadata for o in observations if o.metadata is not None]
         coverage = {}
         if metadata:
             coverage = {
+                "analysis_ms": round(self._analysis_ns / 1_000_000, 3),
+                "analysis_errors": self._analysis_errors,
                 "page_age_count": sum(m.page_age is not None for m in metadata),
                 "article_date_count": sum(m.article_date is not None for m in metadata),
                 "source_name_count": sum(m.source_name is not None for m in metadata),
                 "extra_snippet_count": sum(len(m.extra_snippets) for m in metadata),
             }
+            try:
+                coverage.update(
+                    analysis.summarize([o.features for o in observations if o.features])
+                )
+            except Exception:
+                # Keep baseline counts even if the optional feature summary fails.
+                coverage["analysis_summary_error"] = 1
         return {
             **coverage,
             "search_count": search_count,

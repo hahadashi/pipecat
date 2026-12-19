@@ -28,6 +28,7 @@
 - 将证据检查覆盖到首句、完整稿和前台重述。用固定工具响应检查模型实际收到的内容，保留仅有回执的反例。运行 [Harness 验收用例](HARNESS.md#8-迁移与验证) 时注明哪些场景仍处于规划阶段。
 - 网页调查通过 [Brave 证据策略](../../examples/voice/volcengine_web_research.py) 只提取有效搜索摘要。只读 Worker 通过自己的 `InvestigationToolCache` 访问[选定的数据源](HARNESS.md#brave-数据源边界)。前台固定走 MCP。验证 Node.js 不可用时 API 的独立注册、超时、取消、重复调用和连接池释放。失败不自动切换数据源。
 - [网页证据索引](HARNESS.md#网页证据观察)只记录真实查询返回的合格摘要。Worker 回传、工具缓存和两个不同查询返回相同内容要分别测试。固定检索时间对照模型收到的完整内容、顺序和调用次数。新增元数据只留在单次调查的观察记录中，分别验证 `off` 和 `observe`。汇总日志不得包含原始 URL、检索词或摘要。
+- [来源与日期观察](HARNESS.md#来源与日期观察)按每次出现分析。统计标签使用固定集合，禁止直接输出供应商原始标签。修改规则时回归未知和相似域名、时区跨日、相对时间、日期缺失、重复结果与单条异常。分类不代表权威性，日期差异不证明内容冲突。
 - 委派前恢复由任务定义显式提供 `create_coordinator`。目前只有 GitHub 提供策略。新增任务时验证普通搜索不会成为 GitHub 候选，双业务模式下运行 [自动补派测试](../../tests/test_volcengine_resume.py)。
 
 ## 交互约定
@@ -59,7 +60,8 @@
 
 ```sh
 .venv/bin/python -B -m pytest -o addopts='' -p no:cacheprovider -q \
-  tests/test_volcengine_brave.py tests/test_volcengine_brave_api.py tests/test_volcengine_web_evidence.py tests/test_volcengine_resume.py tests/test_volcengine_revise.py \
+  tests/test_volcengine_brave.py tests/test_volcengine_brave_api.py tests/test_volcengine_web_evidence.py tests/test_volcengine_web_analysis.py \
+  tests/test_volcengine_resume.py tests/test_volcengine_revise.py \
   tests/test_volcengine_output_guard.py tests/test_volcengine_routing.py tests/test_volcengine_targets.py \
   tests/test_volcengine_investigations.py tests/test_volcengine_playback.py tests/test_volcengine_tts.py \
   tests/test_volcengine_replay.py \

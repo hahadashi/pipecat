@@ -60,7 +60,7 @@ flowchart TD
 
 ### 四条执行路径
 
-**阶段 3.2.2.2。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
+**阶段 3.2.2.3。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
 
 ```mermaid
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
@@ -379,7 +379,7 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 阶段 3.1 根据 `TaskDefinition` 组合各自的工具、路由指引和证据策略。两个 Worker 类型复用相同的执行、缓存、预算与交付逻辑。网页调查按[搜索摘要规则](HARNESS.md#网页调查与前台搜索)检查可用证据，当前不抓取网页全文。
 
-网页调查按任务建立[独立证据索引](HARNESS.md#网页证据观察)。仅在后台取得新结果时记录来源，缓存命中和 Worker 回传不会增加证据数。索引只用于统计，模型仍收到原有的搜索结果。前台单次查询、GitHub 调查、预算与语音交付规则保持原样。
+网页调查按任务建立[独立证据索引](HARNESS.md#网页证据观察)。仅在后台取得新结果时记录来源，缓存命中和 Worker 回传不会增加证据数。`observe` 在每次记录上保留[来源类型与独立日期线索](HARNESS.md#来源与日期观察)，`off` 跳过这些分析。索引只用于统计，模型仍收到原有的搜索结果。前台单次查询、GitHub 调查、预算与语音交付规则保持原样。
 
 阶段 2.3.B.3.3.2 在[自动恢复遗漏的调查](HARNESS.md#自动恢复遗漏的调查)基础上支持委派前补充要求和改查目标，默认仍为观察模式。如果只启用网页调查，系统不启动 GitHub 仲裁器。两种来源同时可用时，GitHub 仍可补派，网页调查只接受前台显式委派。每通电话同时保留一项调查。
 
@@ -434,7 +434,8 @@ flowchart TD
 | [volcengine_web_research.py](../../examples/voice/volcengine_web_research.py) | 网页调查任务定义、摘要解析、证据检查与汇报约束。 |
 | [volcengine_search_provider.py](../../examples/voice/volcengine_search_provider.py) | 统一搜索接口、字段校验、可选元数据和模型输入白名单。 |
 | [volcengine_brave_api.py](../../examples/voice/volcengine_brave_api.py) | 仅后台可选的 HTTP 搜索、参数默认值和网络错误处理。 |
-| [volcengine_web_evidence.py](../../examples/voice/volcengine_web_evidence.py) | 任务内网页证据 ID、查询关联、URL 规范化和摘要指纹统计。 |
+| [volcengine_web_evidence.py](../../examples/voice/volcengine_web_evidence.py) | 任务内网页证据 ID、查询关联、URL 规范化、摘要指纹及逐条特征记录。 |
+| [volcengine_web_analysis.py](../../examples/voice/volcengine_web_analysis.py) | 来源分类、日期和相对时间解析、日历日差异与任务级统计。 |
 | [volcengine_github_research.py](../../examples/voice/volcengine_github_research.py) | GitHub 调查提示词、工具名单、补丁识别与 SHA 引用判断。 |
 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |
 | [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标和工具参数。 |

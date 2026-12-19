@@ -643,7 +643,11 @@ async def test_worker_records_metadata_once_per_fetch_and_never_returns_it(
                 assert obs.metadata.extra_snippets == ("private detail",)
                 assert fields["source_name_count"] == fields["page_age_count"] == 1
                 assert fields["article_date_count"] == fields["extra_snippet_count"] == 1
+                assert obs.features.date_delta_days == 1
+                assert fields["analyzed_count"] == fields["date_disagreement_count"] == 1
+                assert fields["analysis_errors"] == 0
             else:
+                assert obs.features is None and "analyzed_count" not in fields
                 assert obs.metadata is None and "page_age_count" not in fields
             assert "private" not in str(fields)
 
