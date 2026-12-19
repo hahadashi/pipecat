@@ -125,7 +125,10 @@ function receive({type, data}) {
     const row = document.createElement("div");
     row.className = "turn-timing";
     const name = data.function_name || "工具";
-    const kind = name === "delegate" || name === "get_commit" ? "后台 Agent"
+    const taskType = name === "delegate" ? data.arguments?.task_type : null;
+    const kind = taskType === "web_research" ? "后台 Agent · 网页调查"
+      : taskType === "github_research" ? "后台 Agent · GitHub 调查"
+      : name === "delegate" || name === "get_commit" ? "后台 Agent"
       : name.endsWith("list_commits") ? "后台工具 · GitHub"
       : name.endsWith("run_background_demo") ? "后台工具" : "MCP";
     const status = document.createElement("div");
@@ -150,7 +153,9 @@ function receive({type, data}) {
       const outcome = data.result?.status;
       const label = data.cancelled || outcome === "cancelled" ? "已取消"
         : outcome === "clarification_required" ? "待澄清"
-        : outcome === "delegated" ? "已提交" : "已返回";
+        : outcome === "delegated" ? "已提交"
+        : outcome === "investigation_in_progress" ? "已有调查"
+        : outcome === "invalid_task_type" ? "调查类型不可用" : "已返回";
       call.status.textContent = `${call.kind} · ${data.function_name || call.name} · ${label}`;
     }
     toolRows.delete(data.tool_call_id);

@@ -418,3 +418,111 @@ async def test_resumed_investigation_pins_lookup_order_for_later_replacement(mon
     assert await call.delegate(request=f"改查 org/project {A}", target_ids=[A]) == "delegated"
     assert target.selected.key == A and call.manager.is_current(2)
     assert call.worker.run.await_count == 2
+
+
+def dual_task_call(monkeypatch, mode="revise"):
+    from examples.voice.volcengine_investigations import InvestigationManager
+    from examples.voice.volcengine_web_research import BRAVE_RESEARCH
+
+    monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", "observe")
+    monkeypatch.setenv("VOLCENGINE_DELEGATION_COORDINATOR_MODE", mode)
+    call = Call()
+    call.web = SimpleNamespace(definition=BRAVE_RESEARCH, run=AsyncMock())
+    call.manager = InvestigationManager(
+        call.frontend, call.out, {"web_research": call.web, "github_research": call.worker}
+    )
+    tracker = call.out.tracker
+    tracker.attach_observer(
+        Mock(), lambda window, target: call.manager.resume(None, window, target)
+    )
+    return call
+
+
+@pytest.mark.parametrize("mode", ["observe", "resume", "revise"])
+async def test_github_recovery_with_web_research_enabled(monkeypatch, mode):
+    call = dual_task_call(monkeypatch, mode)
+    t = call.out.tracker
+    assert t.coordinator.task_type == "github_research"
+    await interrupt(call)
+    await lookup(call)
+    await answer(call)
+    t.observer.on_result(1, 2, "decision", "CONTINUE")
+    if mode == "observe":
+        assert call.manager._current is None
+    else:
+        await call.manager._current.task
+        assert call.manager._current.task_type == "github_research"
+        assert call.manager._current.resumed_from == 1
+        call.worker.run.assert_awaited_once()
+        assert B in call.worker.run.await_args.args[1]
+    call.web.run.assert_not_awaited()
+    call.manager.invalidate("disconnected")
+
+
+@pytest.mark.parametrize(
+    "name,arguments",
+    [
+        ("brave_web_search", {"query": "天气"}),
+        ("delegate", {"operation": "start", "task_type": "web_research"}),
+        ("delegate", {"operation": "replace", "task_type": "web_research"}),
+        ("delegate", {"operation": "start"}),
+    ],
+)
+async def test_web_and_untyped_calls_cannot_authorize_github_recovery(monkeypatch, name, arguments):
+    call = dual_task_call(monkeypatch)
+    await call.introduce()
+    await call.say("查一下深圳天气")
+    t = call.out.tracker
+    t.tools_started(t.turn, [FunctionCallFromLLM(name, "search", arguments, None)])
+    await call.say(ASIDE)
+    assert t.pending is None
+    t.observer.observe.assert_not_called()
+    assert t.coordinator.window is None
+    call.manager.invalidate("disconnected")
+
+
+async def test_web_acceptance_blocks_late_github_recovery(monkeypatch):
+    call = dual_task_call(monkeypatch)
+    await interrupt(call, incoming="改成在后台调研网上的语音打断方案")
+    await lookup(call)
+    assert (
+        await call.delegate(request="调研语音打断方案", operation="start", task_type="web_research")
+        == "delegated"
+    )
+    call.out.tracker.observer.on_result(1, 2, "decision", "CONTINUE")
+    assert call.manager._current.task_type == "web_research"
+    call.worker.run.assert_not_awaited()
+    call.web.run.assert_awaited_once()
+    call.manager.invalidate("disconnected")
+
+
+async def test_web_only_no_arbiter_and_old_delegate_blocked_after_speech_start(monkeypatch):
+    from examples.voice.volcengine_investigations import InvestigationManager
+    from examples.voice.volcengine_web_research import BRAVE_RESEARCH
+
+    monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", "observe")
+    call = Call()
+    web = SimpleNamespace(definition=BRAVE_RESEARCH, run=AsyncMock())
+    call.manager = InvestigationManager(call.frontend, call.out, {"web_research": web})
+    assert call.out.tracker is None
+    await call.say("帮我调研两款开源语音模型")
+    receipt = AsyncMock()
+    params = SimpleNamespace(
+        arguments={"operation": "start", "request": "调研两款开源语音模型"},
+        tool_call_id="web",
+        result_callback=receipt,
+        pipeline_worker=None,
+    )
+    with call.manager.inference_scope():
+        call.out.start_user_input()
+        await call.manager.tool().handler(params)
+    assert receipt.await_args.args[0]["status"] == "stale_request"
+    assert call.manager._current is None
+    web.run.assert_not_called()
+    await call.say("查一下开源部署要求")
+    with call.manager.inference_scope():
+        await call.manager.tool().handler(params)
+    assert receipt.await_args.args[0]["status"] == "delegated"
+    await call.manager._current.task
+    web.run.assert_awaited_once()
+    call.manager.invalidate("disconnected")

@@ -778,11 +778,7 @@ class InvestigationManager:
         self._tracker = None
         if isinstance(aggregator, InvestigationAggregator):
             self._origin = aggregator.inference_origin
-            self._tracker = aggregator.tracker = RequestTracker.from_env(
-                name
-                for harness in harnesses.values()
-                for name in getattr(getattr(harness, "definition", None), "tool_names", ())
-            )
+            self._tracker = aggregator.tracker = RequestTracker.for_harnesses(harnesses)
         else:
             self._origin = ContextVar("investigation_origin", default=None)
         self._version = 0
@@ -1060,7 +1056,10 @@ class InvestigationManager:
             ),
         )
         logger.info(
-            "investigation version={} event=accepted operation={}", self._version, operation
+            "investigation version={} event=accepted operation={} task_type={}",
+            self._version,
+            operation,
+            task_type,
         )
         return investigation
 

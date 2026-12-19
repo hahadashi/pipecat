@@ -44,6 +44,8 @@ class RequestTracker:
 
     def __init__(self, tools, ttl=30.0, *, clock=time.monotonic):
         self.tools = frozenset(tools)
+        self._definition = None
+        self._allow_implicit = True
         self.ttl = ttl
         self.clock = clock
         self.session = uuid4().hex[:12]
@@ -72,6 +74,39 @@ class RequestTracker:
             logger.warning("request_tracker event=invalid_ttl fallback_secs=30")
             ttl = 30.0
         return cls(tools, ttl)
+
+    @classmethod
+    def for_harnesses(cls, harnesses):
+        """Only one task type currently supplies a pre-admission recovery policy."""
+        tracked = [
+            definition
+            for harness in harnesses.values()
+            if (definition := getattr(harness, "definition", None))
+            and definition.create_coordinator
+        ]
+        if len(tracked) > 1:
+            logger.warning("request_tracker event=multiple_coordination_policies fallback=off")
+            return None
+        if not tracked:
+            return None
+        definition = tracked[0]
+        tracker = cls.from_env(definition.tool_names)
+        if tracker:
+            tracker._definition = definition
+            tracker._allow_implicit = len(harnesses) == 1
+        return tracker
+
+    def attach_observer(self, observer, on_resume):
+        """Only authorize recovery for the source that supplied this tracker."""
+        self.observer = observer
+        if observer and self._definition:
+            self.coordinator = self._definition.create_coordinator(
+                self.session, self._definition.name
+            )
+            if self.coordinator:
+                observer.on_result = self.coordinator.arbitration
+                if self.coordinator.mode in ("resume", "revise"):
+                    self.coordinator.on_resume = on_resume
 
     def _event(self, event, req, tool="-", call=0):
         self.counts[event] += 1
@@ -197,6 +232,11 @@ class RequestTracker:
                 name == "delegate"
                 and isinstance(call.arguments, Mapping)
                 and call.arguments.get("operation") in ("start", "replace")
+                and (
+                    self._definition is None
+                    or call.arguments.get("task_type") == self._definition.name
+                    or (self._allow_implicit and call.arguments.get("task_type") is None)
+                )
             )
             if self.is_cancel_tool(name):
                 if self.pending and self.pending.intent:

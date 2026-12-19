@@ -109,7 +109,7 @@ def create_template():
             "VOLCENGINE_VOICE_PROXY=\nBRAVE_API_KEY=\nBRAVE_PROXY=\nBRAVE_USE_SYSTEM_CA=0\n"
             "BRAVE_EXTRA_CA_CERTS=\nBRAVE_MCP_STARTUP_TIMEOUT_SECS=10\n"
             "BRAVE_MCP_CALL_TIMEOUT_SECS=8\nGITHUB_PERSONAL_ACCESS_TOKEN=\n"
-            "# Enable GitHub investigations with the following settings and a GitHub token.\n"
+            "# Enable web research with Brave, repository research with GitHub, or both.\n"
             "# VOLCENGINE_BACKEND_AGENT=1\n"
             "# VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE=enforce\n"
         )

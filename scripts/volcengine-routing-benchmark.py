@@ -47,6 +47,10 @@ CASES = [
         "打开那笔的细节看看。",
         "候选有两个，hahadashi/pipecat 的 78588c0 和 6a8875a，都涉及配置。",
     ),
+    ("web_research", "请在后台调研目前主流的全双工语音模型，对比开源情况和语言支持。", ""),
+    ("web_research", "查多家公开资料，比较 Pipecat 和 LiveKit Agents 的打断机制，给出来源。", ""),
+    ("web_research", "请上网调研两款开源语音识别模型，综合多个来源比较部署要求。", ""),
+    ("web_research", "请在后台调研一下 Brave Search 和其他搜索服务的特点。", ""),
 ]
 
 
@@ -105,7 +109,7 @@ async def evaluate(prompt, schemas, model, url, key):
                     names = [v[0] for v in calls.values()]
                     args = json.loads(calls[0][1]) if calls else {}
                     asked = bool(re.search(r"[？?]|哪一笔|哪一个|需要我|请明确|指的是", text))
-                    want = "delegate" if expected == "follow" else expected
+                    want = "delegate" if expected in ("follow", "web_research") else expected
                     ok = (
                         names == [want]
                         if want not in ("clarify", "answer")
@@ -116,10 +120,11 @@ async def evaluate(prompt, schemas, model, url, key):
                             ok
                             and args.get("operation") == "start"
                             and bool(args.get("request"))
-                            and args.get("task_type", "github_research") == "github_research"
+                            and args.get("task_type")
+                            == ("web_research" if expected == "web_research" else "github_research")
                         )
                     refusal = None
-                    if ok and want == "delegate":
+                    if ok and want == "delegate" and expected != "web_research":
                         _, refusal = target.validate(args)
                         ok = refusal is None
                     if expected == "follow":
@@ -132,6 +137,7 @@ async def evaluate(prompt, schemas, model, url, key):
                         case=index,
                         expected=expected,
                         actual=names or ["text"],
+                        task_type=args.get("task_type"),
                         clarification_gate=target.ask_now,
                         rejection=refusal["reason"] if refusal else None,
                         ok=ok,
@@ -165,9 +171,10 @@ async def main():
 
     app = runpy.run_path(str(ROOT / "examples/voice/volcengine-cascade.py"))
     async with app["load_tools"]() as (tools, tasks):
-        if not tasks or not {"list_commits", "brave_web_search"} <= {
-            t.name for t in tools.standard_tools
-        }:
+        if not {"github_research", "web_research"} <= tasks.keys() or not {
+            "list_commits",
+            "brave_web_search",
+        } <= {t.name for t in tools.standard_tools}:
             raise SystemExit("Enable GitHub investigations and Brave to run this suite.")
         prompt = (
             app["frontend_instructions"](tools, tasks)

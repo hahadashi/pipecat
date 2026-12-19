@@ -16,12 +16,13 @@ flowchart TD
     LLM <-->|前台查询| MCP("时间 · Brave · GitHub MCP")
     LLM -->|直接回复| TTS("豆包双向流式 TTS")
     LLM -->|委派| Manager("InvestigationManager")
-    User -.->|插话且有候选| Coordinator("独立仲裁与委派协调")
+    User -.->|插话且有 GitHub 候选| Coordinator("独立仲裁与委派协调")
     LLM -.->|前台处理状态| Coordinator
     Coordinator -->|可选补派| Manager
     Manager --> Harness("InvestigationHarness")
     Harness <-->|工具事件与汇报| Worker("后台 Worker · 独立上下文")
-    Worker <-->|取证| Git("GitHub 只读工具")
+    Worker <-->|代码调查| Git("GitHub 只读工具")
+    Worker <-->|网页调查| Web("Brave 搜索摘要")
     Harness -->|管理器附加版本与话轮| Gate("助手聚合器检查交付条件")
     Gate -->|同轮口语稿或首帧前保留的完整稿| TTS
     Gate -->|前台重述| History
@@ -58,7 +59,7 @@ flowchart TD
 
 ### 四条执行路径
 
-**阶段 2.3 已实现。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
+**阶段 3.1。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
 
 ```mermaid
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
@@ -71,12 +72,12 @@ flowchart TD
     S --> R("工具结果回到前台")
     A --> R
     R -->|按需再次推理| P("前台生成回复")
-    D -->|校验| M("调查管理器受理")
-    R -.->|插话且漏派| C("协调器复核原请求")
+    D -->|校验任务类型和请求| M("调查管理器受理")
+    R -.->|GitHub 插话且漏派| C("协调器复核原请求")
     C -->|resume 或 revise 且符合条件| M
     M --> H("Harness")
     H --> W("后台 Agent")
-    W <-->|取证| G("只读 MCP")
+    W <-->|按任务取证| G("GitHub 或 Brave MCP")
     W --> B("结果交付检查")
     B -->|结合当前对话重述结论| P
     T --> O("TTS 播报")
@@ -105,7 +106,7 @@ flowchart TD
 
 **同步和异步描述工具如何响应打断。** 工具注册时决定是否随打断取消。同一批工具默认可以并行执行。停止本地调用后，远端是否继续取决于服务端。详见 [MCP 工具](#mcp-工具)。
 
-**委派的标志是调查被正式受理。** 同样调用 `list_commits`，列出标题后就可以回答用户；若用户还要求分析代码，列表只是定位目标的前置结果。前台通过 `delegate(start)` 或 `delegate(replace)` 发起调查。可选的补派路径通过调查管理器的同一受理入口启动后台执行。`delegate(cancel)` 管理已有调查。
+**委派的标志是调查被正式受理。** 查询官网和后台网页调查都会显示 `brave_web_search`。区分两者要看 `delegate` 回执、调查类型和任务 ID。 同样调用 `list_commits`，列出标题后就可以回答用户；若用户还要求分析代码，列表只是定位目标的前置结果。前台通过 `delegate(start)` 或 `delegate(replace)` 发起调查。可选的补派路径通过调查管理器的同一受理入口启动后台执行。`delegate(cancel)` 管理已有调查。
 
 ### 委派请求有效性校验
 
@@ -151,7 +152,7 @@ flowchart TD
 
 ### 委派前请求观察
 
-阶段 2.3.B.1 在启用后台调查的通话中增加一条只读路径。下图虚线表示观察事件。前台处理每个有效输入时，沿用上面的四条路径，无需等待观察结果。
+仅 GitHub 配置了委派前观察策略。GitHub 与 Brave 同时启用时，普通网页搜索和网页委派均不会单独产生仲裁候选。下图虚线表示观察事件。前台处理每个有效输入时，沿用上面的四条路径，无需等待观察结果。
 
 ```mermaid
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
@@ -229,11 +230,11 @@ flowchart TD
 
 ## 后台调查与结果交付
 
-时间、搜索和单步仓库查询通常交给前台工具。需要列提交、阅读相关改动、交叉核对并归纳证据时，前台模型可以调用 `delegate`。模型依据请求语义和上下文选择路径，「后台」一词只是语义线索。每通电话同时只保留一项调查，一项调查内部可以调用多个工具。
+时间、单次网页搜索和单步仓库查询通常交给前台工具。需要分析代码改动或检索并比较多方公开资料时，前台模型可以直接调用 `delegate`。模型依据请求语义和上下文选择路径，「后台」一词只是语义线索。每通电话同时只保留一项调查，一项调查内部可以调用多个工具。
 
 | 阶段 | 当前实现 |
 | --- | --- |
-| 委派与版本 | `start` 和 `replace` 传入完整调查目标和仓库信息。`start` 遇到仍在运行的调查会返回 `investigation_in_progress`。`replace` 先让旧版本失效，再启动新版本。`cancel` 和通话断开会使当前版本失效，并请求取消仍在运行的任务。 |
+| 委派与版本 | `start` 和 `replace` 传入任务类型和完整要求。网页调查给出主题与范围，代码调查还要给出仓库。`start` 遇到仍在运行的调查会返回 `investigation_in_progress`。`replace` 先让旧版本失效，再启动新版本。`cancel` 和通话断开会使当前版本失效，并请求取消仍在运行的任务。 |
 | 区域一 · 放行前 | 用户说话、前台推理、工具调用、澄清或回复占用期间，结论留在前台上下文之外。前台空闲时复核版本，同轮可直接合成，已换轮通常先由前台重述。 |
 | 区域二 · 放行后、首帧前 | 插话立即撤销当次合成与排队音频。只保留仍有效的调查结果。若完整稿尚在生成，等后台收尾，前台空闲后重新检查版本，再从头汇报。 |
 | 区域三 · 已开播 | 如果调查汇报已送出第一帧，新开口会按普通回复规则清空该段剩余音频。用户继续问时间会得到新回复，已经被打断的调查音频不会自动接着播。 |
@@ -244,14 +245,14 @@ flowchart TD
 
 | 组件 | 拥有的状态 | 决策与输出 |
 | --- | --- | --- |
-| 前台 LLM 和用户聚合器 | 通话上下文、当前用户话轮 | 选择直接回答、前台工具或 `delegate`。委派时写清仓库、调查目标和用户要求。 |
+| 前台 LLM 和用户聚合器 | 通话上下文、当前用户话轮 | 选择直接回答、前台工具或 `delegate`。委派时写清任务类型、调查目标和用户要求。 |
 | `InvestigationManager` | 当前调查、`version`、`task_id`、`origin_turn` | 受理、失效、取消和替换。将工具事件发回工作台，将候选口语稿或结论交给助手聚合器。 |
 | `InvestigationHarness` | 每次调查的预算、缓存、在途工具和候选汇报 | 管理 Worker 生命周期、限制取证、观察流式文本并在结束时回收资源。 |
 | `BackendLLMWorker` | 本次调查的独立 `LLMContext` | 根据调查请求及实际返回的工具结果决定下一步，生成可播报的结论。 |
 | `InvestigationAggregator` 和 `InvestigationTTS` | 当前话轮、前台回复、待交付结论、合成上下文 | 在前台空闲时重新校验版本，选择直接合成或交给前台模型重述。 |
 | `_ReportAttempt` 和 `AudioPlayback` | 本次合成的编号、撤销与首帧状态 | 按合成上下文关联音频，经输出分块传到音轨。仅当前版本和当前尝试的首帧能确认交付。 |
 
-后台 Worker 在服务进程内运行。每次委派创建独立上下文和缓存，共用服务端预加载的 MCP 连接。后台只可用 `list_commits`、`get_commit`、`get_file_contents`。Harness 通过 Pipecat 后端会话发送请求，接收 `BackendToolCall`、`BackendOutput` 和 `BackendIdle` 等事件。工具进度可以先显示，完整汇报取最后一条可播报且非思考内容的输出。原始工具历史留在后台。
+后台 Worker 在服务进程内运行。每次委派创建独立上下文和缓存，共用服务端预加载的 MCP 连接。GitHub 调查只可用 `list_commits`、`get_commit`、`get_file_contents`。网页调查只可用 `brave_web_search`，与前台共享连接，各自接收结果。Harness 通过 Pipecat 后端会话发送请求，接收 `BackendToolCall`、`BackendOutput` 和 `BackendIdle` 等事件。工具进度可以先显示，完整汇报取最后一条可播报且非思考内容的输出。原始工具历史留在后台。
 
 同一通电话里，`version` 判断调查是否有效，`origin_turn` 判断是否仍处于发起调查的话轮。插问时间只改变话轮，改查会使旧版本失效。`task_id` 用于跨日志关联一次调查，`tool_call_id` 标识单个工具调用。语音管道各模块没有共用一个全局轮次 ID。
 
@@ -274,7 +275,7 @@ sequenceDiagram
         F->>T: 好，我去查一下
         T-->>G: 确认结束或被打断
     and 后台取证
-        B->>B: 查询 GitHub 并生成口语稿
+        B->>B: 按任务查询 GitHub 或 Brave 并生成口语稿
         B-->>G: 首句候选或完整结论
     and 监听用户
         opt 汇报放行前用户插话
@@ -345,7 +346,7 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 ## 首句流式汇报
 
-确认语播放期间，后台可以提前准备汇报文本。模型以 `>>` 开始最终回复且没有未完成的工具调用时，Harness 尝试提取首句。句子需以中文句末标点 `。`、`！` 或 `？` 结束，且包含能唯一匹配已收到补丁的 7 至 40 位提交 SHA。开启流式汇报后，满足条件的首句可以在 `BackendIdle` 之前进入交付检查。关闭此开关仍记录首句就绪时间，便于做对照。TTS 接收前再次校验任务版本、话轮和前台状态。后续完整句子继续写入同一个火山 TTS 会话，后台结束时提交最后剩余的文字并结束文本输入。
+确认语播放期间，后台可以提前准备汇报文本。网页调查等待完整稿。GitHub 模型以 `>>` 开始最终回复且没有未完成的工具调用时，Harness 尝试提取首句。句子需以中文句末标点 `。`、`！` 或 `？` 结束，且包含能唯一匹配已收到补丁的 7 至 40 位提交 SHA。开启流式汇报后，满足条件的首句可以在 `BackendIdle` 之前进入交付检查。关闭此开关仍记录首句就绪时间，便于做对照。TTS 接收前再次校验任务版本、话轮和前台状态。后续完整句子继续写入同一个火山 TTS 会话，后台结束时提交最后剩余的文字并结束文本输入。
 
 首句提前交付的条件未满足时，等待完整结论并使用原有的交付路径。若用户已开启新话轮，尚未进入 TTS 的首句候选让位给完整结论，按前台上下文路径交付。直接汇报在收到至少 500 ms 的 PCM 后开始输出，合成正常结束时会立即放行不足 500 ms 的短音频。汇报显示在一个助手气泡中，已开始播报的音频沿用首帧后的打断规则。
 
@@ -373,9 +374,9 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 **已实现。** 按来源绑定已发现的处理函数，工具齐全的任务独立注册。前台看到一个带类型的 `delegate`，每种类型对应一个 Harness，每次运行创建单独的 Worker、证据策略与缓存。切换目标前先验证类型和请求，校验失败时原任务继续。
 
-默认只启用 GitHub 调查所需的三种后台工具。Brave 仍用于前台搜索。离线测试通过本地时间 MCP 验证无 GitHub 的注册路径。
+阶段 3.1 根据 `TaskDefinition` 组合各自的工具、路由指引和证据策略。两个 Worker 类型复用相同的执行、缓存、预算与交付逻辑。网页调查按[搜索摘要规则](HARNESS.md#网页调查与前台搜索)检查可用证据，当前不抓取网页全文。
 
-阶段 2.3.B.3.3.2 在[自动恢复遗漏的调查](HARNESS.md#自动恢复遗漏的调查)基础上支持委派前补充要求和改查目标，默认仍为观察模式。阶段 3 计划接入网页调查，验证无 GitHub Token 时仍能使用 Brave 委派。继续保留每通电话一项调查。
+阶段 2.3.B.3.3.2 在[自动恢复遗漏的调查](HARNESS.md#自动恢复遗漏的调查)基础上支持委派前补充要求和改查目标，默认仍为观察模式。如果只启用网页调查，系统不启动 GitHub 仲裁器。两种来源同时可用时，GitHub 仍可补派，网页调查只接受前台显式委派。每通电话同时保留一项调查。
 
 跨来源证据结构和预算尚未确定。详见 [目标架构](HARNESS.md#3-规划中的职责划分) 与 [实施计划](PROGRESS.md#通用化实施计划)。
 
@@ -395,7 +396,7 @@ flowchart TD
     F -->|要求深入或追问细节| C
     C -->|有歧义| D(简短澄清目标)
     C -->|明确| V{程序校验任务及工具}
-    V -->|可用| H(委派并交给 Harness 执行)
+    V -->|可用| H(按类型委派代码或网页调查)
     V -->|不可用| N(说明能力限制和已知范围)
     H --> R(检查证据和版本后交付)
     classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
@@ -425,6 +426,7 @@ flowchart TD
 | [volcengine_target_context.py](../../examples/voice/volcengine_target_context.py) | 展示顺序、已受理调查的候选快照、选中项、提及项、澄清状态与[请求快照](HARNESS.md#阶段-23-的请求隔离)。详见[委派前目标校验](HARNESS.md#阶段-21-的目标校验)。 |
 | [volcengine_task_definition.py](../../examples/voice/volcengine_task_definition.py) | 任务注册、委派参数与默认策略。 |
 | [volcengine_github_files.py](../../examples/voice/volcengine_github_files.py) | GitHub 文件回执、资源身份、正文和完整性校验。 |
+| [volcengine_web_research.py](../../examples/voice/volcengine_web_research.py) | 网页调查任务定义、摘要解析、证据检查与汇报约束。 |
 | [volcengine_github_research.py](../../examples/voice/volcengine_github_research.py) | GitHub 调查提示词、工具名单、补丁识别与 SHA 引用判断。 |
 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |
 | [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标和工具参数。 |

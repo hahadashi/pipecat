@@ -12,9 +12,11 @@ from collections.abc import Mapping
 from typing import Any
 
 if __package__:
+    from .volcengine_delegation_coordinator import DelegationCoordinator
     from .volcengine_target_context import Candidate, TargetContext
     from .volcengine_task_definition import EvidencePolicy, TaskDefinition
 else:
+    from volcengine_delegation_coordinator import DelegationCoordinator
     from volcengine_target_context import Candidate, TargetContext
     from volcengine_task_definition import EvidencePolicy, TaskDefinition
 
@@ -31,11 +33,11 @@ GITHUB_READ_TOOLS = (
 
 GITHUB_DELEGATION_INSTRUCTION = (
     "用户要深入分析改动、核实补丁、对比代码或明确委派仓库调查时，第一步直接 delegate，"
-    "不在前台预查提交、不先概述、不征求许可。request 写清仓库、已确认的 SHA 和本轮具体要求。"
+    "不在前台预查提交、不先概述、不征求许可。request 写清仓库、已确认的 SHA 和本轮具体要求。仓库用 owner/repo，不要拼接网址或用斜杠列举技术名词。"
     "只问哪一笔、标题、列表或按提交说明概述时，优先 list_commits。仅刷新最新提交时重新调用 list_commits，不继承先前的分析要求。"
     "用户追问刚才那笔的细节时，沿用唯一目标，不重复定位；有多个可能的目标且无法判断时只问是哪一笔。"
     "路由示例：列出最近两笔提交 → list_commits；分析最近两笔提交 → delegate；深入解释最近一笔改动 → delegate。新的分析请求即使包含最近、哪一笔等定位词，也直接委派。"
-    "列提交时每笔说出至少七位短 SHA 和简短主题。引用已展示目标时填写 target_ids、selection_type 和用户本轮原话 selection_evidence。request 仅写选定提交，不列候选范围，不同目标不得混用，澄清后延续此前要求。"
+    "列提交时每笔说出至少七位短 SHA 和简短主题。引用已展示目标时填写 target_ids、selection_type 和用户本轮原话 selection_evidence。target_ids 只填候选 SHA 的原始十六进制字符串数组，可用唯一的七位前缀，不填仓库名或序号。request 仅写选定提交，不列候选范围，不同目标不得混用，澄清后延续此前要求。"
     "以上规则的优先例外：追问用那笔、这笔等指代，且上文有多个候选未选定时，禁止调用任何工具，只问用户指哪一笔。"
 )
 
@@ -789,12 +791,20 @@ class GitHubTargets(TargetContext):
         return f"限定仓库 {source}，目标提交 {scope}。{request}", None
 
 
+def github_coordinator(session: str, task_type: str) -> DelegationCoordinator | None:
+    """Bind recovery to verified commit lists and the GitHub target resolver."""
+    return DelegationCoordinator.from_env(
+        session, task_type, "list_commits", coordination_choices, coordination_target
+    )
+
+
 GITHUB_RESEARCH = TaskDefinition(
     name="github_research",
     source="github",
     create_target_context=GitHubTargets,
+    create_coordinator=github_coordinator,
     routing_instruction=GITHUB_DELEGATION_INSTRUCTION,
-    description="调查代码、比较改动、分析风险或深入解读时立即调用。即使未知提交号也直接委派，后台会自行查找。",
+    description="调查 GitHub 仓库代码、比较提交、分析代码风险或深入解读时立即调用。即使未知提交号也直接委派，后台会自行查找。",
     request_description="开始或改查时给出完整调查目标和 GitHub owner/repo。取消时省略。",
     tool_names=("list_commits", "get_commit", "get_file_contents"),
     create_evidence_policy=GitHubEvidencePolicy,

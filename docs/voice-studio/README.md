@@ -1,6 +1,6 @@
 # 火山语音工作台 · 二次开发指南
 
-本项目在本机运行 Pipecat 和浏览器工作台，通过火山引擎 API 完成中文实时语音对话。工作台支持多轮对话、插话停播、实时转写、逐轮延迟展示，以及本地时间、Brave 网页搜索和 GitHub 只读查询。启用后台 Agent 后，可以在通话中委派一项多步 GitHub 调查，同时继续和助手对话。
+本项目在本机运行 Pipecat 和浏览器工作台，通过火山引擎 API 完成中文实时语音对话。工作台支持多轮对话、插话停播、实时转写、逐轮延迟展示，以及本地时间、Brave 网页搜索和 GitHub 只读查询。启用后台 Agent 后，可以在通话中委派一项 GitHub 代码调查或 Brave 网页调查，同时继续和助手对话。
 
 | 想做什么 | 从哪里开始 |
 | --- | --- |
@@ -40,9 +40,9 @@
 | `BRAVE_MCP_STARTUP_TIMEOUT_SECS` | 默认 10 秒，包含握手和获取工具列表。超时后释放搜索客户端，继续启动。 |
 | `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，限制单次搜索请求。超时后向模型返回失败提示。 |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
-| `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1`，并且 GitHub MCP 成功加载全部后台工具时，前台才会注册 `delegate`。 |
+| `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_BACKGROUND_DEMO` | 默认关闭。设为 `1` 后可以单独测试原生异步工具。 |
-| `VOLCENGINE_STREAM_INVESTIGATION_REPORT` | 后台调查默认 `1`，允许首句提前送 TTS。设为 `0` 可对照等待全文的表现。 |
+| `VOLCENGINE_STREAM_INVESTIGATION_REPORT` | 默认 `1`，允许有证据支撑的 GitHub 调查首句提前送 TTS。设为 `0` 等待完整稿。网页调查始终等待完整稿。 |
 
 ### 办公网的 Brave 配置
 
@@ -57,7 +57,7 @@ BRAVE_USE_SYSTEM_CA=1
 
 ### 启动与冒烟测试
 
-也可以绕过启动脚本，手动运行以下 macOS 命令。如果要体验调查，启动前设置 `VOLCENGINE_BACKEND_AGENT=1` 和 GitHub 读取凭证。
+也可以绕过启动脚本，手动运行以下 macOS 命令。体验调查时设置 `VOLCENGINE_BACKEND_AGENT=1`，准备 Brave 搜索组件和 Key 或 GitHub 读取凭证，也可同时配置两者。
 
 ```sh
 mkdir -p log
@@ -74,7 +74,10 @@ mkdir -p log
 | “用一句话介绍一下你自己。” | 查看用户定稿、助手气泡、语音输出及本轮指标。 |
 | “上海现在几点？” | 工具行出现 `get_current_time`，展开能看到参数。 |
 | “请用网页搜索查一下中国国家图书馆的官方网站。” | 工具行出现 `brave_web_search`，日志有 `event=call_finished`，助手能播报结果。 |
+| “请上网调研两种开源语音识别模型，对比语言和部署要求。” | 先检查 `delegate` 的 `task_type=web_research` 和受理状态，再看 `brave_web_search` 和完整汇报。 |
 | “请调查我的 Pipecat 仓库，找出最近一次语音打断改动，用提交和代码解释待播音频是怎么清空的。” | 启用后台调查后，查看 `delegate` 和后续 GitHub 工具行。只出现开场白不足以确认后台可用。 |
+
+`Voice studio backend tasks` 列出实际可用的调查类型。单次 Brave 搜索看 `lane=foreground`，网页调查要同时核对 `event=accepted task_type=web_research`（字段可能不相邻）、`lane=background` 和同一任务的 `web_snippets_received`。汇报就绪的 `web_url_count` 统计不同 URL 的数量，不代表独立信源数。首帧前后按[交付时序](DESIGN.md#交付时序)核对，另查 `synthesis_end completed=True` 和客户端收音，单看 `result_playout_ended` 无法确认合成完整。
 
 `Voice studio MCP tools ready` 表示预加载流程结束。Brave 日志以 `voice_studio_mcp tool=brave` 开头。`startup_ready` 表示已发现搜索工具，实际调用要看 `call_finished` 或 `call_failed`。页面显示“已返回”只代表调用结束。遇到 `startup_failed` 先看 `stage`（配置、握手或获取工具列表）和 `reason`。缺少 Node.js 或本地入口时，安装 Node.js 后重新执行单独安装命令。网络失败时分别检查代理和证书。没有 Key 时不会启动搜索进程。GitHub 查询访问远端仓库，本地未推送的改动不会出现在结果中。
 
@@ -124,7 +127,7 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 
 ### 委派前请求观察
 
-启用后台调查后默认使用 `VOLCENGINE_PENDING_INTENT_MODE=observe`。设为 `off` 可关闭，其他值也会关闭并告警。`VOLCENGINE_PENDING_INTENT_TTL_SECS` 默认 30 秒，须为有限正数。修改后重启服务。无需新增密钥。
+启用 GitHub 后台调查后默认使用 `VOLCENGINE_PENDING_INTENT_MODE=observe`。设为 `off` 可关闭，其他值也会关闭并告警。`VOLCENGINE_PENDING_INTENT_TTL_SECS` 默认 30 秒，须为有限正数。修改后重启服务。无需新增密钥。
 
 在日志中搜索 `request_tracker`，按 `session` 区分通话。用 `origin_turn` 和轮内序号 `call` 对齐工具开始与最终回包，`turn` 是事件发生时的当前轮次。`elapsed_ms` 从原输入提交算起。跟踪日志不写原话、调用 ID、参数或工具结果。
 
@@ -148,7 +151,7 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 
 ### 委派协调观察配置
 
-自动补派需要请求跟踪和独立仲裁同时开启，且已注册的后台任务只有 GitHub 调查。判断是否补派复用同一次仲裁。补派成功会发生正常的后台模型调用和只读 MCP 查询。前台先受理时允许这次仲裁返回以核对差异。修改配置后重启服务。
+自动补派需要请求跟踪和独立仲裁同时开启，并且已经注册 GitHub 调查。Brave 可以同时启用，当前网页调查不参与自动补派。判断是否补派复用同一次仲裁。补派成功会发生正常的后台模型调用和只读 MCP 查询。前台先受理时允许这次仲裁返回以核对差异。修改配置后重启服务。
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
@@ -252,8 +255,15 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 
 **判读边界**　`outcome=answer` 表示有后台文本，新版 `delivery=delivered` 表示服务端送出汇报首帧。历史日志没有 `released`，旧 `delivered` 只表示放行，首帧指标留空。即使 `error` 为空也要检查 `report_synthesis_completed`，并核对播放或中断事件。当前脚本只对直接汇报路径额外等待播报，前台重述路径可能缺少播放观测。缺失数据标为未验证。相关样本见[进度记录](PROGRESS.md#实测与复现记录)。
 
+### 确认语与汇报间隔
+
+对齐同一次调查的受理、确认语播放、结论就绪、放行和汇报首帧。只将确认语完整播完且中间无插问的样本纳入[阶段 2.4 对照](PROGRESS.md#确认语与后台调查的衔接)。
+
+- **播报间隔**用 `confirmation_to_report_ms`，从确认语 `playout_stop` 算到汇报 `result_delivered`。这是服务端估计值。脚本取放行前最后一次停播，插问答复可能覆盖确认语的结束时间。
+- **结论提前就绪时的等待**只统计已有可交付文本、仍在播确认语且没有其他阻塞的重叠时间。网页调查用 `ready`，GitHub 首句流式路径按实际获准使用的首句计。另算放行至首帧的耗时，区分前台重述和合成开销。
+
 ## 前台路由回归
 
-在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 24 个固定样本调用真实方舟模型，可能产生费用，不执行模型提出的工具调用。
+在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 28 个固定样本调用真实方舟模型（含 4 个网页调查样本），可能产生费用，不执行模型提出的工具调用。
 
-[路由脚本](../../scripts/volcengine-routing-benchmark.py) 输出首轮选择和首个文本或工具增量的耗时。追问使用预设历史和模拟提交记录，检查是否携带目标以及能否通过委派校验。`clarification_gate` 表示目标校验要求澄清。`rejection` 记录委派校验拒绝原因。脚本检查模型原始选择，不运行语音兜底。问句匹配只能粗略判断澄清。结果不衡量实际调查质量、语音延迟或播报成功率。
+[路由脚本](../../scripts/volcengine-routing-benchmark.py) 输出首轮选择、委派类型和首个文本或工具增量的耗时。追问使用预设历史和模拟提交记录，检查是否携带目标以及能否通过委派校验。`clarification_gate` 表示目标校验要求澄清。`rejection` 记录委派校验拒绝原因。脚本检查模型原始选择，不运行语音兜底。问句匹配只能粗略判断澄清。结果不衡量实际调查质量、语音延迟或播报成功率。

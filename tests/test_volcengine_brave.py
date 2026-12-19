@@ -13,7 +13,7 @@ import sys
 from contextlib import AsyncExitStack
 from pathlib import Path
 from types import SimpleNamespace
-from unittest.mock import AsyncMock, Mock, patch
+from unittest.mock import AsyncMock, MagicMock, Mock, patch
 
 import pytest
 
@@ -318,3 +318,217 @@ async def test_cleanup_grace_period_does_not_extend_startup_timeout(studio, monk
                     await closing.wait()
             finally:
                 release.set()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "enabled,search,github,expected",
+    [
+        (True, True, True, ["github_research", "web_research"]),
+        (True, True, False, ["web_research"]),
+        (True, False, True, ["github_research"]),
+        (True, False, False, []),
+        (False, True, True, []),
+    ],
+)
+async def test_studio_discovery_routes_only_available_tasks(
+    studio, monkeypatch, enabled, search, github, expected
+):
+    def tool(name):
+        return studio.FunctionSchema(name, "test", {}, [], AsyncMock())
+
+    monkeypatch.setenv("VOLCENGINE_BACKEND_AGENT", str(int(enabled)))
+    monkeypatch.setenv("GITHUB_PERSONAL_ACCESS_TOKEN", "offline" if github else "")
+    clock = MagicMock()
+    clock.__aenter__.return_value.tools = AsyncMock(
+        return_value=SimpleNamespace(standard_tools=[tool("get_current_time")])
+    )
+    repo = Mock(
+        close=AsyncMock(),
+        tools=AsyncMock(
+            return_value=SimpleNamespace(
+                standard_tools=[tool(name) for name in studio.GITHUB_RESEARCH.tool_names]
+            )
+        ),
+    )
+    with (
+        patch.object(studio, "MCPClient", return_value=clock),
+        patch.object(studio, "InvestigationMCPClient", return_value=repo),
+        patch.object(studio, "load_brave_tools", return_value=[tool(brave.TOOL)] if search else []),
+    ):
+        async with studio.load_tools() as (front, tasks):
+            assert list(tasks) == expected
+            assert (brave.TOOL in {t.name for t in front.standard_tools}) == search
+            prompt = studio.frontend_instructions(front, tasks)
+            assert ("web_research" in prompt) == ("web_research" in expected)
+            assert ("delegate" in prompt) == bool(expected)
+            if "web_research" in tasks:
+                assert [t.name for t in tasks["web_research"].tools] == [brave.TOOL]
+            if "github_research" in tasks:
+                assert brave.TOOL not in {t.name for t in tasks["github_research"].tools}
+
+
+def search_client(studio):
+    return studio.BraveMCPClient(server_params=studio.StdioServerParameters(command="node"))
+
+
+def search_result(studio, text, *, failed=False):
+    return SimpleNamespace(
+        content=[studio.TextContent(type="text", text=text)], is_error=failed
+    ), None
+
+
+def search_cache(studio, limit=6):
+    from volcengine_investigation_harness import InvestigationBudget
+
+    policy = studio.BRAVE_RESEARCH.create_evidence_policy()
+    budget = InvestigationBudget(
+        "web",
+        studio.InvestigationBudgetSettings(mode="enforce", max_mcp_calls=limit),
+        policy,
+    )
+    budget.start()
+    return studio.InvestigationToolCache("web", budget), policy
+
+
+async def search_call(client, query, cache=None):
+    callback = AsyncMock()
+    await client._tool_wrapper(
+        SimpleNamespace(
+            function_name=brave.TOOL,
+            tool_call_id=query,
+            app_resources=cache,
+            arguments={"query": query},
+            result_callback=callback,
+        )
+    )
+    callback.assert_awaited_once()
+    return callback.await_args.args[0]
+
+
+def snippet(topic):
+    return json.dumps(
+        {"url": f"https://example.org/{topic}", "title": topic, "description": "summary"}
+    )
+
+
+@pytest.mark.asyncio
+async def test_simultaneous_searches_keep_frontend_out_of_worker_cache(studio):
+    client = search_client(studio)
+    cache, policy = search_cache(studio, limit=1)
+    started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fetch(name, args):
+        if args["query"] == "background":
+            started.set()
+            await release.wait()
+        return search_result(studio, snippet(args["query"]))
+
+    with patch.object(client, "_run_tool", side_effect=fetch) as run:
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            one = group.create_task(search_call(client, "background", cache))
+            await started.wait()
+            two = group.create_task(search_call(client, "background", cache))
+            assert await search_call(client, "foreground") == snippet("foreground")
+            assert not policy.urls
+            release.set()
+        assert one.result() == two.result()
+        assert json.loads(one.result())["results"][0]["title"] == "background"
+        assert await search_call(client, "background", cache) == one.result()
+        assert "预算" in await search_call(client, "new", cache)
+        assert run.await_count == 2
+        assert policy.urls == {"https://example.org/background"}
+        fresh, other = search_cache(studio)
+        assert not other.urls
+        await search_call(client, "background", fresh)
+        assert run.await_count == 3
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("error", ["timeout", "empty", "malformed", "authentication", "network"])
+async def test_search_failures_never_cached_or_used_as_evidence(studio, error):
+    client = search_client(studio)
+    cache, policy = search_cache(studio)
+    failures = {
+        "timeout": TimeoutError(),
+        "empty": search_result(studio, "No web results found", failed=True),
+        "malformed": search_result(studio, "not evidence"),
+        "authentication": search_result(studio, "401 Unauthorized: secret", failed=True),
+        "network": (None, "fetch failed"),
+    }
+    valid = search_result(studio, snippet("valid"))
+    with patch.object(
+        client, "_run_tool", side_effect=[failures[error], valid, failures[error]]
+    ) as run:
+        result = await search_call(client, "topic", cache)
+        assert "secret" not in result
+        assert not policy.urls
+        assert "无法确认" in policy.review_text("我查到了答案。", final=True)
+        await search_call(client, "topic", cache)
+        await search_call(client, "other", cache)
+        assert run.await_count == 3
+        assert policy.urls == {"https://example.org/valid"}
+        assert "摘要" in policy.review_text("已经查到一部分。", final=True)
+        assert not policy.can_stream_first_sentence("我查到了答案。")
+
+
+def test_web_policy_accepts_only_attributable_snippets_and_waits_for_complete_report(studio):
+    invalid = [
+        "",
+        "[]",
+        "null",
+        '{"title":"a","url":"https://example.org"}',
+        '{"url":"file:///notes","title":"t","description":"d"}',
+        '{"url":"https://[bad","title":"t","description":"d"}',
+    ]
+    assert studio.search_evidence(invalid) is None
+    result = studio.search_evidence([*invalid, snippet("a"), "[" + snippet("b") + "]"])
+    data = json.loads(result)
+    assert [r["title"] for r in data["results"]] == ["a", "b"]
+    assert data["scope"] == "search_snippets" and data["retrieved_at"]
+    policy = studio.BRAVE_RESEARCH.create_evidence_policy()
+    for payload in (*invalid, "{}", {"scope": "search_snippets"}):
+        assert policy.observe_tool_result(brave.TOOL, {}, payload) is None
+    assert policy.observe_tool_result("other", {}, result) is None
+    assert not policy.urls
+    for _ in range(2):
+        assert policy.observe_tool_result(brave.TOOL, {}, result) == (
+            "web_snippets_received",
+            {"url_count": 2},
+        )
+    assert policy.report_metadata("报告")["web_url_count"] == 2
+    assert not policy.can_stream_first_sentence("首句。")
+    assert "核心区别" in policy.review_text(
+        "仅查到摘要，未阅读全文。核心区别是部署方式。", final=True
+    )
+    assert "暂时无法核实" in policy.review_text("我已阅读网页全文。", final=True)
+    assert policy.review_text("依据摘要得出结论。", final=True) == "依据摘要得出结论。"
+
+
+@pytest.mark.asyncio
+async def test_cancelled_foreground_call_does_not_cancel_concurrent_worker_search(studio):
+    client = search_client(studio)
+    cache, policy = search_cache(studio)
+    frontend_started = asyncio.Event()
+    worker_started = asyncio.Event()
+    release = asyncio.Event()
+
+    async def fetch(name, args):
+        (frontend_started if args["query"] == "front" else worker_started).set()
+        await release.wait()
+        return search_result(studio, snippet(args["query"]))
+
+    with patch.object(client, "_run_tool", side_effect=fetch):
+        async with asyncio.timeout(3), asyncio.TaskGroup() as group:
+            front = group.create_task(search_call(client, "front"))
+            worker = group.create_task(search_call(client, "worker", cache))
+            await frontend_started.wait()
+            await worker_started.wait()
+            front.cancel()
+            with pytest.raises(asyncio.CancelledError):
+                await front
+            release.set()
+        assert "worker" in worker.result()
+        assert policy.urls == {"https://example.org/worker"}
+        assert await search_call(client, "again") == snippet("again")

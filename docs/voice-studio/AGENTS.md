@@ -20,12 +20,14 @@
 
 ## Harness 扩展约定
 
-开始修改委派、工具或收尾策略前，阅读 [Harness 设计](HARNESS.md)。任务按来源和工具动态注册，生产配置目前只有 GitHub 调查。保持单一 `delegate` 入口，新增类型同时测试多类型选择、旧调用兼容和缺失能力时的降级。
+开始修改委派、工具或收尾策略前，阅读 [Harness 设计](HARNESS.md)。任务按来源和工具动态注册，生产配置支持 GitHub 与 Brave 独立注册或同时启用。保持单一 `delegate` 入口，新增类型同时测试多类型选择、旧调用兼容和缺失能力时的降级。
 
 - 将工具清单、业务提示词、结果解析和首句证据条件放在对应任务的实现中。通用执行逻辑管理生命周期、预算、去重和事件。证据记录应能重复处理缓存与 Worker 回传的同一结果。
 - 新增任务时声明允许使用的只读工具，按实际发现结果注册。保留前台直接调用和原生异步工具路径。关闭某个来源后，分别检查其他来源及基础语音。
 - 任务 ID、版本、上下文、证据和缓存随新调查重建。改查先校验新目标是否可用，再作废旧版本。验证同一工具名来自不同来源时不会误用结果。
 - 将证据检查覆盖到首句、完整稿和前台重述。用固定工具响应检查模型实际收到的内容，保留仅有回执的反例。运行 [Harness 验收用例](HARNESS.md#8-迁移与验证) 时注明哪些场景仍处于规划阶段。
+- 网页调查通过 [Brave 证据策略](../../examples/voice/volcengine_web_research.py) 只提取有效搜索摘要。只读 Worker 通过自己的 `InvestigationToolCache` 访问共享 MCP，保留前台的独立查询路径。覆盖同连接并发、超时重试和重复调用。
+- 委派前恢复由任务定义显式提供 `create_coordinator`。目前只有 GitHub 提供策略。新增任务时验证普通搜索不会成为 GitHub 候选，双业务模式下运行 [自动补派测试](../../tests/test_volcengine_resume.py)。
 
 ## 交互约定
 
@@ -56,6 +58,7 @@
 
 ```sh
 .venv/bin/python -B -m pytest -o addopts='' -p no:cacheprovider -q \
+  tests/test_volcengine_brave.py tests/test_volcengine_resume.py tests/test_volcengine_revise.py \
   tests/test_volcengine_output_guard.py tests/test_volcengine_routing.py tests/test_volcengine_targets.py \
   tests/test_volcengine_investigations.py tests/test_volcengine_playback.py tests/test_volcengine_tts.py \
   tests/test_volcengine_replay.py \

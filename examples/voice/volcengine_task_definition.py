@@ -13,8 +13,10 @@ from typing import Any
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
 
 if __package__:
+    from .volcengine_delegation_coordinator import DelegationCoordinator
     from .volcengine_target_context import TargetContext
 else:
+    from volcengine_delegation_coordinator import DelegationCoordinator
     from volcengine_target_context import TargetContext
 
 
@@ -71,6 +73,9 @@ class TaskDefinition:
     routing_instruction: str = ""
     create_target_context: Callable[[], TargetContext] | None = None
     create_evidence_policy: Callable[[], EvidencePolicy] = EvidencePolicy
+    # Pre-admission recovery is opt-in. Sharing an MCP tool with a worker
+    # does not by itself make foreground calls candidates for arbitration.
+    create_coordinator: Callable[[str, str], DelegationCoordinator | None] | None = None
 
 
 @dataclass(frozen=True)
@@ -137,7 +142,9 @@ def delegation_tool(tasks, handler) -> FunctionSchema:
         }
     return FunctionSchema(
         name="delegate",
-        description=" ".join(d.description for d in definitions),
+        description=definitions[0].description
+        if len(tasks) == 1
+        else " ".join(f"{d.name}：{d.description}" for d in definitions),
         properties={
             **selection,
             "operation": {
@@ -148,7 +155,7 @@ def delegation_tool(tasks, handler) -> FunctionSchema:
             "task_type": {
                 "type": "string",
                 "enum": list(tasks),
-                "description": "开始或替换时选择任务类型。取消时省略。",
+                "description": "开始或替换时必须指定任务类型，取消时省略。",
             },
             "request": {
                 "type": "string",
