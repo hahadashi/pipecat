@@ -77,7 +77,7 @@ mkdir -p log
 | “请上网调研两种开源语音识别模型，对比语言和部署要求。” | 先检查 `delegate` 的 `task_type=web_research` 和受理状态，再看 `brave_web_search` 和完整汇报。 |
 | “请调查我的 Pipecat 仓库，找出最近一次语音打断改动，用提交和代码解释待播音频是怎么清空的。” | 启用后台调查后，查看 `delegate` 和后续 GitHub 工具行。只出现开场白不足以确认后台可用。 |
 
-`Voice studio backend tasks` 列出实际可用的调查类型。单次 Brave 搜索看 `lane=foreground`，网页调查要同时核对 `event=accepted task_type=web_research`（字段可能不相邻）、`lane=background` 和同一任务的 `web_snippets_received`。汇报就绪的 `web_url_count` 统计不同 URL 的数量，不代表独立信源数。首帧前后按[交付时序](DESIGN.md#交付时序)核对，另查 `synthesis_end completed=True` 和客户端收音，单看 `result_playout_ended` 无法确认合成完整。
+`Voice studio backend tasks` 列出实际可用的调查类型。单次 Brave 搜索看 `lane=foreground`，网页调查要同时核对 `event=accepted task_type=web_research`（字段可能不相邻）、`lane=background` 和同一任务的 `web_snippets_received`。汇报就绪的 `web_url_count` 统计不同原始 URL 的数量，按任务对照[网页证据统计](#网页证据统计)。首帧前后按[交付时序](DESIGN.md#交付时序)核对，另查 `synthesis_end completed=True` 和客户端收音，单看 `result_playout_ended` 无法确认合成完整。
 
 `Voice studio MCP tools ready` 表示预加载流程结束。Brave 日志以 `voice_studio_mcp tool=brave` 开头。`startup_ready` 表示已发现搜索工具，实际调用要看 `call_finished` 或 `call_failed`。页面显示“已返回”只代表调用结束。遇到 `startup_failed` 先看 `stage`（配置、握手或获取工具列表）和 `reason`。缺少 Node.js 或本地入口时，安装 Node.js 后重新执行单独安装命令。网络失败时分别检查代理和证书。没有 Key 时不会启动搜索进程。GitHub 查询访问远端仓库，本地未推送的改动不会出现在结果中。
 
@@ -112,6 +112,26 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 - 只有 `result_released` 时，先看 `mode`。`foreground_llm` 需要后续 `llm_input`，`prepared_stream` 和 `prepared_text` 看 `report_text_to_tts`。再查 `synthesis_end` 和 `result_deferred`。按同一通话的 `version`、`attempt` 关联首帧，避免把插问答复的 `playout_start` 当成汇报。若已记录 `result_delivered` 仍听不到，检查打断、WebRTC 接收和浏览器播放。
 - 豆包 TTS 连接继续发送 WebSocket 心跳，并以 15 秒的消息接收超时判断连接是否还能输送数据。
 - 若豆包连接失败并报 `gaierror`，先验证 `openspeech.bytedance.com` 能否从服务进程所在环境解析，以及显式代理端口是否正在监听。
+
+### 网页证据统计
+
+阶段 3.2.1 随后台网页调查自动统计，无需额外配置。搜索日志中的 `web_evidence_summary`，按 `task_id` 与 `accepted`、`ready`、`invalidated` 对齐。每次后台网页调查退出时记录一次，包含主动取消和失败的任务。普通前台搜索和 GitHub 任务不会生成此事件。它独立于 `VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE` 的预算设置。
+
+```sh
+rg 'web_evidence_summary|web_snippets_received|mcp_call_started|tool_reused' log/pipecat-volc-timing.log
+```
+
+| 字段 | 统计口径 |
+| --- | --- |
+| `search_count` | 本次调查实际发起的搜索次数，含失败和发出后被取消的请求，不含命中缓存或被预算拦截的调用。 |
+| `raw_result_count` | 经格式校验且进入索引的摘要条数，含重复。搜索参数 `count` 限制网页结果，MCP 还可能附带其他类型的摘要。 |
+| `unique_url_count`、`unique_domain_count` | 按[规范化规则](HARNESS.md#网页证据观察)统计的不同地址和主机名数量。域名不同也可能是转载。 |
+| `unique_content_count`、`unique_evidence_count` | 前者按摘要指纹统计，后者按规范化地址与摘要指纹的组合统计。同一页返回两段不同内容会保留两份证据。 |
+| `duplicate_content_count`、`content_duplicate_ratio` | 有效摘要总数减去不同指纹数，再除以有效摘要总数得到重复比例。没有摘要时比例记为 0。 |
+| `processing_ms` | 本次任务内规范化、计算指纹和记录来源的累计毫秒数，不含联网、模型推理和播报。 |
+| `observation_errors` | 仅在索引记录异常时出现。此时统计可能不完整，原有搜索响应继续返回模型。 |
+
+`web_snippets_received` 来自 Worker 工具事件，命中缓存也可能出现，不能累加该事件推算真实搜索次数。汇总只包含统计量，原有调试日志仍可能含对话和搜索内容。数据例子见[阶段 3.2.1 验证记录](PROGRESS.md#网页证据观察验证)。
 
 ### 判定调查汇报的插话时机
 

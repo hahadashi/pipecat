@@ -23,6 +23,7 @@ flowchart TD
     Harness <-->|工具事件与汇报| Worker("后台 Worker · 独立上下文")
     Worker <-->|代码调查| Git("GitHub 只读工具")
     Worker <-->|网页调查| Web("Brave 搜索摘要")
+    Web -.->|仅后台新回包| Evidence("本次调查的证据统计")
     Harness -->|管理器附加版本与话轮| Gate("助手聚合器检查交付条件")
     Gate -->|同轮口语稿或首帧前保留的完整稿| TTS
     Gate -->|前台重述| History
@@ -35,7 +36,7 @@ flowchart TD
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class STT,LLM,TTS,History,Context front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class Manager,Harness,Worker task
+    class Manager,Harness,Worker,Evidence task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
     class Gate decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
@@ -59,7 +60,7 @@ flowchart TD
 
 ### 四条执行路径
 
-**阶段 3.1。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
+**阶段 3.2.1。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
 
 ```mermaid
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
@@ -78,6 +79,7 @@ flowchart TD
     M --> H("Harness")
     H --> W("后台 Agent")
     W <-->|按任务取证| G("GitHub 或 Brave MCP")
+    G -.->|仅后台 Brave 新回包| E("证据索引与统计")
     W --> B("结果交付检查")
     B -->|结合当前对话重述结论| P
     T --> O("TTS 播报")
@@ -89,7 +91,7 @@ flowchart TD
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class F,S,A,R front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class D,M,H,W,G task
+    class D,M,H,W,G,E task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
     class B decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
@@ -376,6 +378,8 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 阶段 3.1 根据 `TaskDefinition` 组合各自的工具、路由指引和证据策略。两个 Worker 类型复用相同的执行、缓存、预算与交付逻辑。网页调查按[搜索摘要规则](HARNESS.md#网页调查与前台搜索)检查可用证据，当前不抓取网页全文。
 
+阶段 3.2.1 为每次网页调查建立[独立证据索引](HARNESS.md#网页证据观察)。仅在后台取得新结果时记录来源，缓存命中和 Worker 回传不会增加证据数。索引只用于统计，模型仍收到原有的搜索结果。前台单次查询、GitHub 调查、预算与语音交付规则保持原样。
+
 阶段 2.3.B.3.3.2 在[自动恢复遗漏的调查](HARNESS.md#自动恢复遗漏的调查)基础上支持委派前补充要求和改查目标，默认仍为观察模式。如果只启用网页调查，系统不启动 GitHub 仲裁器。两种来源同时可用时，GitHub 仍可补派，网页调查只接受前台显式委派。每通电话同时保留一项调查。
 
 跨来源证据结构和预算尚未确定。详见 [目标架构](HARNESS.md#3-规划中的职责划分) 与 [实施计划](PROGRESS.md#通用化实施计划)。
@@ -427,6 +431,7 @@ flowchart TD
 | [volcengine_task_definition.py](../../examples/voice/volcengine_task_definition.py) | 任务注册、委派参数与默认策略。 |
 | [volcengine_github_files.py](../../examples/voice/volcengine_github_files.py) | GitHub 文件回执、资源身份、正文和完整性校验。 |
 | [volcengine_web_research.py](../../examples/voice/volcengine_web_research.py) | 网页调查任务定义、摘要解析、证据检查与汇报约束。 |
+| [volcengine_web_evidence.py](../../examples/voice/volcengine_web_evidence.py) | 任务内网页证据 ID、查询关联、URL 规范化和摘要指纹统计。 |
 | [volcengine_github_research.py](../../examples/voice/volcengine_github_research.py) | GitHub 调查提示词、工具名单、补丁识别与 SHA 引用判断。 |
 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |
 | [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标和工具参数。 |

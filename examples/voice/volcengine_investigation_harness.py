@@ -126,6 +126,15 @@ class InvestigationBudget:
             self.calls_started += 1
         return reason if blocked else None
 
+    def log_evidence_summary(self):
+        """Report attempts and evidence without letting telemetry disrupt worker cleanup."""
+        try:
+            if summary := self.policy.summary_event(self.calls_started):
+                kind, fields = summary
+                log_benchmark_event(self.task_id, kind, **fields)
+        except Exception as exc:
+            logger.warning("investigation summary_failed type={}", type(exc).__name__)
+
     def prepare_response(self, frame: LLMContextFrame):
         """Reserve the next inference for summarizing the existing context in enforce mode."""
         if not self.research_deadline or self._summary_reason is not None:
@@ -196,7 +205,7 @@ class InvestigationToolCache:
             else:
                 result, reusable = await fetch()
             if self._budget:
-                self._budget.policy.observe_tool_result(name, arguments, result)
+                self._budget.policy.observe_tool_fetch(name, arguments, result)
             if reusable:
                 self._results[key] = result
             return result
@@ -451,6 +460,7 @@ class InvestigationHarness:
                 try:
                     await backend.cancel(reason="investigation finished")
                 finally:
+                    budget.log_evidence_summary()
                     for call in calls.values():
                         await emit(
                             BackendToolCall("cancelled", call.function_name, call.tool_call_id)

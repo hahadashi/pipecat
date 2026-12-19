@@ -13,12 +13,16 @@ from datetime import UTC, datetime
 from typing import Any
 from urllib.parse import urlsplit
 
+from loguru import logger
+
 if __package__:
     from .volcengine_brave import TOOL
     from .volcengine_task_definition import EvidencePolicy, TaskDefinition
+    from .volcengine_web_evidence import WebEvidenceIndex
 else:
     from volcengine_brave import TOOL
     from volcengine_task_definition import EvidencePolicy, TaskDefinition
+    from volcengine_web_evidence import WebEvidenceIndex
 
 
 def _snippet(row: Any) -> dict[str, str] | None:
@@ -71,10 +75,12 @@ class BraveEvidencePolicy(EvidencePolicy):
 
     def __init__(self):
         self.urls: set[str] = set()
+        self.evidence = WebEvidenceIndex()
+        self._observation_errors = 0
 
-    def observe_tool_result(
-        self, name: str, arguments: Mapping[str, Any], result: Any
-    ) -> tuple[str, dict[str, Any]] | None:
+    def _accept_snippets(
+        self, name: str, result: Any
+    ) -> tuple[str | None, list[dict[str, str]]] | None:
         if name != TOOL or not isinstance(result, str):
             return None
         try:
@@ -86,11 +92,40 @@ class BraveEvidencePolicy(EvidencePolicy):
         rows = payload.get("results")
         if not isinstance(rows, list):
             return None
-        urls = {s["url"] for row in rows if (s := _snippet(row))}
-        if not urls:
+        snippets = [s for row in rows if (s := _snippet(row))]
+        if not snippets:
             return None
-        self.urls.update(urls)
-        return "web_snippets_received", {"url_count": len(urls)}
+        self.urls.update(s["url"] for s in snippets)
+        retrieved = payload.get("retrieved_at")
+        return retrieved if isinstance(retrieved, str) else None, snippets
+
+    def observe_tool_fetch(self, name: str, arguments: Mapping[str, Any], result: Any) -> None:
+        """Record fresh rows before the Worker echoes them with possibly different arguments."""
+        if batch := self._accept_snippets(name, result):
+            retrieved, snippets = batch
+            query = arguments.get("query")
+            try:
+                self.evidence.record(query if isinstance(query, str) else "", retrieved, snippets)
+            except Exception as exc:
+                # Optional observations must never prevent a successful tool response.
+                self._observation_errors += 1
+                logger.warning("web_evidence observation_failed type={}", type(exc).__name__)
+
+    def observe_tool_result(
+        self, name: str, arguments: Mapping[str, Any], result: Any
+    ) -> tuple[str, dict[str, Any]] | None:
+        """Preserve per-call events and the raw URL guard independently of deduplication."""
+        if batch := self._accept_snippets(name, result):
+            _, snippets = batch
+            return "web_snippets_received", {"url_count": len({s["url"] for s in snippets})}
+        return None
+
+    def summary_event(self, calls_started: int) -> tuple[str, dict[str, Any]]:
+        """Emit no raw query, text or URL."""
+        fields = self.evidence.summary(calls_started)
+        if self._observation_errors:
+            fields["observation_errors"] = self._observation_errors
+        return "web_evidence_summary", fields
 
     def review_text(self, text: str, *, final: bool) -> str:
         if not final:

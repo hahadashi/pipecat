@@ -2,7 +2,7 @@
 
 [整体架构](DESIGN.md) · [开发约束](AGENTS.md) · [实施进度](PROGRESS.md#待办与验收标准)
 
-**阶段 3.1 已接入网页调查。** 后台开关开启后，按工具可用性独立注册 GitHub 与 Brave。前台仍可直接搜索。每次调查使用单一来源。
+**阶段 3.2.1 已接入[网页证据观察](#网页证据观察)。** 后台开关开启后，按工具可用性独立注册 GitHub 与 Brave。前台仍可直接搜索。每次调查使用单一来源。
 
 ## 1. 目标与边界
 
@@ -28,6 +28,8 @@ flowchart TD
     H --> W(后台 Worker)
     W <-->|代码调查| G(GitHub 只读工具)
     W <-->|网页调查| B
+    B -.->|仅后台新回包| E(任务内网页证据索引)
+    E -.->|任务结束| S(汇总统计)
     W -->|工具事件和输出| H
     H -->|首句或完整结论| M
     M --> A(前台交付检查)
@@ -35,7 +37,7 @@ flowchart TD
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class F,B,C front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class D,M,H,W,G task
+    class D,M,H,W,G,E,S task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
     class A decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
@@ -93,7 +95,7 @@ flowchart TD
 
 [TaskDefinition](../../examples/voice/volcengine_task_definition.py) 固定任务名、委派与请求说明、后台提示词、工具名和证据策略工厂。启动时按 [GITHUB_RESEARCH](../../examples/voice/volcengine_github_research.py) 和 [BRAVE_RESEARCH](../../examples/voice/volcengine_web_research.py) 独立检查工具。每次运行都创建新的 `EvidencePolicy`、预算、缓存和 Worker。默认策略等待完整结论，工具目标字段默认为空。
 
-缓存调用在检查预算前记录请求，拿到结果后调用 `observe_tool_result`。Worker 回传最终工具事件时可重复观察同一结果。GitHub 策略使用集合记录 SHA 和文件坐标。基准事件包含 `patch_received`、`patch_commits`、`cited_patch_commits`、`complete_file_count` 和 `file_gap`。
+缓存未命中时先记录请求，检查预算后执行工具。新回包触发 `observe_tool_fetch`，默认委托给 `observe_tool_result`。Worker 回传最终工具事件时也会调用 `observe_tool_result`，这个方法必须保持幂等。GitHub 策略使用集合记录 SHA 和文件坐标。基准事件包含 `patch_received`、`patch_commits`、`cited_patch_commits`、`complete_file_count` 和 `file_gap`。
 
 下表列出当前两种调查。单一入口 `delegate(operation, task_type, request)` 的类型枚举来自已注册任务。开始或改查时，只有一种类型才允许自动补全。取消针对当前任务，无需指定类型。
 
@@ -111,10 +113,40 @@ flowchart TD
 ### 网页调查与前台搜索
 
 - **选择路径。** 查天气或找官网直接使用前台搜索。需要比较多方公开资料时，前台在原有推理里直接选择 `delegate(operation="start", task_type="web_research", request=...)`，无需预搜或额外分类。前台确认以成功受理的回执为准。
-- **复用连接。** 单个 Brave MCP 进程服务前后台。前台直接返回搜索文本。后台通过本次 Worker 的 `InvestigationToolCache` 计入预算，单次请求最多取三条网页结果。相同的有效参数共用一次成功查询。失败、取消、空响应不写缓存。传输层按调用 ID 关联结果。
+- **复用连接。** 单个 Brave MCP 进程服务前后台。前台直接返回搜索文本。后台通过本次 Worker 的 `InvestigationToolCache` 计入预算，请求的 `count` 上限为 3。MCP 还可能返回新闻、视频等条目，实际收到的有效摘要可能超过三条。相同的有效参数共用一次成功查询。失败、取消、空响应不写缓存。传输层按调用 ID 关联结果。
 - **证据边界。** `BraveEvidencePolicy` 为每次执行单独创建。按 MCP 文本块解析结果，保留带 HTTP(S) 地址、标题和非空描述的摘要，记录检索时间。未获取网页全文，检索时间不能证明发布时间。模型判断相关性，程序检查格式和本次是否取得摘要。没有合格摘要时不得播报模型生成的事实结论。有摘要也无法保证每个论断都被支持，来源时效与冲突校验留到 3.2。
 - **交付。** 网页任务等待完整结论。若同轮，走 `prepared_text`。若用户插问，等前台答完再交给前台重述。取消或替换后旧版本失效。保持首帧前可撤销、首帧后打断不续播。
 - **委派前恢复。** 任务定义的 `create_coordinator` 显式选择参与协调。目前仅 GitHub 注册。若多个任务同时提供策略，记录告警并关闭自动协调。网页委派本身和前台搜索都不会触发 GitHub 补派，前台已受理网页任务时也不能由迟到的建议覆盖。
+
+### 网页证据观察
+
+`BraveEvidencePolicy` 在每次执行时创建独立的 [WebEvidenceIndex](../../examples/voice/volcengine_web_evidence.py)。索引随本次调查释放，改查或补发的新任务从 E1 重新编号。编号表示本次任务内的首次记录顺序，跨任务不可比较。检索词、原始地址、标题、摘要和检索时间只在该索引的内存记录中关联，新增汇总事件只写计数、比例和耗时。
+
+```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
+flowchart TD
+    W(后台搜索请求) --> C{本次任务有缓存}
+    C -->|命中| R(原有工具结果)
+    C -->|未命中且预算允许| F(Brave MCP)
+    F -->|合格摘要| R
+    F -.->|新回包仅记录一次| I(规范化 URL 与摘要指纹)
+    I --> E(分配或复用证据 ID)
+    E --> P(保留每次查询和来源)
+    P -.->|任务结束| S(只输出统计)
+    R --> L(后台模型继续推理)
+    R -.->|Worker 回传| U(原始 URL 校验和工具事件)
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef record fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
+    class I,E,P,S record
+    classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
+    class C decision
+    linkStyle default stroke:#8195AE,stroke-width:1.6px
+```
+
+- **URL。** 将主机名转为小写，去除 `utm_source`、`utm_medium`、`utm_campaign`、`utm_term`、`utm_content` 和 `utm_id`。保留 HTTP 与 HTTPS 的区别、端口、路径、其他参数的顺序与值以及片段。不同子域名分开统计。
+- **摘要。** 去掉常见搜索高亮标签，解码 HTML 实体，合并连续空白后计算 SHA-256。保留数字、单位、大小写与否定词。措辞相近的资料仍可能属于不同摘要。
+- **关联。** 以规范化 URL 和摘要指纹的组合作为键。相同组合复用 ID 并追加来源记录。同一页的不同摘要、不同页面的相同摘要各自保留证据 ID。只在内容统计中合并相同指纹，交给模型的摘要条数、内容和顺序都保持原样。
+- **边界。** `observe_tool_fetch` 记录新回包，`observe_tool_result` 不累加观察计数。预算阻止、查询失败、未收到回包的取消和缓存复用都不新增摘要。Worker 退出时输出一次[网页证据统计](README.md#网页证据统计)。索引异常不改变原有证据检查或模型输入。时效、语义冲突、补查和事实核对留待后续阶段。
 
 ### 阶段 2 的路由与渐进式交互
 

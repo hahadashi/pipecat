@@ -439,10 +439,13 @@ async def test_simultaneous_searches_keep_frontend_out_of_worker_cache(studio):
         assert "预算" in await search_call(client, "new", cache)
         assert run.await_count == 2
         assert policy.urls == {"https://example.org/background"}
+        assert policy.summary_event(1)[1]["raw_result_count"] == 1
         fresh, other = search_cache(studio)
-        assert not other.urls
+        assert not other.urls and not other.evidence.entries
         await search_call(client, "background", fresh)
         assert run.await_count == 3
+        assert other.summary_event(1)[1]["raw_result_count"] == 1
+        assert policy.summary_event(1)[1]["raw_result_count"] == 1
 
 
 @pytest.mark.asyncio
@@ -469,6 +472,7 @@ async def test_search_failures_never_cached_or_used_as_evidence(studio, error):
         await search_call(client, "other", cache)
         assert run.await_count == 3
         assert policy.urls == {"https://example.org/valid"}
+        assert policy.summary_event(3)[1]["raw_result_count"] == 1
         assert "摘要" in policy.review_text("已经查到一部分。", final=True)
         assert not policy.can_stream_first_sentence("我查到了答案。")
 
@@ -531,4 +535,41 @@ async def test_cancelled_foreground_call_does_not_cancel_concurrent_worker_searc
             release.set()
         assert "worker" in worker.result()
         assert policy.urls == {"https://example.org/worker"}
+        (entry,) = policy.evidence.entries.values()
+        assert [o.query for o in entry.observations] == ["worker"]
         assert await search_call(client, "again") == snippet("again")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("observer_failure", [False, True])
+async def test_search_observation_preserves_model_input_and_cache(studio, observer_failure):
+    client = search_client(studio)
+    cache, policy = search_cache(studio, limit=1)
+    originals = [
+        {"url": "https://a.example/doc?utm_source=test", "title": "A", "description": "摘要"},
+        {"url": "https://a.example/doc", "title": "B", "description": "<strong>摘要</strong>"},
+        {"url": "https://b.example/doc", "title": "C", "description": "摘要"},
+    ]
+    if observer_failure:
+        policy.evidence.record = Mock(side_effect=ValueError("private text"))
+    with patch.object(
+        client, "_run_tool", return_value=search_result(studio, json.dumps(originals))
+    ) as run:
+        result = await search_call(client, "query", cache)
+        assert await search_call(client, "query", cache) == result
+        run.assert_awaited_once_with(brave.TOOL, {"query": "query", "count": 3})
+    payload = json.loads(result)
+    assert payload == {
+        "scope": "search_snippets",
+        "retrieved_at": payload["retrieved_at"],
+        "results": originals,
+    }
+    assert policy.report_metadata("")["web_url_count"] == 3
+    assert policy.review_text("根据摘要，结果如下。", final=True) == "根据摘要，结果如下。"
+    _, summary = policy.summary_event(run.await_count)
+    if observer_failure:
+        assert summary["observation_errors"] == 1
+    else:
+        assert summary["raw_result_count"] == 3
+        assert summary["unique_url_count"] == summary["unique_evidence_count"] == 2
+        assert summary["unique_content_count"] == 1

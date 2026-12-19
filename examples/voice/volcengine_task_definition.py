@@ -33,6 +33,14 @@ class EvidencePolicy:
         """Bound a streamed sentence or complete report to available evidence."""
         return text
 
+    def observe_tool_fetch(self, name: str, arguments: Mapping[str, Any], result: Any) -> None:
+        """Receive a fresh response once, before caching and Worker notification."""
+        self.observe_tool_result(name, arguments, result)
+
+    def summary_event(self, calls_started: int) -> tuple[str, dict[str, Any]] | None:
+        """Optionally publish aggregate telemetry once when the worker exits."""
+        return None
+
     def observe_tool_result(
         self, name: str, arguments: Mapping[str, Any], result: Any
     ) -> tuple[str, dict[str, Any]] | None:
