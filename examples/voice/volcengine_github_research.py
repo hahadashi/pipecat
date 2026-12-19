@@ -350,6 +350,49 @@ def _presentation(text: str, positions: dict[Candidate, int]) -> tuple[Candidate
     return ()
 
 
+_TARGET_REFERENCE = re.compile(
+    rf"(?:(?:最近|最新)的?\s*)?(?:{_INDEX.pattern}|{_POINTER.pattern}|{_SHA.pattern})(?:\s*的?提交)?",
+    re.I,
+)
+
+
+def _retarget_request(original, incoming, target, choices, selected, presented, quote):
+    """Move a single verified investigation to a different commit without copying the old ID."""
+    previous = coordination_target(original, choices, selected=selected)
+    if not previous or previous == target or not re.fullmatch("[a-f0-9]{40}", previous.key):
+        return None
+    if coordination_target(incoming, choices) != target:
+        return None
+    if presented and (
+        coordination_target(original, presented, selected=selected) != previous
+        or coordination_target(incoming, presented) != target
+    ):
+        return None
+    # A quote like “改查” proves no target. A bare ID alone could be a separate question.
+    if not quote or quote not in incoming or coordination_target(quote, choices) != target:
+        return None
+    if re.search(
+        r"取消|算了|别|不|停止|上游|下游|比较|对比|换仓库|切换|刷新|重新查|最新|最近", incoming
+    ):
+        return None
+    # Accept an explicit redirect only. Leave mixed requests, negations and alternatives
+    # to the foreground rather than silently dropping conditions from the second turn.
+    redirect = _TARGET_REFERENCE.sub("目标", incoming)
+    redirect = re.sub(r"[\s，,。！!、]", "", redirect.lower().replace(target.source.lower(), ""))
+    if not re.fullmatch(
+        r"(?:等一下|等下|等等|稍等|嗯|好|那|请|帮我|麻烦|一下){0,5}"
+        r"(?:把(?:调查)?目标)?(?:改查|改为|改成|换成|换到|换查|改看|改|还是|换)"
+        r"(?:帮我|去|深入|分析|调查|研究|核实|核对|查|看|一下|提交|的){0,8}目标(?:吧|好了|就行|即可)?",
+        redirect,
+    ):
+        return None
+    goal, count = _TARGET_REFERENCE.subn("该提交", original)
+    if count != 1:
+        return None
+    goal = re.sub(r"提交\s*该提交", "该提交", goal)
+    return f"限定仓库 {target.source}，目标提交 {target.key}。只调查该提交。调查要求：{goal}"
+
+
 class GitHubTargets(TargetContext):
     """Bind references to listed commits in assistant presentation order."""
 
@@ -591,20 +634,24 @@ class GitHubTargets(TargetContext):
         """Bind the original investigation to one verified commit without consuming the aside."""
         if not re.search(r"分析|调查|核实|核对|深入|研究|解读", original):
             return None
+        if not re.fullmatch("[a-f0-9]{40}", target.key):
+            return None
         if re.search(
             r"不用|不必|无需|取消|算了|先别|别再|改查|换成|改成|改为|停止|换仓库|切换仓库"
             r"|(?:不要?|别|不再)(?:再|继续|去)?(?:查|调查|分析|看|汇报|研究|核实|核对|解读)",
-            original + " " + incoming,
+            original if operation == "replace" else original + " " + incoming,
         ):
             return None
+        if operation == "replace":
+            return _retarget_request(
+                original, incoming, target, choices, selected, self.candidates, quote
+            )
         if (
             _INDEX.search(incoming)
             or _SHA.search(incoming)
             or _ALL.search(incoming)
             or _references_other_repository(incoming, target.source)
         ):
-            return None
-        if not re.fullmatch("[a-f0-9]{40}", target.key):
             return None
         if coordination_target(original, choices, selected=selected) != target:
             return None

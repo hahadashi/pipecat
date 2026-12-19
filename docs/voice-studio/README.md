@@ -152,7 +152,7 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `VOLCENGINE_DELEGATION_COORDINATOR_MODE` | `observe` | `observe` 仅记录建议，`resume` 只恢复未改变的 GitHub 单提交调查，`revise` 还支持合并补充要求，`off` 或未知值关闭协调，保留 B.2 |
+| `VOLCENGINE_DELEGATION_COORDINATOR_MODE` | `observe` | `observe` 仅记录建议，`resume` 只恢复未改变的 GitHub 单提交调查，`revise` 还支持委派前补充要求或改查另一笔，`off` 或未知值关闭协调，保留 B.2 |
 | `VOLCENGINE_COORDINATION_TIMEOUT_SECS` | 10 | 有限正数，非法值回退至 10 秒，窗口不超过原候选剩余有效期 |
 
 在 `delegation_coordinator` 中按同一会话、`origin_turn` 和 `turn` 对齐仲裁与前台。用 `intent_id` 关联连续插话，`revision` 是模拟修订号，`version` 是当前窗口观察到的实际受理版本。用 `action`、`reason`、`target_verified` 和 `conflict` 判断依据。取消时分别查看 `stop_tool` 和 `suppress_delivery`。这些字段仅表示建议。
@@ -162,7 +162,7 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 如需体验自动恢复，在 `.env` 中设置 `VOLCENGINE_DELEGATION_COORDINATOR_MODE=resume` 并重启。默认观察模式可用于同一句话的对照。为方便按同一意图排查，依次查看以下事件。
 
 1. `action=RESUME` 表示建议补派。若是 `KEEP / already_accepted`，前台已经受理，协调器无需启动任务。
-2. `event=resume outcome=accepted` 表示恢复成功。`revise` 模式下，`action=UPDATE` 仅为建议，`event=update outcome=accepted` 才表示合并要求后启动了一项调查。按同一 `intent_id` 查找 `investigation_benchmark` 的 `accepted` 事件，取得实际 `task_id` 和版本。补派直接进入管理器，前端不会多出一条模拟的 `delegate` 调用。
+2. `event=resume outcome=accepted` 表示恢复成功。`revise` 模式下，`action=UPDATE` 仅为建议，`event=update outcome=accepted` 才表示合并要求后启动了一项调查。`action=REPLACE` 同样只表示建议，`event=replace outcome=accepted` 表示委派前已按改查目标启动。按同一 `intent_id` 查找 `investigation_benchmark` 的 `accepted` 事件，取得实际 `task_id` 和版本。补派直接进入管理器，前端不会多出一条模拟的 `delegate` 调用。
 3. `stale` 或 `stale_intent` 表示轮次或候选失效，`occupied` 表示已有调查执行中或尚未交付，`unverified` 表示证据不足或有冲突，`unavailable` 表示入口不可用或仍待澄清，`failed` 表示启动异常。以上均不算成功受理。
 4. 按任务 ID 查看 `tool_called`、`ready`、`released`、`deferred` 和 `delivered`。流式首句可能先于 `ready` 放行。客户端是否开始和结束播放还需单独检查。详见[补派条件](HARNESS.md#自动恢复遗漏的调查)。
 
@@ -199,13 +199,16 @@ Windows PowerShell 使用项目虚拟环境，按实际位置替换录音目录�
 | `replace` | 01 + 04「改查第一笔」，放行后 | 首帧前旧版本失效，新任务独立受理并汇报。若进入目标澄清，单独标记 `clarification_required`。 |
 | `list` | 06「列出最近两笔提交」 | 前台调用 `list_commits` 并播放答复，无后台调查。 |
 | `cough` | 01 + 07 咳嗽，放行后 | 观察是否开口、是否形成定稿。 |
+| `retarget` | 01 + 04「改查第一笔」，前台开始查列表时 | 用 `--mode revise`。核对插话发生在受理前，只启动一项调查且读取第一笔的补丁。 |
 | `supplement` | 01 + 03「重点看看性能风险」，前台开始查列表时 | 可加 `--mode revise`。检查前台受理或自动补派的来源，人工复核是否只启动一次并在结论中采纳补充要求。 |
 
-验收 `replace` 时先确认谁查了列表。若前台 `RoutingLLM` 先调用 `list_commits`，对照原始列表、实际展示顺序、两次 `delegate` 的目标和后台 `get_commit` 的 SHA。若第一步就委派，只有后台查了列表，这通可以验证替换和交付，不能用来证明前台的[候选顺序](HARNESS.md#候选顺序与普通提及)正确。另查确认语是否真的提到了第二笔的 SHA 或标题。
+`retarget` 和 `supplement` 观察**委派前**插话。例如运行 `python -m scripts.volcengine_replay --mode revise --case retarget supplement --recordings "$clips"`。若模型直接委派或开口前已经受理，记为 `miss`。命中只记 `observed`，需结合原列表、Worker 请求、补丁和汇报内容核实语义。报告中的 `operations` 按受理顺序记录自动路径的 `resume`、`update` 或 `replace`，当前前台直接受理显示 `foreground`。本组输入若启动多次调查记为失败。
+
+`replace` 验证**委派后**的替换。验收时先确认谁查了列表。若前台 `RoutingLLM` 先调用 `list_commits`，对照原始列表、实际展示顺序、两次 `delegate` 的目标和后台 `get_commit` 的 SHA。若第一步就委派，只有后台查了列表，这通可以验证替换和交付，不能用来证明前台的[候选顺序](HARNESS.md#候选顺序与普通提及)正确。另查确认语是否真的提到了第二笔的 SHA 或标题。
 
 插话按[云端实际检测到开口时的区域](#判定调查汇报的插话时机)归类。举例来说，已经发出 02 录音，云端检测到开口前调查首帧却已送出，这次 `before-frame` 会记为 `miss`。等不到触发事件就不播放第二段。用 `--delay-ms` 调整触发后的等待时间（默认 40 ms），`--trigger-timeout` 限制等待触发事件的时间（90 秒），`--timeout` 限制最后一段录音结束后的观察时间（300 秒）。达到通过条件后再观察 `--settle` 秒（默认 4 秒），检查是否有重复交付。
 
-`--repeat 3` 将所选场景按顺序重复三轮。回放子进程启用后台调查、请求跟踪和语义仲裁观察，协调器默认为 `--mode resume`，可用 `--mode observe` 对照，或用 `--mode revise` 验证补充要求。多次运行时，模型选择、最新提交、网络时延都可能变化。
+`--repeat 3` 将所选场景按顺序重复三轮。回放子进程启用后台调查、请求跟踪和语义仲裁观察，协调器默认为 `--mode resume`，可用 `--mode observe` 对照，或用 `--mode revise` 验证补充要求和改查。多次运行时，模型选择、最新提交、网络时延都可能变化。
 
 ### 读取报告
 

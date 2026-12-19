@@ -265,6 +265,13 @@ class DelegationCoordinator:
         ):
             if self.resolve(text, original.presented, selected=selected) != target:
                 return Plan("CLARIFY", "conflicting_lists", conflict=bool(w.accepted))
+            if self.mode == "revise" and decision == "REPLACE" and not w.accepted:
+                # Agreement on the new position alone cannot prove which request is being edited.
+                prior = self.resolve(original.text, original.presented, selected=original.selected)
+                if not prior or prior != self.resolve(
+                    original.text, choices, selected=original.selected
+                ):
+                    return Plan("CLARIFY", "conflicting_original")
         if target is None:
             return Plan("CLARIFY", "unverified_target", conflict=bool(w.accepted))
         if w.accepted:
@@ -309,8 +316,11 @@ class DelegationCoordinator:
             return None
         if self.mode in ("resume", "revise") and w.decision == "CONTINUE":
             return "resume"
-        if self.mode == "revise" and w.decision == "AUGMENT":
-            return "update"
+        if self.mode == "revise":
+            if w.decision == "AUGMENT":
+                return "update"
+            if w.decision == "REPLACE":
+                return "replace"
         return None
 
     def _finish(self, plan):

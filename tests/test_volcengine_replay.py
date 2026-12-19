@@ -204,6 +204,19 @@ def test_supplement_needs_pending_intent_and_manual_review():
     assert assess("supplement", pending + [Event(1000, "accepted", "a", 1)])["status"] == "miss"
 
 
+def test_retarget_before_admission_does_not_count_an_accepted_replacement_as_a_hit():
+    pending = START + [Event(700, "lookup")] + INSERT + [Event(2500, "asr_final")]
+    accepted = Event(3500, "accepted", "a", 1, value="replace")
+    result = assess("retarget", pending + [accepted])
+    assert result["status"] == "observed" and result["operations"] == ["replace"]
+    assert assess("retarget", pending + [Event(1000, "accepted", "a", 1)])["status"] == "miss"
+    assert (
+        assess("retarget", pending + [accepted, Event(3600, "accepted", "b", 2)])["status"]
+        == "fail"
+    )
+    assert assess("retarget", [e for e in pending if e.kind != "lookup"])["status"] == "miss"
+
+
 def test_only_structured_log_events_are_parsed():
     prefix = "2026-12-18 10:02:03.004 | INFO     | example:log:12 - "
     message = 'investigation_benchmark {"event":"released","attempt":1,"task_id":"a","mode":"prepared_text"}'

@@ -31,6 +31,7 @@ CASES = {
     "replace": Scenario("首帧前改查，只播新版本", 1, 4, "released", "before-frame"),
     "list": Scenario("普通提交列表查询，不启动后台调查", 6),
     "cough": Scenario("观察放行后咳嗽的开口和转写", 1, 7, "released", "observe"),
+    "retarget": Scenario("观察前台查列表时改查第一笔", 1, 4, "lookup", "observe"),
     "supplement": Scenario("观察前台查列表时补充调查要求", 1, 3, "lookup", "observe"),
 }
 

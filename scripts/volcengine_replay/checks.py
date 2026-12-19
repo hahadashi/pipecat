@@ -152,6 +152,7 @@ def assess(name: str, events: list[Event]) -> dict:
             "window": actual,
             "tasks": len(tasks),
             "versions": [e.version for e in tasks],
+            "operations": [e.value or "foreground" for e in tasks],
             "task_ids": [e.task for e in tasks],
             "attempts": [e.attempt for e in events if e.kind == "released"],
             "delivery_mode": delivered.value if delivered else None,
@@ -196,10 +197,12 @@ def assess(name: str, events: list[Event]) -> dict:
         if not sent or not trigger or trigger.ms > sent.ms:
             return verdict("miss", "trigger_not_reached")
     if case.window == "observe":
-        if name == "supplement":
+        if name in ("supplement", "retarget"):
             if not opening or not final or (tasks and tasks[0].ms <= opening.ms):
                 return verdict("miss", "no_pending_interjection")
-            return verdict("observed", "supplement_needs_semantic_review")
+            if len(tasks) > 1:
+                return verdict("fail", "duplicate_investigation")
+            return verdict("observed", f"{name}_needs_semantic_review")
         return verdict(
             "observed",
             "cough_transcribed" if final else "cough_opened" if opening else "no_opening",
