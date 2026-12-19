@@ -2,7 +2,7 @@
 
 [整体架构](DESIGN.md) · [开发约束](AGENTS.md) · [实施进度](PROGRESS.md#待办与验收标准)
 
-**阶段 3.2.1 已接入[网页证据观察](#网页证据观察)。** 后台开关开启后，按工具可用性独立注册 GitHub 与 Brave。前台仍可直接搜索。每次调查使用单一来源。
+**阶段 3.2.2.2 支持切换[后台网页搜索数据源](#brave-数据源边界)。** 后台开关开启后，按工具可用性独立注册 GitHub 与 Brave。前台仍可直接搜索。每次调查使用单一来源。
 
 ## 1. 目标与边界
 
@@ -27,8 +27,10 @@ flowchart TD
     M -->|受理启动、替换或补派| H(InvestigationHarness)
     H --> W(后台 Worker)
     W <-->|代码调查| G(GitHub 只读工具)
-    W <-->|网页调查| B
-    B -.->|仅后台新回包| E(任务内网页证据索引)
+    W <-->|网页调查| P(后台搜索工具)
+    P <-->|默认 mcp| B
+    P <-->|可选 api| HTTP(Brave HTTP 客户端)
+    P -.->|仅后台新回包| E(任务内网页证据索引)
     E -.->|任务结束| S(汇总统计)
     W -->|工具事件和输出| H
     H -->|首句或完整结论| M
@@ -37,7 +39,7 @@ flowchart TD
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class F,B,C front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class D,M,H,W,G,E,S task
+    class D,M,H,W,G,E,S,P,HTTP task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
     class A decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
@@ -113,8 +115,8 @@ flowchart TD
 ### 网页调查与前台搜索
 
 - **选择路径。** 查天气或找官网直接使用前台搜索。需要比较多方公开资料时，前台在原有推理里直接选择 `delegate(operation="start", task_type="web_research", request=...)`，无需预搜或额外分类。前台确认以成功受理的回执为准。
-- **复用连接。** 单个 Brave MCP 进程服务前后台。前台直接返回搜索文本。后台通过本次 Worker 的 `InvestigationToolCache` 计入预算，请求的 `count` 上限为 3。MCP 还可能返回新闻、视频等条目，实际收到的有效摘要可能超过三条。相同的有效参数共用一次成功查询。失败、取消、空响应不写缓存。传输层按调用 ID 关联结果。
-- **证据边界。** `BraveEvidencePolicy` 为每次执行单独创建。按 MCP 文本块解析结果，保留带 HTTP(S) 地址、标题和非空描述的摘要，记录检索时间。未获取网页全文，检索时间不能证明发布时间。模型判断相关性，程序检查格式和本次是否取得摘要。没有合格摘要时不得播报模型生成的事实结论。有摘要也无法保证每个论断都被支持，来源时效与冲突校验留到 3.2。
+- **选择数据源。** 前台直接返回 MCP 搜索文本。后台默认复用同一 MCP 进程，也可单独使用 Brave HTTP 连接池。两者通过本次 Worker 的 `InvestigationToolCache` 计入预算，请求的 `count` 上限为 3。新闻、视频等附加条目可能使有效摘要超过三条。相同的有效参数共用一次成功查询。失败、取消、空响应不写缓存。
+- **证据边界。** `BraveEvidencePolicy` 为每次执行单独创建。两种实现统一校验搜索结果，保留带 HTTP(S) 地址、标题和非空描述的摘要，记录检索时间。未获取网页全文，检索时间不能证明发布时间。模型判断相关性，程序检查格式和本次是否取得摘要。没有合格摘要时不得播报模型生成的事实结论。有摘要也无法保证每个论断都被支持，来源时效与冲突校验留到 3.2。
 - **交付。** 网页任务等待完整结论。若同轮，走 `prepared_text`。若用户插问，等前台答完再交给前台重述。取消或替换后旧版本失效。保持首帧前可撤销、首帧后打断不续播。
 - **委派前恢复。** 任务定义的 `create_coordinator` 显式选择参与协调。目前仅 GitHub 注册。若多个任务同时提供策略，记录告警并关闭自动协调。网页委派本身和前台搜索都不会触发 GitHub 补派，前台已受理网页任务时也不能由迟到的建议覆盖。
 
@@ -127,9 +129,13 @@ flowchart TD
 flowchart TD
     W(后台搜索请求) --> C{本次任务有缓存}
     C -->|命中| R(原有工具结果)
-    C -->|未命中且预算允许| F(Brave MCP)
-    F -->|合格摘要| R
-    F -.->|新回包仅记录一次| I(规范化 URL 与摘要指纹)
+    C -->|未命中且预算允许| F{已注册的数据源}
+    F -->|mcp| M(共享 Brave MCP)
+    F -->|api| A(独立 Brave HTTP)
+    M --> V(校验并构建 SearchResponse)
+    A --> V
+    V -->|只缓存模型可见的主摘要| R
+    V -.->|新回包及可选元数据| I(规范化 URL 与摘要指纹)
     I --> E(分配或复用证据 ID)
     E --> P(保留每次查询和来源)
     P -.->|任务结束| S(只输出统计)
@@ -139,7 +145,7 @@ flowchart TD
     classDef record fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
     class I,E,P,S record
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
-    class C decision
+    class C,F decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
 ```
 
@@ -147,6 +153,24 @@ flowchart TD
 - **摘要。** 去掉常见搜索高亮标签，解码 HTML 实体，合并连续空白后计算 SHA-256。保留数字、单位、大小写与否定词。措辞相近的资料仍可能属于不同摘要。
 - **关联。** 以规范化 URL 和摘要指纹的组合作为键。相同组合复用 ID 并追加来源记录。同一页的不同摘要、不同页面的相同摘要各自保留证据 ID。只在内容统计中合并相同指纹，交给模型的摘要条数、内容和顺序都保持原样。
 - **边界。** `observe_tool_fetch` 记录新回包，`observe_tool_result` 不累加观察计数。预算阻止、查询失败、未收到回包的取消和缓存复用都不新增摘要。Worker 退出时输出一次[网页证据统计](README.md#网页证据统计)。索引异常不改变原有证据检查或模型输入。时效、语义冲突、补查和事实核对留待后续阶段。
+
+### Brave 数据源边界
+
+**阶段 3.2.2.2 已实现。** [三层采样](PROGRESS.md#brave-三层采样)确定了字段丢失的位置。[服务组装](../../examples/voice/volcengine-cascade.py)在启动时为 `web_research` 注册一个 `brave_web_search`，前台仍独立发现 MCP 工具。后台模型只选择搜索参数，不能切换数据源。
+
+| 环节 | 保留的信息 | 开发时需要注意 |
+| --- | --- | --- |
+| Brave API 的 `web.results` | 标题、地址、主摘要，部分结果还有页面日期、文章日期和补充摘要等 | [字段定义](https://api-dashboard.search.brave.com/api-reference/web/search/get)允许部分数据缺失。`page_age` 可能来自发布或最后修改时间。 |
+| [锁定版本的 Brave MCP](../../scripts/voice-studio/mcp/package.json) 2.2.0 | 普通网页转发 `title`、`url`、`description` 和可选 `extra_snippets` | 普通网页日期、来源展示名和内容类型在此处丢失。新闻和视频另有格式，不能套用普通网页结论。 |
+| [后台搜索解析](../../examples/voice/volcengine_web_research.py) | 检查并保留地址、标题和主摘要，外层添加检索范围和时间 | `retrieved_at` 只记录本地检索时刻。前台直接搜索不经过这次筛选。 |
+| [后台 HTTP 客户端](../../examples/voice/volcengine_brave_api.py) | 直接解析网页、新闻和视频，跳过 MCP 字段筛选 | 对齐 MCP 网页查询默认参数，不支持摘要密钥、Goggles 等扩展功能。没有网页结果时沿用无结果处理。 |
+
+[统一搜索接口](../../examples/voice/volcengine_search_provider.py)由 `BraveMCPClient` 和 `BraveAPIProvider` 实现。HTTP 模式先校验参数并补齐默认值，然后进入任务内互斥、缓存和预算检查。无效参数不发请求。查询失败时不自动换源重查，避免重复消耗预算。两种路径都受单次调用超时和任务取消控制。
+
+- **证据与模型分开。** `ObservedToolResult` 携带两份数据。`observe_tool_fetch` 在新回包时接收结构化结果。工具缓存、回调和 Worker 只收到 `scope`、`retrieved_at` 和由 `url`、`title`、`description` 组成的 `results`。固定时间后的[对照结果](PROGRESS.md#网页搜索数据源切换验证)逐字一致。
+- **按出现次数记录。** `observe` 将来源名、页面日期、文章日期、可读时间、语言、内容类型和补充摘要关联到各自的 `WebObservation`。同一 URL 与摘要再次出现仍可保留不同日期。MCP 未提供的字段留空。`off` 只保留阶段 3.2.1 的基础观察。两种模式都不请求网页正文。
+
+**3.2.2.3 与 3.2.2.4 规划。** 先观察来源类型和时间差异，验证后再评估将少量字段提供给模型。页面日期、文章日期、事件有效期和检索时间分开处理。日期缺失标记未知，多个字段不一致保留差异。页面类型和站点名称只能提供线索，具体主张是否过时或冲突还需要结合用户问题与证据内容判断。
 
 ### 阶段 2 的路由与渐进式交互
 

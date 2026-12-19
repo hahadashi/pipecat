@@ -4,70 +4,33 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Web research using the snippets returned by the Brave Search MCP."""
+"""Web research using task-local snippets returned by the selected Brave provider."""
 
 import json
 import re
 from collections.abc import Iterable, Mapping
-from datetime import UTC, datetime
 from typing import Any
-from urllib.parse import urlsplit
 
 from loguru import logger
 
 if __package__:
     from .volcengine_brave import TOOL
+    from .volcengine_search_provider import SearchError, SearchResponse, SearchResult, mcp_response
     from .volcengine_task_definition import EvidencePolicy, TaskDefinition
     from .volcengine_web_evidence import WebEvidenceIndex
 else:
     from volcengine_brave import TOOL
+    from volcengine_search_provider import SearchError, SearchResponse, SearchResult, mcp_response
     from volcengine_task_definition import EvidencePolicy, TaskDefinition
     from volcengine_web_evidence import WebEvidenceIndex
 
 
-def _snippet(row: Any) -> dict[str, str] | None:
-    """Accept only attributable search results, ignoring receipts and error messages."""
-    if not isinstance(row, dict):
-        return None
-    if not all(
-        isinstance(row.get(k), str) and row[k].strip() for k in ("title", "url", "description")
-    ):
-        return None
-    url = row["url"].strip()
-    try:
-        parts = urlsplit(url)
-        if (
-            parts.scheme not in ("http", "https")
-            or not parts.hostname
-            or parts.username is not None
-        ):
-            return None
-    except ValueError:
-        return None
-    return {"url": url, "title": row["title"].strip(), "description": row["description"].strip()}
-
-
 def search_evidence(chunks: Iterable[str]) -> str | None:
-    """Preserve MCP chunk boundaries. A search timestamp is not a publication date."""
-    results = []
-    for chunk in chunks:
-        try:
-            payload = json.loads(chunk)
-        except ValueError:
-            continue
-        for row in payload if isinstance(payload, list) else [payload]:
-            if snippet := _snippet(row):
-                results.append(snippet)
-    if not results:
+    """Format plain MCP chunks without retaining optional metadata."""
+    try:
+        return mcp_response(chunks, observe=False).model_text()
+    except SearchError:
         return None
-    return json.dumps(
-        {
-            "scope": "search_snippets",
-            "retrieved_at": datetime.now(UTC).isoformat(timespec="seconds"),
-            "results": results,
-        },
-        ensure_ascii=False,
-    )
 
 
 class BraveEvidencePolicy(EvidencePolicy):
@@ -80,8 +43,13 @@ class BraveEvidencePolicy(EvidencePolicy):
 
     def _accept_snippets(
         self, name: str, result: Any
-    ) -> tuple[str | None, list[dict[str, str]]] | None:
-        if name != TOOL or not isinstance(result, str):
+    ) -> tuple[str | None, tuple[SearchResult, ...]] | None:
+        if name != TOOL:
+            return None
+        if isinstance(result, SearchResponse):
+            self.urls.update(s.url for s in result.results)
+            return result.retrieved_at, result.results
+        if not isinstance(result, str):
             return None
         try:
             payload = json.loads(result)
@@ -92,10 +60,10 @@ class BraveEvidencePolicy(EvidencePolicy):
         rows = payload.get("results")
         if not isinstance(rows, list):
             return None
-        snippets = [s for row in rows if (s := _snippet(row))]
+        snippets = tuple(s for row in rows if (s := SearchResult.parse(row)))
         if not snippets:
             return None
-        self.urls.update(s["url"] for s in snippets)
+        self.urls.update(s.url for s in snippets)
         retrieved = payload.get("retrieved_at")
         return retrieved if isinstance(retrieved, str) else None, snippets
 
@@ -117,7 +85,7 @@ class BraveEvidencePolicy(EvidencePolicy):
         """Preserve per-call events and the raw URL guard independently of deduplication."""
         if batch := self._accept_snippets(name, result):
             _, snippets = batch
-            return "web_snippets_received", {"url_count": len({s["url"] for s in snippets})}
+            return "web_snippets_received", {"url_count": len({s.url for s in snippets})}
         return None
 
     def summary_event(self, calls_started: int) -> tuple[str, dict[str, Any]]:
@@ -143,6 +111,9 @@ class BraveEvidencePolicy(EvidencePolicy):
         return {"web_url_count": len(self.urls), "evidence_scope": "search_snippets"}
 
 
+BRAVE_DIRECT_ROUTING = "搜官网、天气、单条事实直接 brave_web_search。"
+
+
 BRAVE_RESEARCH = TaskDefinition(
     name="web_research",
     source="brave",
@@ -154,7 +125,7 @@ BRAVE_RESEARCH = TaskDefinition(
         "用户要求上网调研、对比多方资料、综合多个对象或明确后台搜网页时，第一步直接委派 web_research，"
         "不在前台预搜。追问时补全已知对象和要求，相对日期写清时间范围。保留用户原话中的篇幅限制，不增加调查维度。不要填提交选择字段。"
         "重述网页调查结论时，保留搜索摘要的范围，不加开场白，不增加细节。"
-        "搜官网、天气、单条事实直接 brave_web_search。仅基于搜索摘要，不能读取网页全文。"
+        f"{BRAVE_DIRECT_ROUTING}仅基于搜索摘要，不能读取网页全文。"
     ),
     system_prompt=(
         "你负责公开网页调查。必须先用 brave_web_search 搜索。只提交公开关键词，"

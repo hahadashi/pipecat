@@ -44,6 +44,8 @@ def studio(monkeypatch):
         "BRAVE_USE_SYSTEM_CA",
         "BRAVE_MCP_STARTUP_TIMEOUT_SECS",
         "BRAVE_MCP_CALL_TIMEOUT_SECS",
+        "VOLCENGINE_WEB_SEARCH_PROVIDER",
+        "VOLCENGINE_WEB_EVIDENCE_MODE",
     ):
         monkeypatch.delenv(key, raising=False)
     with patch("dotenv.load_dotenv", return_value=False):
@@ -573,3 +575,190 @@ async def test_search_observation_preserves_model_input_and_cache(studio, observ
         assert summary["raw_result_count"] == 3
         assert summary["unique_url_count"] == summary["unique_evidence_count"] == 2
         assert summary["unique_content_count"] == 1
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["observe", "off"])
+@pytest.mark.parametrize("source", ["mcp", "api"])
+async def test_worker_records_metadata_once_per_fetch_and_never_returns_it(
+    studio, monkeypatch, mode, source
+):
+    import httpx
+
+    monkeypatch.setenv("VOLCENGINE_WEB_EVIDENCE_MODE", mode)
+    monkeypatch.setenv("VOLCENGINE_WEB_SEARCH_PROVIDER", source)
+    data = dict(
+        json.loads(snippet("subject")),
+        extra_snippets=["private detail"],
+        page_age="2026-12-19",
+        profile={"name": "site"},
+        article={"date": "Dec 18, 2026"},
+    )
+    client = search_client(studio)
+    front = studio.FunctionSchema(brave.TOOL, "test", {}, [], client._tool_wrapper)
+    cache, policy = search_cache(studio, limit=1)
+    async with AsyncExitStack() as stack:
+        (tool,) = studio._web_research_tools(stack, [front])
+
+        async def call(**args):
+            reply = AsyncMock()
+            await tool.handler(
+                SimpleNamespace(
+                    function_name=brave.TOOL,
+                    app_resources=cache,
+                    tool_call_id="1",
+                    arguments=args,
+                    result_callback=reply,
+                )
+            )
+            reply.assert_awaited_once()
+            return reply.await_args.args[0]
+
+        async def delayed(*args, **kwargs):
+            await asyncio.sleep(0.01)
+            return httpx.Response(200, json={"web": {"results": [data]}})
+
+        with (
+            patch.object(
+                client, "_run_tool", return_value=search_result(studio, json.dumps(data))
+            ) as mcp,
+            patch.object(httpx.AsyncClient, "get", side_effect=delayed) as get,
+        ):
+            first, second = await asyncio.gather(call(query="q", count=10), call(query="q"))
+            assert first == second == await call(query="q", count=3)
+            assert json.loads(first)["results"] == [json.loads(snippet("subject"))]
+            assert "private detail" not in first and "page_age" not in first
+            assert "预算" in await call(query="next")
+            assert (get.await_count, mcp.await_count) == ((1, 0) if source == "api" else (0, 1))
+            if source == "api":
+                assert get.await_args.kwargs["params"]["count"] == 3
+                assert first == await call(query="q", country="US", search_lang="en")
+            policy.observe_tool_result(brave.TOOL, {"query": "q"}, first)
+            (entry,) = policy.evidence.entries.values()
+            (obs,) = entry.observations
+            fields = policy.summary_event(1)[1]
+            assert fields["raw_result_count"] == 1
+            if mode == "observe":
+                assert obs.metadata.page_age == "2026-12-19"
+                assert obs.metadata.extra_snippets == ("private detail",)
+                assert fields["source_name_count"] == fields["page_age_count"] == 1
+                assert fields["article_date_count"] == fields["extra_snippet_count"] == 1
+            else:
+                assert obs.metadata is None and "page_age_count" not in fields
+            assert "private" not in str(fields)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mcp_ok", [True, False])
+async def test_api_registration_independent_of_mcp_and_closes_once(studio, monkeypatch, mcp_ok):
+    monkeypatch.setenv("VOLCENGINE_BACKEND_AGENT", "1")
+    monkeypatch.setenv("VOLCENGINE_WEB_SEARCH_PROVIDER", "api")
+    clock = MagicMock()
+    clock.__aenter__.return_value.tools = AsyncMock(
+        return_value=studio.ToolsSchema(standard_tools=[])
+    )
+    front = studio.FunctionSchema(brave.TOOL, "front", {}, [], AsyncMock())
+    with (
+        patch.object(studio, "MCPClient", return_value=clock),
+        patch.object(studio, "load_brave_tools", return_value=[front] if mcp_ok else []),
+        patch.object(studio.BraveAPIProvider, "close", new_callable=AsyncMock) as close,
+    ):
+        async with studio.load_tools() as (tools, tasks):
+            assert list(tasks) == ["web_research"]
+            (tool,) = tasks["web_research"].tools
+            assert tool.name == brave.TOOL and tool.required == ["query"]
+            assert tool.handler is not front.handler
+            assert [t.name for t in tools.standard_tools] == ([brave.TOOL] if mcp_ok else [])
+            prompt = studio.frontend_instructions(tools, tasks)
+            assert "web_research" in prompt
+            assert (brave.TOOL in prompt) == mcp_ok
+            close.assert_not_awaited()
+        close.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "key,value",
+    [
+        ("BRAVE_API_KEY", ""),
+        ("BRAVE_PROXY", "ftp://invalid"),
+        ("VOLCENGINE_WEB_SEARCH_PROVIDER", "bad"),
+        ("VOLCENGINE_WEB_EVIDENCE_MODE", "enhance"),
+        ("BRAVE_MCP_CALL_TIMEOUT_SECS", "nan"),
+    ],
+)
+async def test_invalid_api_configuration_does_not_substitute_mcp(studio, monkeypatch, key, value):
+    monkeypatch.setenv("VOLCENGINE_WEB_SEARCH_PROVIDER", "api")
+    monkeypatch.setenv(key, value)
+    mcp = studio.FunctionSchema(brave.TOOL, "mcp", {}, [], AsyncMock())
+    async with AsyncExitStack() as stack:
+        assert not studio._web_research_tools(stack, [mcp])
+        assert mcp.name == brave.TOOL
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("end", ["cancel", "deadline", "invalid", "limit", "network"])
+async def test_http_cancel_and_failure_do_not_commit_or_reissue_search(studio, monkeypatch, end):
+    import httpx
+    from volcengine_investigation_harness import InvestigationBudget
+
+    monkeypatch.setenv("VOLCENGINE_WEB_SEARCH_PROVIDER", "api")
+    policy = studio.BRAVE_RESEARCH.create_evidence_policy()
+    budget = InvestigationBudget(
+        "pending", studio.InvestigationBudgetSettings(mode="enforce"), policy
+    )
+    budget.start()
+    cache = studio.InvestigationToolCache("pending", budget)
+    started, terminated = asyncio.Event(), asyncio.Event()
+
+    async def request(*args, **kwargs):
+        started.set()
+        if end == "network":
+            raise httpx.ConnectError("private")
+        if end == "limit":
+            return httpx.Response(429, text="private")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            terminated.set()
+
+    async with AsyncExitStack() as stack:
+        (tool,) = studio._web_research_tools(stack, [])
+        cb = AsyncMock()
+        params = SimpleNamespace(
+            function_name=brave.TOOL,
+            app_resources=cache,
+            tool_call_id="test",
+            arguments={"query": "" if end == "invalid" else "q"},
+            result_callback=cb,
+        )
+        if end == "deadline":
+            budget.research_deadline = asyncio.get_running_loop().time() + 0.05
+        with patch.object(httpx.AsyncClient, "get", side_effect=request) as get:
+            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                job = group.create_task(tool.handler(params))
+                if end == "cancel":
+                    await started.wait()
+                    job.cancel()
+            if end == "cancel":
+                assert job.cancelled()
+                cb.assert_not_awaited()
+            else:
+                cb.assert_awaited_once()
+                assert "private" not in str(cb.await_args)
+            if end in ("cancel", "deadline"):
+                assert terminated.is_set()
+            assert not policy.urls and not policy.evidence.entries
+            assert get.await_count == budget.calls_started == (0 if end == "invalid" else 1)
+        params.arguments = {"query": "q"}
+        budget.research_deadline = asyncio.get_running_loop().time() + 5
+        with patch.object(
+            httpx.AsyncClient,
+            "get",
+            return_value=httpx.Response(
+                200, json={"web": {"results": [json.loads(snippet("retry"))]}}
+            ),
+        ) as get:
+            await tool.handler(params)
+            get.assert_awaited_once()
+            assert policy.urls == {"https://example.org/retry"}

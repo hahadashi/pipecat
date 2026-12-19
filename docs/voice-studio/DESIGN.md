@@ -22,7 +22,7 @@ flowchart TD
     Manager --> Harness("InvestigationHarness")
     Harness <-->|工具事件与汇报| Worker("后台 Worker · 独立上下文")
     Worker <-->|代码调查| Git("GitHub 只读工具")
-    Worker <-->|网页调查| Web("Brave 搜索摘要")
+    Worker <-->|网页调查| Web("Brave MCP 或 HTTP API")
     Web -.->|仅后台新回包| Evidence("本次调查的证据统计")
     Harness -->|管理器附加版本与话轮| Gate("助手聚合器检查交付条件")
     Gate -->|同轮口语稿或首帧前保留的完整稿| TTS
@@ -60,7 +60,7 @@ flowchart TD
 
 ### 四条执行路径
 
-**阶段 3.2.1。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
+**阶段 3.2.2.2。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
 
 ```mermaid
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
@@ -78,7 +78,7 @@ flowchart TD
     C -->|resume 或 revise 且符合条件| M
     M --> H("Harness")
     H --> W("后台 Agent")
-    W <-->|按任务取证| G("GitHub 或 Brave MCP")
+    W <-->|按任务取证| G("GitHub MCP 或 Brave 搜索")
     G -.->|仅后台 Brave 新回包| E("证据索引与统计")
     W --> B("结果交付检查")
     B -->|结合当前对话重述结论| P
@@ -228,6 +228,7 @@ flowchart TD
 - [配置模块](../../examples/voice/volcengine_brave.py) 校验本地版本，读取已安装包的 `bin` 入口。服务直接以参数数组运行 Node.js，固定 stdio 和 `brave_web_search` 白名单。Brave 2.2.0 会从当前目录读 `.env`，因此将子进程工作目录设为独立的 mcp 目录。不要将根目录的凭证文件复制到该目录。
 - 服务启动依次加载时间、Brave 和 GitHub。Brave 的握手与工具发现共用一个超时。初始化期间由临时退出栈管理连接，成功后将关闭回调交给服务生命周期。失败时只释放搜索连接。超时后立即发起清理，SDK 等待子进程退出的时间不阻塞其他工具加载。服务退出时等待已登记的清理任务。
 - 通话共用服务已预加载的连接。单次搜索超时只停止等待本次调用，保留连接。错误返回给模型时使用简短提示，原始搜索结果、代理地址和凭证不写入新增的计时日志。只有上游提供明确的认证、TLS 或限流信息才能细分原因，单独的 `fetch failed` 归为网络错误。
+- [后台网页调查](HARNESS.md#brave-数据源边界)按配置只注册一种实现。默认随前台 MCP 发现结果一起启用。`api` 单独注册 HTTP 客户端，复用 Brave 专用代理、证书、凭证和调用超时。即使 Node.js 不可用，配置有效时仍可委派。注册成功仅说明本地就绪，鉴权和联网由实际请求验证。关闭服务时回收客户端。
 - 工作台就绪等待上限仍为 90 秒。Brave 的启动超时只覆盖搜索，其他服务的预加载时间需要另行计算。
 
 ## 后台调查与结果交付
@@ -254,7 +255,7 @@ flowchart TD
 | `InvestigationAggregator` 和 `InvestigationTTS` | 当前话轮、前台回复、待交付结论、合成上下文 | 在前台空闲时重新校验版本，选择直接合成或交给前台模型重述。 |
 | `_ReportAttempt` 和 `AudioPlayback` | 本次合成的编号、撤销与首帧状态 | 按合成上下文关联音频，经输出分块传到音轨。仅当前版本和当前尝试的首帧能确认交付。 |
 
-后台 Worker 在服务进程内运行。每次委派创建独立上下文和缓存，共用服务端预加载的 MCP 连接。GitHub 调查只可用 `list_commits`、`get_commit`、`get_file_contents`。网页调查只可用 `brave_web_search`，与前台共享连接，各自接收结果。Harness 通过 Pipecat 后端会话发送请求，接收 `BackendToolCall`、`BackendOutput` 和 `BackendIdle` 等事件。工具进度可以先显示，完整汇报取最后一条可播报且非思考内容的输出。原始工具历史留在后台。
+后台 Worker 在服务进程内运行。每次委派创建独立上下文和缓存，共用服务端预加载的 MCP 连接。GitHub 调查只可用 `list_commits`、`get_commit`、`get_file_contents`。网页调查只可用 `brave_web_search`，默认复用前台 MCP，也可为后台单独启用 HTTP API。Harness 通过 Pipecat 后端会话发送请求，接收 `BackendToolCall`、`BackendOutput` 和 `BackendIdle` 等事件。工具进度可以先显示，完整汇报取最后一条可播报且非思考内容的输出。原始工具历史留在后台。
 
 同一通电话里，`version` 判断调查是否有效，`origin_turn` 判断是否仍处于发起调查的话轮。插问时间只改变话轮，改查会使旧版本失效。`task_id` 用于跨日志关联一次调查，`tool_call_id` 标识单个工具调用。语音管道各模块没有共用一个全局轮次 ID。
 
@@ -336,12 +337,12 @@ sequenceDiagram
 
 ### 取证预算与收尾
 
-Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余调用次数和剩余取证时间。默认 `observe` 模式只记录触发预算的时点。启用 `enforce` 后，每次真正发出的 MCP 请求占用一个名额，任务内缓存命中直接复用。正在执行的查询达到取证截止时间时，会以未核实结束。到达次数或时间上限后，下一次模型推理使用已有工具结果。Harness 将 `tool_choice` 设为 `none`，提示模型区分已核实内容和证据缺口。
+Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余调用次数和剩余取证时间。默认 `observe` 模式只记录触发预算的时点。启用 `enforce` 后，每次获准发起的远端工具查询占用一个名额，任务内缓存命中直接复用。正在执行的查询达到取证截止时间时，会以未核实结束。到达次数或时间上限后，下一次模型推理使用已有工具结果。Harness 将 `tool_choice` 设为 `none`，提示模型区分已核实内容和证据缺口。
 
 | 环境变量 | 默认值 | 用途 |
 | --- | --- | --- |
 | `VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE` | `observe` | `observe` 记录预算决策，`enforce` 执行预算和收尾。 |
-| `VOLCENGINE_INVESTIGATION_MAX_MCP_CALLS` | `6` | 每项调查可发起的 MCP 请求次数。 |
+| `VOLCENGINE_INVESTIGATION_MAX_MCP_CALLS` | `6` | 每项调查可发起的远端工具查询次数，包括直接 HTTP 搜索。 |
 | `VOLCENGINE_INVESTIGATION_SUMMARY_RESERVE_SECS` | `20` | 默认取证窗口为 90 − 20 = 70 秒。取值大于 0 且小于 90。 |
 
 预算约束与回答质量分开判断。`observe` 仍受总执行窗口和单次工具超时约束。`enforce` 可限制外发请求并给下一次推理安排收尾，已经开始的模型推理仍可能占用预留时间。一次 `get_commit` 中至少有一个文件带非空 patch，程序就可以记录该提交。SHA 匹配能说明引用了哪个提交，无法证明每个文件的正文都已读取。证据缺口见[待办与验收标准](PROGRESS.md#待办与验收标准)。
@@ -378,7 +379,7 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 阶段 3.1 根据 `TaskDefinition` 组合各自的工具、路由指引和证据策略。两个 Worker 类型复用相同的执行、缓存、预算与交付逻辑。网页调查按[搜索摘要规则](HARNESS.md#网页调查与前台搜索)检查可用证据，当前不抓取网页全文。
 
-阶段 3.2.1 为每次网页调查建立[独立证据索引](HARNESS.md#网页证据观察)。仅在后台取得新结果时记录来源，缓存命中和 Worker 回传不会增加证据数。索引只用于统计，模型仍收到原有的搜索结果。前台单次查询、GitHub 调查、预算与语音交付规则保持原样。
+网页调查按任务建立[独立证据索引](HARNESS.md#网页证据观察)。仅在后台取得新结果时记录来源，缓存命中和 Worker 回传不会增加证据数。索引只用于统计，模型仍收到原有的搜索结果。前台单次查询、GitHub 调查、预算与语音交付规则保持原样。
 
 阶段 2.3.B.3.3.2 在[自动恢复遗漏的调查](HARNESS.md#自动恢复遗漏的调查)基础上支持委派前补充要求和改查目标，默认仍为观察模式。如果只启用网页调查，系统不启动 GitHub 仲裁器。两种来源同时可用时，GitHub 仍可补派，网页调查只接受前台显式委派。每通电话同时保留一项调查。
 
@@ -431,6 +432,8 @@ flowchart TD
 | [volcengine_task_definition.py](../../examples/voice/volcengine_task_definition.py) | 任务注册、委派参数与默认策略。 |
 | [volcengine_github_files.py](../../examples/voice/volcengine_github_files.py) | GitHub 文件回执、资源身份、正文和完整性校验。 |
 | [volcengine_web_research.py](../../examples/voice/volcengine_web_research.py) | 网页调查任务定义、摘要解析、证据检查与汇报约束。 |
+| [volcengine_search_provider.py](../../examples/voice/volcengine_search_provider.py) | 统一搜索接口、字段校验、可选元数据和模型输入白名单。 |
+| [volcengine_brave_api.py](../../examples/voice/volcengine_brave_api.py) | 仅后台可选的 HTTP 搜索、参数默认值和网络错误处理。 |
 | [volcengine_web_evidence.py](../../examples/voice/volcengine_web_evidence.py) | 任务内网页证据 ID、查询关联、URL 规范化和摘要指纹统计。 |
 | [volcengine_github_research.py](../../examples/voice/volcengine_github_research.py) | GitHub 调查提示词、工具名单、补丁识别与 SHA 引用判断。 |
 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |

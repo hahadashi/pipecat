@@ -18,11 +18,12 @@ after setting BRAVE_API_KEY. See docs/voice-studio/README.md for proxy settings.
 import asyncio
 import os
 import sys
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
+from typing import Any
 
 import volcengine_brave as brave
 from dotenv import load_dotenv
@@ -30,6 +31,7 @@ from loguru import logger
 from mcp import StdioServerParameters
 from mcp.client.session_group import StreamableHttpParameters
 from mcp.types import TextContent
+from volcengine_brave_api import BraveAPIProvider, BraveSearchRequest
 from volcengine_github_files import file_result
 from volcengine_github_research import (
     GITHUB_READ_TOOLS,
@@ -41,6 +43,7 @@ from volcengine_investigation_harness import (
     InvestigationBudgetSettings,
     InvestigationHarness,
     InvestigationToolCache,
+    ObservedToolResult,
 )
 from volcengine_investigations import (
     INVESTIGATION_REPORT_TEXT_TYPE,
@@ -50,8 +53,10 @@ from volcengine_investigations import (
     InvestigationUserAggregator,
 )
 from volcengine_output_guard import GuardedLLM
+from volcengine_search_provider import SearchError, SearchProvider, SearchResponse, mcp_response
 from volcengine_task_definition import RegisteredTask, TaskDefinition, register_tasks
-from volcengine_web_research import BRAVE_RESEARCH, search_evidence
+from volcengine_web_research import BRAVE_DIRECT_ROUTING, BRAVE_RESEARCH
+from volcengine_web_research import search_evidence as search_evidence
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
@@ -326,9 +331,11 @@ def frontend_instructions(tools: ToolsSchema, tasks: dict[str, RegisteredTask]) 
             "仅一项后台调查。按任务范围选择 delegate 的 task_type，request 保留用户的篇幅与格式要求。开始用 start，明确替换当前目标用 replace，取消或不用汇报用 cancel。独立的第二项调查先问是否替换。"
             "先调用再确认，按返回状态答复。仅成功受理或改查后说一句简短确认，插问不取消任务，结论只汇报一次。"
         )
-        rules.extend(
-            f"{name}：{task.definition.routing_instruction}" for name, task in tasks.items()
-        )
+        for name, task in tasks.items():
+            instruction = task.definition.routing_instruction
+            if task.definition.source == "brave" and brave.TOOL not in names:
+                instruction = instruction.replace(BRAVE_DIRECT_ROUTING, "")
+            rules.append(f"{name}：{instruction}")
     return "".join(rules)
 
 
@@ -522,76 +529,158 @@ def managed_mcp_tool(tool: FunctionSchema) -> FunctionSchema:
     return FunctionSchema(tool.name, tool.description, tool.properties, tool.required, call_tool)
 
 
+def _search_error(reason: str, lane: str, start: float, provider: str) -> str:
+    logger.warning(
+        "voice_studio_mcp tool=brave event=call_failed lane={} reason={} elapsed_ms={} provider={}",
+        lane,
+        reason,
+        round((monotonic() - start) * 1000),
+        provider,
+    )
+    return {
+        "timeout": "网页搜索超时，请稍后再试。",
+        "auth": "网页搜索服务鉴权失败。",
+        "no_results": "没有找到相关网页。",
+        "rate_limit": "网页搜索服务暂时限流。",
+        "invalid_arguments": "搜索参数无效，请检查关键词和搜索条件。",
+    }.get(reason, "网页搜索暂时不可用，未能核实搜索结果。")
+
+
+def _search_finished(lane: str, start: float, provider: str) -> None:
+    logger.info(
+        "voice_studio_mcp tool=brave event=call_finished lane={} elapsed_ms={} provider={}",
+        lane,
+        round((monotonic() - start) * 1000),
+        provider,
+    )
+
+
+async def _background_search(
+    params: FunctionCallParams,
+    provider: SearchProvider,
+    *,
+    observe: bool,
+) -> None:
+    """Keep both search transports inside the same task's cache and research budget."""
+    cache: InvestigationToolCache = params.app_resources
+    arguments = dict(params.arguments)
+    count = arguments.get("count")
+    arguments["count"] = min(count, 3) if type(count) is int and count > 0 else 3
+    try:
+        arguments = provider.prepare(arguments)
+    except SearchError as exc:
+        await params.result_callback(
+            _search_error(str(exc), "background", monotonic(), provider.provider_id)
+        )
+        return
+
+    async def fetch() -> tuple[ObservedToolResult | str, bool]:
+        start = monotonic()
+        try:
+            response = await provider.search(arguments, observe=observe)
+        except SearchError as exc:
+            return _search_error(str(exc), "background", start, provider.provider_id), False
+        _search_finished("background", start, provider.provider_id)
+        return ObservedToolResult(response.model_text(), response), True
+
+    await params.result_callback(await cache.call(params.function_name, arguments, fetch))
+
+
 class BraveMCPClient(MCPClient):
-    """Bound each search independently of the shared stdio connection's lifetime."""
+    """Share the stdio session across frontend tools and MCP-backed web research."""
+
+    provider_id = "mcp"
 
     def __init__(self, *, server_params: StdioServerParameters):
         """Limit the server to web search and validate the timeout before spawning Node."""
         super().__init__(server_params=server_params, tools_filter=[brave.TOOL])
         self._search_timeout = brave.timeout_seconds("BRAVE_MCP_CALL_TIMEOUT_SECS", 8)
+        self._observe = (
+            os.getenv("VOLCENGINE_WEB_EVIDENCE_MODE", "observe").strip().lower() == "observe"
+        )
 
     async def _tool_wrapper(self, params: FunctionCallParams) -> None:
-        """Share the session, but reserve evidence, caching and budget for the worker."""
-        cache = getattr(params, "app_resources", None)
-        if not isinstance(cache, InvestigationToolCache):
+        """Only workers have an investigation cache."""
+        if isinstance(getattr(params, "app_resources", None), InvestigationToolCache):
+            await _background_search(params, self, observe=self._observe)
+        else:
             await super()._tool_wrapper(params)
-            return
-        arguments = dict(params.arguments)
-        count = arguments.get("count")
-        arguments["count"] = min(count, 3) if type(count) is int and count > 0 else 3
 
-        async def fetch() -> tuple[str, bool]:
-            return await self._search(params.function_name, arguments, background=True)
+    def prepare(self, arguments: dict[str, Any]) -> dict[str, Any]:
+        """Let the MCP server apply its own optional defaults."""
+        return arguments
 
-        await params.result_callback(await cache.call(params.function_name, arguments, fetch))
+    async def search(self, arguments: Mapping[str, Any], *, observe: bool) -> SearchResponse:
+        """Parse only worker results, retaining the original frontend text path."""
+        return mcp_response(await self._chunks(brave.TOOL, arguments), observe=observe)
 
     async def _call_tool_text(self, function_name, arguments):
-        text, _ = await self._search(function_name, arguments, background=False)
-        return text
-
-    async def _search(
-        self, function_name: str, arguments: dict, *, background: bool
-    ) -> tuple[str, bool]:
-        lane = "background" if background else "foreground"
         start = monotonic()
         try:
+            text = "\n".join(await self._chunks(function_name, arguments))
+        except SearchError as exc:
+            return _search_error(str(exc), "foreground", start, self.provider_id)
+        _search_finished("foreground", start, self.provider_id)
+        return text
+
+    async def _chunks(self, name: str, arguments: Mapping[str, Any]) -> list[str]:
+        try:
             async with asyncio.timeout(self._search_timeout):
-                result, error = await self._run_tool(function_name, arguments)
+                result, error = await self._run_tool(name, arguments)
         except TimeoutError:
-            reason = "timeout"
-        else:
-            chunks = (
-                [item.text for item in result.content if isinstance(item, TextContent)]
-                if result
-                else []
-            )
-            if (
-                result
-                and not getattr(result, "is_error", getattr(result, "isError", True))
-                and not error
-            ):
-                text = search_evidence(chunks) if background else "\n".join(chunks)
-                if text and text.strip():
-                    logger.info(
-                        "voice_studio_mcp tool=brave event=call_finished lane={} elapsed_ms={}",
-                        lane,
-                        round((monotonic() - start) * 1000),
-                    )
-                    return text, True
-            reason = brave.failure_reason(error or " ".join(chunks))
-        logger.warning(
-            "voice_studio_mcp tool=brave event=call_failed lane={} reason={} elapsed_ms={}",
-            lane,
-            reason,
-            round((monotonic() - start) * 1000),
+            raise SearchError("timeout") from None
+        chunks = (
+            [item.text for item in result.content if isinstance(item, TextContent)]
+            if result
+            else []
         )
-        message = {
-            "timeout": "网页搜索超时，请稍后再试。",
-            "auth": "网页搜索服务鉴权失败。",
-            "no_results": "没有找到相关网页。",
-            "rate_limit": "网页搜索服务暂时限流。",
-        }.get(reason, "网页搜索暂时不可用，未能核实搜索结果。")
-        return message, False
+        if (
+            not result
+            or getattr(result, "is_error", getattr(result, "isError", True))
+            or error
+            or not any(chunk.strip() for chunk in chunks)
+        ):
+            raise SearchError(brave.failure_reason(error or " ".join(chunks)))
+        return chunks
+
+
+def _web_research_tools(
+    stack: AsyncExitStack, search_tools: list[FunctionSchema]
+) -> list[FunctionSchema]:
+    """Register a single worker provider independently of foreground MCP discovery."""
+    mode = os.getenv("VOLCENGINE_WEB_SEARCH_PROVIDER", "mcp").strip().lower()
+    try:
+        observe = brave.observe_metadata()
+        if mode == "mcp":
+            tools = [managed_mcp_tool(t) for t in search_tools]
+        elif mode == "api":
+            if not os.getenv("BRAVE_API_KEY", "").strip():
+                return []
+            provider = BraveAPIProvider(os.environ)
+            stack.push_async_callback(provider.close)
+
+            async def call(params: FunctionCallParams):
+                await _background_search(params, provider, observe=observe)
+
+            schema = BraveSearchRequest.model_json_schema()
+            tools = [
+                FunctionSchema(
+                    brave.TOOL,
+                    "Search public web pages for snippets. Use up to three web results.",
+                    schema["properties"],
+                    schema["required"],
+                    call,
+                )
+            ]
+        else:
+            raise brave.BraveConfigError("invalid_provider")
+    except Exception as exc:
+        reason = str(exc) if isinstance(exc, brave.BraveConfigError) else type(exc).__name__
+        logger.warning("web_research registration_failed reason={}", reason)
+        return []
+    if tools:
+        logger.info("web_research provider={} observe_metadata={}", mode, observe)
+    return tools
 
 
 async def load_brave_tools(stack: AsyncExitStack) -> list[FunctionSchema]:
@@ -696,7 +785,7 @@ async def load_tools(*, definitions=(GITHUB_RESEARCH, BRAVE_RESEARCH)):
         enable_backend = os.getenv("VOLCENGINE_BACKEND_AGENT") == "1"
         sources = {
             "clock": [managed_mcp_tool(t) for t in clock_tools],
-            "brave": [managed_mcp_tool(t) for t in search_tools],
+            "brave": _web_research_tools(stack, search_tools) if enable_backend else [],
         }
         github_token = os.getenv("GITHUB_PERSONAL_ACCESS_TOKEN")
         if github_token:

@@ -13,6 +13,11 @@ from dataclasses import dataclass, field
 from time import perf_counter_ns
 from urllib.parse import urlsplit
 
+if __package__:
+    from .volcengine_search_provider import SearchMetadata, SearchResult
+else:
+    from volcengine_search_provider import SearchMetadata, SearchResult
+
 # Keep business parameters, their order, escaped values and fragment-based routes intact.
 _TRACKING_KEYS = frozenset(
     {"utm_source", "utm_medium", "utm_campaign", "utm_term", "utm_content", "utm_id"}
@@ -48,6 +53,7 @@ class WebObservation:
     url: str
     title: str
     description: str
+    metadata: SearchMetadata | None = field(default=None, repr=False)
 
 
 @dataclass(slots=True)
@@ -62,18 +68,20 @@ class WebEvidence:
 
 
 class WebEvidenceIndex:
-    """Collect provenance per investigation. Only fresh MCP responses enter the index."""
+    """Collect provenance per investigation. Only fresh provider responses enter the index."""
 
     def __init__(self):
         self.entries: dict[tuple[str, str], WebEvidence] = {}
         self._processing_ns = 0
 
-    def record(self, query: str, retrieved_at: str | None, snippets: list[dict[str, str]]) -> None:
+    def record(
+        self, query: str, retrieved_at: str | None, snippets: tuple[SearchResult, ...]
+    ) -> None:
         """Associate every valid row with its source, including cross-query duplicates."""
         start = perf_counter_ns()
         for snippet in snippets:
-            url = normalize_url(snippet["url"])
-            digest = content_fingerprint(snippet["description"])
+            url = normalize_url(snippet.url)
+            digest = content_fingerprint(snippet.description)
             key = (url, digest)
             if key not in self.entries:
                 self.entries[key] = WebEvidence(
@@ -82,7 +90,9 @@ class WebEvidenceIndex:
                     domain=urlsplit(url).hostname or "",
                     content_hash=digest,
                 )
-            self.entries[key].observations.append(WebObservation(query, retrieved_at, **snippet))
+            self.entries[key].observations.append(
+                WebObservation(query, retrieved_at, **snippet.snippet(), metadata=snippet.metadata)
+            )
         self._processing_ns += perf_counter_ns() - start
 
     def summary(self, search_count: int) -> dict[str, int | float]:
@@ -91,7 +101,17 @@ class WebEvidenceIndex:
         rows = sum(len(e.observations) for e in entries)
         contents = len({e.content_hash for e in entries})
         duplicates = rows - contents
+        metadata = [o.metadata for e in entries for o in e.observations if o.metadata is not None]
+        coverage = {}
+        if metadata:
+            coverage = {
+                "page_age_count": sum(m.page_age is not None for m in metadata),
+                "article_date_count": sum(m.article_date is not None for m in metadata),
+                "source_name_count": sum(m.source_name is not None for m in metadata),
+                "extra_snippet_count": sum(len(m.extra_snippets) for m in metadata),
+            }
         return {
+            **coverage,
             "search_count": search_count,
             "raw_result_count": rows,
             "unique_url_count": len({e.normalized_url for e in entries}),

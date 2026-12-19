@@ -146,7 +146,9 @@ VOLCENGINE_BACKEND_AGENT=1
 
 ### Brave 后台网页调查
 
-完成上面的 Brave 安装，在 `.env` 中设置 `VOLCENGINE_BACKEND_AGENT=1` 后重启服务。只体验网页调查时无需配置 GitHub 令牌。
+默认沿用上面的 Brave 安装，在 `.env` 中设置 `VOLCENGINE_BACKEND_AGENT=1` 后重启服务。只体验网页调查时无需配置 GitHub 令牌。
+
+如果只想体验后台网页调查，也可以填写 `BRAVE_API_KEY`，开启后台 Agent，将 `VOLCENGINE_WEB_SEARCH_PROVIDER` 设为 `api` 后重启。此时后台可直接调用 Brave API，无需 Node.js。没有安装 Brave MCP 时从第 ② 步开始。详见[切换后台网页搜索](docs/voice-studio/README.md#切换后台网页搜索)。
 
 | 步骤 | 推荐对白与观察点 |
 | --- | --- |

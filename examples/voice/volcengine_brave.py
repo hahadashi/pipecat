@@ -70,14 +70,8 @@ def node_environment(config: Mapping[str, str], *, install: bool = False) -> dic
     else:
         env["BRAVE_API_KEY"] = config["BRAVE_API_KEY"]
 
-    proxy = config.get("BRAVE_PROXY", "").strip()
+    proxy = search_proxy(config)
     if proxy:
-        try:
-            url = urlsplit(proxy)
-            if url.scheme not in ("http", "https") or not url.hostname or url.port == 0:
-                raise ValueError
-        except ValueError:
-            raise BraveConfigError("invalid_proxy") from None
         env.update(HTTP_PROXY=proxy, HTTPS_PROXY=proxy)
         if install:
             env.update(npm_config_proxy=proxy, npm_config_https_proxy=proxy)
@@ -86,6 +80,26 @@ def node_environment(config: Mapping[str, str], *, install: bool = False) -> dic
 
     if config.get("BRAVE_USE_SYSTEM_CA") == "1":
         env["NODE_USE_SYSTEM_CA"] = "1"
+    if ca := extra_ca_file(config):
+        env["NODE_EXTRA_CA_CERTS"] = str(ca)
+    return env
+
+
+def search_proxy(config: Mapping[str, str]) -> str:
+    """Use only the dedicated Brave proxy for either search client."""
+    proxy = config.get("BRAVE_PROXY", "").strip()
+    if proxy:
+        try:
+            url = urlsplit(proxy)
+            if url.scheme not in ("http", "https") or not url.hostname or url.port == 0:
+                raise ValueError
+        except ValueError:
+            raise BraveConfigError("invalid_proxy") from None
+    return proxy
+
+
+def extra_ca_file(config: Mapping[str, str]) -> Path | None:
+    """Resolve the optional PEM bundle relative to the repository root."""
     extra_ca = config.get("BRAVE_EXTRA_CA_CERTS", "").strip()
     if extra_ca:
         # Both npm and Node run from MCP_DIR. Resolve relative paths at the repository root.
@@ -95,14 +109,22 @@ def node_environment(config: Mapping[str, str], *, install: bool = False) -> dic
                 raise BraveConfigError("ca_file_missing")
         except (OSError, ValueError, RuntimeError):
             raise BraveConfigError("ca_file_missing") from None
-        env["NODE_EXTRA_CA_CERTS"] = str(ca)
-    return env
+        return ca
+    return None
 
 
-def timeout_seconds(name: str, default: float) -> float:
+def observe_metadata() -> bool:
+    """Keep optional fields private until an explicit model enhancement is implemented."""
+    mode = os.getenv("VOLCENGINE_WEB_EVIDENCE_MODE", "observe").strip().lower()
+    if mode not in ("off", "observe"):
+        raise BraveConfigError("invalid_evidence_mode")
+    return mode == "observe"
+
+
+def timeout_seconds(name: str, default: float, *, config: Mapping[str, str] = os.environ) -> float:
     """Keep invalid timeouts from disabling the startup and call limits."""
     try:
-        value = float(os.getenv(name) or default)
+        value = float(config.get(name) or default)
     except ValueError:
         raise BraveConfigError("invalid_timeout") from None
     if not math.isfinite(value) or value <= 0:

@@ -163,6 +163,14 @@ class InvestigationBudget:
             )
 
 
+@dataclass(frozen=True, slots=True)
+class ObservedToolResult:
+    """Pass private evidence to the policy once, caching only the model-facing text."""
+
+    text: str
+    evidence: Any = field(repr=False)
+
+
 class InvestigationToolCache:
     """Reuse successful results for equivalent read-only calls within one investigation."""
 
@@ -177,7 +185,7 @@ class InvestigationToolCache:
         self,
         name: str,
         arguments: Mapping[str, Any],
-        fetch: Callable[[], Awaitable[tuple[str, bool]]],
+        fetch: Callable[[], Awaitable[tuple[str | ObservedToolResult, bool]]],
     ) -> str:
         """Return the tool response, storing it only when the fetch reports success."""
         key = (name, json.dumps(dict(arguments), sort_keys=True))
@@ -204,8 +212,12 @@ class InvestigationToolCache:
                     return "查询在取证窗口内未返回。请用此前取得的证据总结并说明缺失项。"
             else:
                 result, reusable = await fetch()
+            observation = result
+            if isinstance(result, ObservedToolResult):
+                observation = result.evidence
+                result = result.text
             if self._budget:
-                self._budget.policy.observe_tool_fetch(name, arguments, result)
+                self._budget.policy.observe_tool_fetch(name, arguments, observation)
             if reusable:
                 self._results[key] = result
             return result

@@ -30,7 +30,14 @@ def setup():
         sys.exit(f"请通过 {SETUP} 安装到本仓库的 .venv。")
     if find_spec("pip") is None:
         subprocess.run([sys.executable, "-m", "ensurepip"], check=True)
-    packages = ["-e", ".[runner,webrtc,mcp]", "websockets>=15", "python-dotenv>=1.2"]
+    packages = [
+        "-e",
+        ".[runner,webrtc,mcp]",
+        "websockets>=15",
+        "python-dotenv>=1.2",
+        "httpx>=0.27,<1",
+        "truststore>=0.10",
+    ]
     if os.name == "nt":
         packages.append("tzdata")
     subprocess.run([sys.executable, "-m", "pip", "install", *packages], cwd=ROOT, check=True)
@@ -111,6 +118,7 @@ def create_template():
             "BRAVE_MCP_CALL_TIMEOUT_SECS=8\nGITHUB_PERSONAL_ACCESS_TOKEN=\n"
             "# Enable web research with Brave, repository research with GitHub, or both.\n"
             "# VOLCENGINE_BACKEND_AGENT=1\n"
+            "VOLCENGINE_WEB_SEARCH_PROVIDER=mcp\nVOLCENGINE_WEB_EVIDENCE_MODE=observe\n"
             "# VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE=enforce\n"
         )
     print(f"已创建空白配置文件 {ENV_FILE}")
@@ -262,7 +270,12 @@ def main():
         try:
             node_entrypoint()
         except BraveConfigError as exc:
-            print(f"Brave 搜索不可用（{exc}），请安装 Node.js 并运行 {BRAVE_SETUP}。")
+            print(f"Brave MCP 不可用（{exc}），请安装 Node.js 并运行 {BRAVE_SETUP}。")
+            if (
+                env.get("VOLCENGINE_BACKEND_AGENT") == "1"
+                and env.get("VOLCENGINE_WEB_SEARCH_PROVIDER", "").strip().lower() == "api"
+            ):
+                print("后台网页调查已选择独立 API，不需要 Node.js。")
     if env.get("VOLCENGINE_BACKEND_AGENT") == "1" and not env.get("GITHUB_PERSONAL_ACCESS_TOKEN"):
         print("未配置 GITHUB_PERSONAL_ACCESS_TOKEN，后台 GitHub 调查不可用。")
     missing = [key for key in REQUIRED if not env.get(key, "").strip()]

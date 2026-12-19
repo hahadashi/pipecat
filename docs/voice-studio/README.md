@@ -14,7 +14,7 @@
 
 ## 本地运行
 
-在仓库根目录运行，推荐 Python 3.12。需要 Brave 搜索时再安装 Node.js 和 npm，推荐 Node.js 24.6 及以上的 24.x 版本。基础语音和时间工具不需要 Node.js。
+在仓库根目录运行，推荐 Python 3.12。前台搜索或默认的后台 Brave 搜索需要安装 Node.js 和 npm，推荐 Node.js 24.6 及以上的 24.x 版本。基础语音和时间工具不需要 Node.js。
 
 | 操作 | macOS | Windows PowerShell |
 | --- | --- | --- |
@@ -34,15 +34,31 @@
 | `VOLCENGINE_TTS_SPEAKER` | 可用的豆包 TTS 2.0 音色 ID。 |
 | `VOLCENGINE_VOICE_PROXY` | 可选。仅用于豆包 ASR 和 TTS 的显式代理，使用代理需要 `websockets` 15 或更新版本。留空时直连。曾在本机使用 `http://127.0.0.1:7897` 解决域名解析问题，实际端口以本机代理配置为准。 |
 | `BRAVE_API_KEY` | 可选。Brave 网页搜索凭证。留空跳过搜索。 |
-| `BRAVE_PROXY` | 可选。仅供 Brave 的 npm 安装和 Node.js 搜索进程使用。填写完整的 HTTP 或 HTTPS 代理地址。 |
+| `BRAVE_PROXY` | 可选。供 Brave 的 npm 安装、Node.js 搜索和 Python 直连 API 使用。填写完整的 HTTP 或 HTTPS 代理地址。 |
 | `BRAVE_USE_SYSTEM_CA` | 默认 `0`。设为 `1` 时额外信任系统证书库，保持 TLS 校验开启。 |
 | `BRAVE_EXTRA_CA_CERTS` | 可选。额外信任的 PEM 证书文件，使用绝对路径或相对仓库根目录的路径。 |
 | `BRAVE_MCP_STARTUP_TIMEOUT_SECS` | 默认 10 秒，包含握手和获取工具列表。超时后释放搜索客户端，继续启动。 |
-| `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，限制单次搜索请求。超时后向模型返回失败提示。 |
+| `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，同时限制 MCP 和 HTTP API 单次搜索。超时后向模型返回失败提示。 |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
+| `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
+| `VOLCENGINE_WEB_EVIDENCE_MODE` | 默认 `observe`，额外记录可用的来源和时间等字段。`off` 仅保留基础统计。两种模式下模型都只看到原有工具结果格式。 |
 | `VOLCENGINE_BACKGROUND_DEMO` | 默认关闭。设为 `1` 后可以单独测试原生异步工具。 |
 | `VOLCENGINE_STREAM_INVESTIGATION_REPORT` | 默认 `1`，允许有证据支撑的 GitHub 调查首句提前送 TTS。设为 `0` 等待完整稿。网页调查始终等待完整稿。 |
+
+### 切换后台网页搜索
+
+在根目录 `.env` 中保留 `BRAVE_API_KEY`，将下列配置改好后重启服务。使用 `api` 时，后台独立于 Node.js。只用后台时可以通过安装脚本的 `--python-only`（Windows 为 `-PythonOnly`）准备 Python 依赖。若还要问天气或单次搜索，请保留 Brave MCP。
+
+```dotenv
+VOLCENGINE_BACKEND_AGENT=1
+VOLCENGINE_WEB_SEARCH_PROVIDER=api
+VOLCENGINE_WEB_EVIDENCE_MODE=observe
+```
+
+启动日志应包含 `web_research provider=api observe_metadata=True` 和后台任务 `web_research`。委派后核对 `call_finished` 的 `lane=background` 和 `provider=api`。普通查询仍显示 `lane=foreground` 和 `provider=mcp`。旧日志前缀 `voice_studio_mcp` 与预算事件名 `mcp_call_started` 对两种模式均保留。API 失败不会自动再发 MCP 请求。改回 `mcp` 后重启即可恢复原路径。
+
+两项配置只接受表中列出的值。无效值会禁用后台网页调查，日志记录 `web_research registration_failed`，不影响其他已注册能力。`api` 使用独立的 HTTP 连接池，不继承通用 `HTTPS_PROXY`。系统证书选项使用 `truststore`，旧环境缺失依赖时重新执行 Python 安装步骤。
 
 ### 办公网的 Brave 配置
 
@@ -57,7 +73,7 @@ BRAVE_USE_SYSTEM_CA=1
 
 ### 启动与冒烟测试
 
-也可以绕过启动脚本，手动运行以下 macOS 命令。体验调查时设置 `VOLCENGINE_BACKEND_AGENT=1`，准备 Brave 搜索组件和 Key 或 GitHub 读取凭证，也可同时配置两者。
+也可以绕过启动脚本，手动运行以下 macOS 命令。体验调查时设置 `VOLCENGINE_BACKEND_AGENT=1`，准备 Brave Key（默认路径还需要 MCP 组件）或 GitHub 读取凭证，也可同时配置两者。
 
 ```sh
 mkdir -p log
@@ -79,7 +95,7 @@ mkdir -p log
 
 `Voice studio backend tasks` 列出实际可用的调查类型。单次 Brave 搜索看 `lane=foreground`，网页调查要同时核对 `event=accepted task_type=web_research`（字段可能不相邻）、`lane=background` 和同一任务的 `web_snippets_received`。汇报就绪的 `web_url_count` 统计不同原始 URL 的数量，按任务对照[网页证据统计](#网页证据统计)。首帧前后按[交付时序](DESIGN.md#交付时序)核对，另查 `synthesis_end completed=True` 和客户端收音，单看 `result_playout_ended` 无法确认合成完整。
 
-`Voice studio MCP tools ready` 表示预加载流程结束。Brave 日志以 `voice_studio_mcp tool=brave` 开头。`startup_ready` 表示已发现搜索工具，实际调用要看 `call_finished` 或 `call_failed`。页面显示“已返回”只代表调用结束。遇到 `startup_failed` 先看 `stage`（配置、握手或获取工具列表）和 `reason`。缺少 Node.js 或本地入口时，安装 Node.js 后重新执行单独安装命令。网络失败时分别检查代理和证书。没有 Key 时不会启动搜索进程。GitHub 查询访问远端仓库，本地未推送的改动不会出现在结果中。
+`Voice studio MCP tools ready` 表示预加载流程结束。Brave 日志以 `voice_studio_mcp tool=brave` 开头。`startup_ready` 表示已发现前台 MCP 搜索工具，实际调用要看 `call_finished` 或 `call_failed`。页面显示“已返回”只代表调用结束。遇到 `startup_failed` 先看 `stage`（配置、握手或获取工具列表）和 `reason`。缺少 Node.js 或本地入口时，安装 Node.js 后重新执行单独安装命令。网络失败时分别检查代理和证书。没有 Key 时不会启动搜索进程。GitHub 查询访问远端仓库，本地未推送的改动不会出现在结果中。
 
 ## 指标与排查
 
@@ -128,10 +144,12 @@ rg 'web_evidence_summary|web_snippets_received|mcp_call_started|tool_reused' log
 | `unique_url_count`、`unique_domain_count` | 按[规范化规则](HARNESS.md#网页证据观察)统计的不同地址和主机名数量。域名不同也可能是转载。 |
 | `unique_content_count`、`unique_evidence_count` | 前者按摘要指纹统计，后者按规范化地址与摘要指纹的组合统计。同一页返回两段不同内容会保留两份证据。 |
 | `duplicate_content_count`、`content_duplicate_ratio` | 有效摘要总数减去不同指纹数，再除以有效摘要总数得到重复比例。没有摘要时比例记为 0。 |
+| `source_name_count`、`page_age_count`、`article_date_count` | 开启元数据观察且有合格结果时，统计各字段非空的结果条数。页面日期可能来自最后修改时间，未做时效性判定。 |
+| `extra_snippet_count` | 同一条件下记录补充摘要总段数，不计作独立页面，也不添加到后台模型上下文。 |
 | `processing_ms` | 本次任务内规范化、计算指纹和记录来源的累计毫秒数，不含联网、模型推理和播报。 |
 | `observation_errors` | 仅在索引记录异常时出现。此时统计可能不完整，原有搜索响应继续返回模型。 |
 
-`web_snippets_received` 来自 Worker 工具事件，命中缓存也可能出现，不能累加该事件推算真实搜索次数。汇总只包含统计量，原有调试日志仍可能含对话和搜索内容。数据例子见[阶段 3.2.1 验证记录](PROGRESS.md#网页证据观察验证)。
+`web_snippets_received` 来自 Worker 工具事件，命中缓存也可能出现，不能累加该事件推算真实搜索次数。汇总只包含统计量，原有调试日志仍可能含对话和搜索内容。数据例子见[基础统计](PROGRESS.md#网页证据观察验证)和[两种数据源对照](PROGRESS.md#网页搜索数据源切换验证)。
 
 ### 判定调查汇报的插话时机
 
