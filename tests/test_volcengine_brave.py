@@ -536,6 +536,54 @@ async def test_simultaneous_searches_keep_frontend_out_of_worker_cache(studio):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["observe", "enforce"])
+async def test_web_budget_closes_after_six_attempts_with_partial_evidence(studio, mode):
+    from volcengine_investigation_harness import InvestigationBudget
+
+    client = search_client(studio)
+    policy = studio.BRAVE_RESEARCH.create_evidence_policy()
+    settings = studio.InvestigationBudgetSettings(mode=mode, max_mcp_calls=6)
+    budget = InvestigationBudget("web", settings, policy)
+    budget.start()
+    cache = studio.InvestigationToolCache("web", budget)
+    context = studio.LLMContext()
+    frame = studio.LLMContextFrame(context)
+
+    async def fetch(name, args):
+        await asyncio.sleep(0)
+        if args["query"] == "timeout":
+            raise TimeoutError
+        return search_result(studio, snippet(args["query"]))
+
+    with patch.object(client, "_run_tool", side_effect=fetch) as run:
+        for query in ("a", "b", "timeout", "c", "d"):
+            await search_call(client, query, cache)
+        budget.prepare_response(frame)
+        assert context.tool_choice != "none" and not context.get_messages()
+        assert run.await_count == budget.calls_started == 5
+
+        # The last batch spans the limit and also reuses a previous success.
+        results = await asyncio.gather(
+            *(search_call(client, query, cache) for query in ("e", "f", "a"))
+        )
+        assert json.loads(results[2])["results"][0]["title"] == "a"
+        allowed = 6 if mode == "enforce" else 7
+        assert run.await_count == budget.calls_started == allowed
+        assert sum("预算" in text for text in results) == 7 - allowed
+        assert len(policy.urls) == allowed - 1
+        assert "https://example.org/a" in policy.urls
+
+    budget.prepare_response(frame)
+    budget.prepare_response(frame)
+    if mode == "enforce":
+        assert context.tool_choice == "none"
+        (instruction,) = context.get_messages()
+        assert "仍缺失" in instruction["content"]
+    else:
+        assert context.tool_choice != "none" and not context.get_messages()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("error", ["timeout", "empty", "malformed", "authentication", "network"])
 async def test_search_failures_never_cached_or_used_as_evidence(studio, error):
     client = search_client(studio)

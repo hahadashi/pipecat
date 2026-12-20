@@ -172,6 +172,12 @@ rg 'web_evidence_summary|web_snippets_received|mcp_call_started|tool_reused' log
 
 核对一次通话时，先从 `accepted` 确认 `task_type=web_research`，再按同一 `task_id` 对齐 `web_evidence_summary`、`ready`、`delivered` 和 `playout_ended`。时间插问会产生新的用户话轮，原调查仍可继续。比较耗时时，区分受理到结论就绪、就绪到首帧和前台停播到首帧。证据模式 `enhance` 与收尾模式 `observe` 可以同时生效，此时达到预算阈值只记录 `research_summary_observed`，后续仍可发出搜索请求。
 
+复核[网页调查预算对照](PROGRESS.md#网页调查预算对照)时，按[预算配置](DESIGN.md#取证预算与收尾)将 `VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE` 设为 `enforce` 并重启。先从 `research_budget_configured` 确认模式和上限，再逐项检查。
+
+- `web_evidence_summary.search_count` 计入已发出但失败的搜索。`tool_called` 还可能包括缓存命中或被拦截的请求。
+- `research_summary_started` 带 `reason=mcp_call_limit` 表示达到次数上限，`research_deadline` 表示取证时间用尽。模型恰好用完预算就进入总结时，`block` 次数可以为零。未用完预算主动结束时，两种事件都可能没有。
+- 核对 `ready.outcome` 和最终汇报的对象、时间及证据缺口，再看 `delivered` 与 `playout_ended`。预算配置也会作用于后台 GitHub 调查，前台直接搜索不受影响。
+
 ### 判定调查汇报的插话时机
 
 先按通话和 `version` 找到调查，再按 `attempt` 对齐该次放行和首帧。`attempt` 在同一通话内递增，只有同一版本再次放行才属于重试。以服务端收到用户开口事件的时刻判断。
