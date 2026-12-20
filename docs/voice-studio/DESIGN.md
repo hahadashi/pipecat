@@ -6,6 +6,8 @@
 
 ## 总体架构
 
+用浏览器打开[五层架构与业务场景执行路径](architecture.html)，可以对照查看各层职责和四类请求的去向。下图进一步展示实际管道中的上下文、结果回传和播放控制。
+
 ```mermaid
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
 flowchart TD
