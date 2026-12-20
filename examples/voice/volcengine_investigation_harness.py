@@ -11,7 +11,8 @@ import hashlib
 import json
 import re
 from collections import deque
-from collections.abc import Awaitable, Callable, Mapping
+from collections.abc import Awaitable, Callable, Iterator, Mapping
+from contextlib import contextmanager, nullcontext
 from dataclasses import dataclass, field
 from time import monotonic_ns
 from typing import Any, Literal
@@ -67,6 +68,17 @@ class InvestigationBudgetSettings(BaseModel):
     summary_reserve_secs: float = Field(default=20, gt=0, lt=INVESTIGATION_TIMEOUT_SECS)
 
 
+@dataclass(slots=True)
+class _ResearchBatch:
+    """One group of tool proposals, including calls served locally."""
+
+    size: int
+    started_ns: int
+    remote_calls: int = 0
+    in_flight: int = 0
+    peak: int = 0
+
+
 class InvestigationBudget:
     """Track one task's research allowance and start a tool-free summary when it runs out."""
 
@@ -83,6 +95,56 @@ class InvestigationBudget:
         self.started_at = 0.0
         self.research_deadline = 0.0
         self._summary_reason: str | None = None
+        self._round = 0
+        self._batch_index = 0
+        self._batch: _ResearchBatch | None = None
+
+    def start_inference(self) -> None:
+        """Count actual model responses, including the final tool-free summary."""
+        self._round += 1
+        log_benchmark_event(
+            self.task_id,
+            "research_inference",
+            inference_round=self._round,
+            remaining_budget=max(0, self.settings.max_mcp_calls - self.calls_started),
+        )
+
+    def start_batch(self, size: int) -> None:
+        """Count both directions of a broadcast FunctionCallsStartedFrame only once."""
+        if self._batch is None and size:
+            self._batch_index += 1
+            self._batch = _ResearchBatch(size, monotonic_ns())
+
+    @contextmanager
+    def remote_call(self) -> Iterator[None]:
+        """Measure overlapping provider calls after validation, deduplication and admission."""
+        batch = self._batch
+        if batch:
+            batch.remote_calls += 1
+            batch.in_flight += 1
+            batch.peak = max(batch.peak, batch.in_flight)
+        try:
+            yield
+        finally:
+            if batch:
+                batch.in_flight -= 1
+
+    def finish_batch(self, *, completed: bool) -> None:
+        """Measure until the grouped results return to the model, or the run exits."""
+        batch, self._batch = self._batch, None
+        if batch:
+            log_benchmark_event(
+                self.task_id,
+                "research_batch",
+                inference_round=self._round,
+                search_batch=self._batch_index,
+                batch_size=batch.size,
+                remote_calls=batch.remote_calls,
+                parallelism=batch.peak,
+                batch_elapsed_ms=round((monotonic_ns() - batch.started_ns) / 1_000_000, 1),
+                remaining_budget=max(0, self.settings.max_mcp_calls - self.calls_started),
+                completed=completed,
+            )
 
     def start(self):
         now = asyncio.get_running_loop().time()
@@ -137,6 +199,7 @@ class InvestigationBudget:
 
     def prepare_response(self, frame: LLMContextFrame):
         """Reserve the next inference for summarizing the existing context in enforce mode."""
+        self.finish_batch(completed=True)
         if not self.research_deadline or self._summary_reason is not None:
             return
         reason = self._reason(asyncio.get_running_loop().time())
@@ -200,18 +263,19 @@ class InvestigationToolCache:
                 log_benchmark_event(self._task_id, "tool_reused", tool=name)
                 return self._results[key]
             log_benchmark_event(self._task_id, "mcp_call_started", tool=name)
-            if self._budget and self._budget.settings.mode == "enforce":
-                timeout = asyncio.timeout_at(self._budget.research_deadline)
-                try:
-                    async with timeout:
-                        result, reusable = await fetch()
-                except TimeoutError:
-                    if not timeout.expired():
-                        raise
-                    log_benchmark_event(self._task_id, "research_tool_deadline", tool=name)
-                    return "查询在取证窗口内未返回。请用此前取得的证据总结并说明缺失项。"
-            else:
-                result, reusable = await fetch()
+            with self._budget.remote_call() if self._budget else nullcontext():
+                if self._budget and self._budget.settings.mode == "enforce":
+                    timeout = asyncio.timeout_at(self._budget.research_deadline)
+                    try:
+                        async with timeout:
+                            result, reusable = await fetch()
+                    except TimeoutError:
+                        if not timeout.expired():
+                            raise
+                        log_benchmark_event(self._task_id, "research_tool_deadline", tool=name)
+                        return "查询在取证窗口内未返回。请用此前取得的证据总结并说明缺失项。"
+                else:
+                    result, reusable = await fetch()
             observation = result
             if isinstance(result, ObservedToolResult):
                 observation = result.evidence
@@ -332,6 +396,7 @@ class InvestigationHarness:
             if not is_current():
                 return
             if isinstance(frame, LLMFullResponseStartFrame):
+                budget.start_inference()
                 # A fresh model run supersedes any unspoken candidate from the previous run.
                 draft = _FinalReportText()
                 if report is not None and not report.accepted:
@@ -340,6 +405,7 @@ class InvestigationHarness:
                 elif report is not None:
                     draft.rejected = True
             elif isinstance(frame, FunctionCallsStartedFrame):
+                budget.start_batch(len(frame.function_calls))
                 draft.rejected = True
                 if report is not None:
                     report.sentences.clear()
@@ -472,6 +538,7 @@ class InvestigationHarness:
                 try:
                     await backend.cancel(reason="investigation finished")
                 finally:
+                    budget.finish_batch(completed=False)
                     budget.log_evidence_summary()
                     for call in calls.values():
                         await emit(

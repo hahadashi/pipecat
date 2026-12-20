@@ -263,6 +263,90 @@ class TestInvestigationToolCache(IsolatedAsyncioTestCase):
 
 
 class TestInvestigationBudget(IsolatedAsyncioTestCase):
+    async def test_batches_distinguish_proposals_remote_overlap_and_final_inference(self):
+        budget = InvestigationBudget(
+            "test", InvestigationBudgetSettings(mode="enforce", max_mcp_calls=3)
+        )
+        budget.start()
+        cache = InvestigationToolCache("test", budget)
+        context = LLMContextFrame(LLMContext())
+        barrier = asyncio.Barrier(2)
+
+        async def parallel_fetch():
+            await barrier.wait()
+            return "private response", True
+
+        with (
+            patch("examples.voice.volcengine_investigation_harness.log_benchmark_event") as log,
+            patch("examples.voice.volcengine_investigation_harness.monotonic_ns") as clock,
+        ):
+            clock.side_effect = [0, 100_000_000, 200_000_000, 250_000_000]
+            budget.start_inference()
+            # Pipecat broadcasts the same proposals downstream and upstream.
+            budget.start_batch(3)
+            budget.start_batch(3)
+            async with asyncio.timeout(2):
+                await asyncio.gather(
+                    *(cache.call("search", {"query": q}, parallel_fetch) for q in ("x", "y", "x"))
+                )
+            budget.prepare_response(context)
+            budget.start_inference()
+            budget.start_batch(3)
+            fetch = AsyncMock(return_value=("private response", True))
+            for q in ("x", "z", "overflow"):
+                await cache.call("search", {"query": q}, fetch)
+            fetch.assert_awaited_once()
+            budget.prepare_response(context)
+            budget.start_inference()
+            budget.finish_batch(completed=False)
+
+        def rows(event):
+            return [c.kwargs for c in log.call_args_list if c.args[1] == event]
+
+        rounds = rows("research_inference")
+        self.assertEqual([r["inference_round"] for r in rounds], [1, 2, 3])
+        self.assertEqual([r["remaining_budget"] for r in rounds], [3, 1, 0])
+        batches = rows("research_batch")
+        self.assertEqual([b["search_batch"] for b in batches], [1, 2])
+        self.assertEqual([b["inference_round"] for b in batches], [1, 2])
+        self.assertEqual([b["batch_size"] for b in batches], [3, 3])
+        self.assertEqual([b["remote_calls"] for b in batches], [2, 1])
+        self.assertEqual([b["parallelism"] for b in batches], [2, 1])
+        self.assertEqual([b["batch_elapsed_ms"] for b in batches], [100, 50])
+        self.assertTrue(all(b["completed"] for b in batches))
+        self.assertNotIn("query", str(batches))
+        self.assertNotIn("private", str(batches))
+
+    async def test_cancelled_batch_does_not_count_as_a_completed_round_trip(self):
+        budget = InvestigationBudget("test", InvestigationBudgetSettings())
+        budget.start()
+        cache = InvestigationToolCache("test", budget)
+        started = asyncio.Barrier(3)
+        stopped = []
+
+        async def fetch():
+            try:
+                await started.wait()
+                await asyncio.Event().wait()
+            finally:
+                stopped.append(True)
+
+        with patch("examples.voice.volcengine_investigation_harness.log_benchmark_event") as log:
+            budget.start_inference()
+            budget.start_batch(2)
+            async with asyncio.timeout(2), asyncio.TaskGroup() as group:
+                jobs = [group.create_task(cache.call("search", {"id": i}, fetch)) for i in range(2)]
+                await started.wait()
+                for job in jobs:
+                    job.cancel()
+            budget.finish_batch(completed=False)
+            budget.finish_batch(completed=False)
+        self.assertEqual(len(stopped), 2)
+        (batch,) = [c.kwargs for c in log.call_args_list if c.args[1] == "research_batch"]
+        self.assertFalse(batch["completed"])
+        self.assertEqual(batch["parallelism"], 2)
+        self.assertEqual(batch["remote_calls"], 2)
+
     async def test_observe_mode_records_excess_queries_without_restricting_tools(self):
         budget = InvestigationBudget("test", InvestigationBudgetSettings(max_mcp_calls=1))
         cache = InvestigationToolCache("test", budget)

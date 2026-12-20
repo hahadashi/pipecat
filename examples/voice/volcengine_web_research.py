@@ -138,6 +138,14 @@ _GUIDED = (
     "逐个对象核对条件、数值和来源，口径不同或冲突就分别说明，无法归属的数字省略。"
     "只为影响结论且可能查到的缺口定向补查，已有证据够用或重复搜索无新信息就收尾。"
 )
+_PARALLEL = (
+    "检索规划：简单事实只发一个查询。复杂调查争取两批完成，建议每批最多三项。"
+    "首批同时查已知对象或独立维度。需要先发现候选时，等候选明确后再查各自细节。"
+    "收到结果后先检查所有对象的关键缺口。需要补查时，把所有互不依赖的查询在同一轮并行"
+    "调用 brave_web_search，每项一次独立工具调用。比如甲乙都缺规格，同时查甲和乙，"
+    "不要查完甲再查乙。只有依赖上一批返回值才能确定的查询才留到下一轮。"
+    "证据足够立即收尾，不为凑数重复、改写相同查询或扩大范围。"
+)
 _REPORT = (
     "失败或超时不能作为证据，保留已有可靠信息，全部失败则说明未能核实。"
     "最终只输出一次以 >> 开头的中文口语汇报，说明依据搜索摘要，提及主要来源名称，"
@@ -167,10 +175,11 @@ def web_research_definition(mode: str, *, reference_time: datetime | None = None
     """Select the web instructions. Replays supply a fixed, timezone-aware reference."""
     if mode == "baseline":
         return BRAVE_RESEARCH
-    guided = _SEARCH + _GUIDED + _REPORT
+    planning = _PARALLEL if mode == "parallel" else ""
+    guided = _SEARCH + _GUIDED + planning + _REPORT
     if mode == "guided":
         return replace(BRAVE_RESEARCH, system_prompt=guided)
-    if mode != "dated":
+    if mode not in ("dated", "parallel"):
         raise ValueError("invalid web prompt mode")
     if reference_time is not None and reference_time.utcoffset() is None:
         raise ValueError("Web research requires a timezone-aware reference")

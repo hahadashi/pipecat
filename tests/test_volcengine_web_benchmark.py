@@ -175,6 +175,7 @@ def test_primary_counts_exclude_controls_and_measure_both_decisions(bench):
     )["main/decision"]
     assert stats["outcomes"] == {"answer": 3, "search": 1}
     assert stats["proposed_calls"] == 2
+    assert stats["multi_call_proposals"] == 1
     assert stats["first_ms"] == {"n": 4, "median": 300}
     assert stats["repeated_cases"] == 2 and stats["changed_decisions"] == 1
 
@@ -225,6 +226,29 @@ async def test_paired_requests_differ_only_in_projected_fields(bench, mode):
         assert result == json.loads(case.result)
         b["messages"][3]["content"] = a["messages"][3]["content"]
         assert a == b
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("mode", ["initial", "decision", "closeout"])
+async def test_parallel_adds_only_planning_to_dated_requests(bench, mode):
+    pytest.importorskip("mcp")
+    pytest.importorskip("aiortc")
+    import volcengine_web_research as web
+
+    app = runpy.run_path(str(ROOT / "examples/voice/volcengine-cascade.py"))
+    tool = await bench.schema(app)
+    cases = bench.initial_cases() if mode == "initial" else bench.load_cases("synthetic")
+    for case in cases:
+        dated, parallel = [
+            await bench.build_request(app, tool, case, mode, "enhance", prompt)
+            for prompt in ("dated", "parallel")
+        ]
+        instruction = parallel["messages"][0]
+        assert instruction["content"].count(web._PARALLEL) == 1
+        instruction["content"] = instruction["content"].replace(web._PARALLEL, "")
+        assert parallel == dated
+    assert "同一轮并行" in web._PARALLEL and "等候选明确后" in web._PARALLEL
+    assert "简单事实只发一个查询" in web._PARALLEL
 
 
 @pytest.mark.asyncio
@@ -326,8 +350,9 @@ def test_query_year_checks_every_keyword_without_inferring_dates(bench, searches
 
 
 @pytest.mark.asyncio
-async def test_abc_summaries_separate_variants_and_keep_expected_year_private(
-    bench, monkeypatch, tmp_path
+@pytest.mark.parametrize("comparison", ["abc", "compare-parallel"])
+async def test_prompt_summaries_separate_variants_and_keep_expected_year_private(
+    bench, monkeypatch, tmp_path, comparison
 ):
     pytest.importorskip("mcp")
     pytest.importorskip("aiortc")
@@ -344,17 +369,24 @@ async def test_abc_summaries_separate_variants_and_keep_expected_year_private(
     monkeypatch.setitem(bench.main.__globals__, "AsyncOpenAI", lambda **_: client)
     monkeypatch.setitem(bench.main.__globals__, "sample", generate)
     args = SimpleNamespace(
-        suite="synthetic", mode="initial", prompt="abc", evidence=None, live=True, repeat=2
+        suite="synthetic", mode="initial", prompt=comparison, evidence=None, live=True, repeat=2
     )
     await bench.main(args)
     (output,) = tmp_path.iterdir()
     rows = list(map(json.loads, (output / "runs.jsonl").read_text().splitlines()))
-    assert len(rows) == 48
-    assert [r["prompt"] for r in rows[:3]] == list(bench.PROMPTS)
-    assert [r["prompt"] for r in rows[24:27]] == list(reversed(bench.PROMPTS))
+    variants = list(bench.PROMPT_COMPARISONS[comparison])
+    count = len(variants)
+    assert len(rows) == 16 * count
+    assert [r["prompt"] for r in rows[:count]] == variants
+    assert [r["prompt"] for r in rows[8 * count : 9 * count]] == variants[::-1]
     assert all(r["evidence"] == "none" for r in rows)
-    assert all("2026" not in s + u for s, u in orders[:2])
+    for variant, (system, user) in zip(variants, orders, strict=False):
+        assert "2026" not in user
+        if variant in ("baseline", "guided"):
+            assert "2026" not in system
+        else:
+            assert "今天=2026-12-20" in system
     summary = json.loads((output / "summary.json").read_text())
-    assert set(summary) == set(bench.PROMPTS)
+    assert set(summary) == set(variants)
     for entry in summary.values():
         assert entry["initial/initial"]["query_year"] == {"conflict": 14, "match": 2}

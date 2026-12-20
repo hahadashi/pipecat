@@ -36,6 +36,7 @@ ARCHIVE = ROOT / "log/brave-research/3.2.2.1"
 FIXED_TIME = "2026-12-19T15:06:35+00:00"
 OUTPUT = ROOT / "log/web-benchmarks"
 PROMPTS = ("baseline", "guided", "dated")
+PROMPT_COMPARISONS = {"abc": PROMPTS, "compare-parallel": ("dated", "parallel")}
 
 
 def digest(data: Any) -> str:
@@ -312,6 +313,7 @@ def summarize(rows: list[dict]) -> dict:
         summary = {
             "outcomes": dict(Counter(r["outcome"] for r in subset)),
             "proposed_calls": sum(r.get("proposed_calls", 0) for r in subset),
+            "multi_call_proposals": sum(r.get("proposed_calls", 0) > 1 for r in subset),
             "mentions_snippet": sum(r["mentions_snippet"] for r in answers),
             "starts_marked": sum(r["starts_marked"] for r in answers),
             "over_90_han": sum(r["han_count"] > 90 for r in answers),
@@ -353,8 +355,9 @@ async def main(args):
     prompt = args.prompt
     if args.mode == "initial" and (args.suite != "synthetic" or args.evidence):
         raise SystemExit("首次检索仅使用内置题目，不指定 --suite all/recorded 或 --evidence。")
-    if prompt == "abc" and args.evidence not in (None, "enhance"):
-        raise SystemExit("ABC 对照固定使用增强证据，请移除 --evidence 或改为 enhance。")
+    comparison = PROMPT_COMPARISONS.get(prompt)
+    if comparison and args.evidence not in (None, "enhance"):
+        raise SystemExit("提示词对照固定使用增强证据，请移除 --evidence 或改为 enhance。")
     try:
         cases = initial_cases() if args.mode == "initial" else load_cases(args.suite)
     except FileNotFoundError as exc:
@@ -363,11 +366,11 @@ async def main(args):
         ) from None
     modes = ("decision", "closeout") if args.mode == "both" else (args.mode,)
     tool = await schema(app)
-    evidence = args.evidence or ("enhance" if prompt == "abc" else "observe")
+    evidence = args.evidence or ("enhance" if comparison else "observe")
     if args.mode == "initial":
         evidence = "none"
-    if prompt == "abc":
-        variants = [(p, p, evidence) for p in PROMPTS]
+    if comparison:
+        variants = [(p, p, evidence) for p in comparison]
     elif evidence == "paired":
         variants = [(e, prompt, e) for e in ("observe", "enhance")]
     else:
@@ -464,7 +467,9 @@ if __name__ == "__main__":
         "--mode", choices=("decision", "closeout", "both", "initial"), default="both"
     )
     parser.add_argument("--evidence", choices=("observe", "enhance", "paired"))
-    parser.add_argument("--prompt", choices=(*PROMPTS, "abc"), default="baseline")
+    parser.add_argument(
+        "--prompt", choices=(*PROMPTS, "parallel", *PROMPT_COMPARISONS), default="baseline"
+    )
     parser.add_argument("--repeat", type=int, choices=range(1, 6), default=1)
     parser.add_argument(
         "--live", action="store_true", help="Send requests to Ark. May incur charges."

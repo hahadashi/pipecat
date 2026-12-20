@@ -947,7 +947,13 @@ async def test_invalid_evidence_setting_keeps_frontend_available(studio, monkeyp
 @pytest.mark.asyncio
 @pytest.mark.parametrize(
     "configured,expected",
-    [(None, "baseline"), ("invalid", "baseline"), ("guided", "guided"), (" DATED ", "dated")],
+    [
+        (None, "baseline"),
+        ("invalid", "baseline"),
+        ("guided", "guided"),
+        (" DATED ", "dated"),
+        (" PARALLEL ", "parallel"),
+    ],
 )
 async def test_web_prompt_is_per_task_and_does_not_change_routing(
     studio, monkeypatch, configured, expected
@@ -970,10 +976,12 @@ async def test_web_prompt_is_per_task_and_does_not_change_routing(
             assert web.create_evidence_policy is studio.BRAVE_RESEARCH.create_evidence_policy
             routing = studio.frontend_instructions(tools, tasks)
             assert "调查日历" not in routing and "article_date" not in routing
+            assert "检索规划" not in routing
             assert studio.GITHUB_RESEARCH.prompt_for_run() == studio.GITHUB_RESEARCH.system_prompt
 
 
-def test_web_prompt_recomputes_dates_per_worker_after_midnight(studio):
+@pytest.mark.parametrize("mode", ["dated", "parallel"])
+def test_web_prompt_recomputes_dates_per_worker_after_midnight(studio, mode):
     from datetime import datetime
 
     import volcengine_web_research as web
@@ -983,7 +991,7 @@ def test_web_prompt_recomputes_dates_per_worker_after_midnight(studio):
             datetime.fromisoformat("2026-12-31T23:59:59+08:00"),
             datetime.fromisoformat("2027-01-01T00:00:00+08:00"),
         ]
-        task = web.web_research_definition("dated")
+        task = web.web_research_definition(mode)
         clock.now.assert_not_called()
         first = task.prompt_for_run()
         second = task.prompt_for_run()
