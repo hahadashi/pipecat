@@ -379,7 +379,7 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 阶段 3.1 根据 `TaskDefinition` 组合各自的工具、路由指引和证据策略。两个 Worker 类型复用相同的执行、缓存、预算与交付逻辑。网页调查按[搜索摘要规则](HARNESS.md#网页调查与前台搜索)检查可用证据，当前不抓取网页全文。
 
-网页调查按任务建立[独立证据索引](HARNESS.md#网页证据观察)。仅在后台取得新结果时记录来源，缓存命中和 Worker 回传不会增加证据数。默认 `observe` 在每条记录上保留[来源类型与独立日期线索](HARNESS.md#来源与日期观察)，`off` 跳过分析。两者都保持原始工具消息。可选 `enhance` 复用本次分析，将[筛选后的线索](HARNESS.md#网页证据增强输入)附在对应摘要内。模型无法访问任务索引或原始元数据。
+Brave 查询在发送前分别校验检索语言和界面语言，后台使用[规范化后的参数](HARNESS.md#brave-数据源边界)计算任务内缓存键。网页调查按任务建立[独立证据索引](HARNESS.md#网页证据观察)。仅在后台取得新结果时记录来源，缓存命中和 Worker 回传不会增加证据数。默认 `observe` 在每条记录上保留[来源类型与独立日期线索](HARNESS.md#来源与日期观察)，`off` 跳过分析。两者都保持原始工具消息。可选 `enhance` 复用本次分析，将[筛选后的线索](HARNESS.md#网页证据增强输入)附在对应摘要内。模型无法访问任务索引或原始元数据。
 
 后台网页调查可独立选择[提示词与日历](HARNESS.md#网页调查提示词与日历)。默认沿用原版，`guided` 加强对时间和来源的说明，`dated` 再由程序在每次调查启动时提供上海日历。前台单次查询、GitHub 调查、预算与语音交付规则保持原样。
 
@@ -435,7 +435,7 @@ flowchart TD
 | [volcengine_github_files.py](../../examples/voice/volcengine_github_files.py) | GitHub 文件回执、资源身份、正文和完整性校验。 |
 | [volcengine_web_research.py](../../examples/voice/volcengine_web_research.py) | 网页调查任务定义、提示词和日历、摘要解析、证据检查与汇报约束。 |
 | [volcengine_search_provider.py](../../examples/voice/volcengine_search_provider.py) | 统一搜索接口、字段校验、可选元数据和模型输入白名单。 |
-| [volcengine_brave_api.py](../../examples/voice/volcengine_brave_api.py) | 仅后台可选的 HTTP 搜索、参数默认值和网络错误处理。 |
+| [volcengine_brave_api.py](../../examples/voice/volcengine_brave_api.py) | 仅后台可选的 HTTP 搜索、缓存前参数规范化、网络错误分类与脱敏状态码。 |
 | [volcengine_web_evidence.py](../../examples/voice/volcengine_web_evidence.py) | 在写入缓存前逐条分析，组装模型输入与任务内观察记录，维护网页证据 ID、查询关联、URL 规范化和摘要指纹。 |
 | [volcengine-web-benchmark.py](../../scripts/volcengine-web-benchmark.py) | [独立基准](HARNESS.md#网页调查回答基线)复用后台提示词和工具结果格式，对比首次检索、固定证据下的补查建议与受控收尾。运行服务不调用此脚本。 |
 | [volcengine_web_analysis.py](../../examples/voice/volcengine_web_analysis.py) | 来源分类、日期和相对时间解析、日历日差异、模型字段筛选与任务级统计。 |
@@ -443,7 +443,7 @@ flowchart TD
 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |
 | [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标和工具参数。 |
 | [volcengine-time-mcp.py](../../examples/voice/volcengine-time-mcp.py) | 本地只读时间查询。 |
-| [volcengine_brave.py](../../examples/voice/volcengine_brave.py) | 搜索入口解析、代理和证书隔离、超时配置。 |
+| [volcengine_brave.py](../../examples/voice/volcengine_brave.py) | 搜索入口解析、[检索语言与界面语言校验](HARNESS.md#brave-数据源边界)、代理和证书隔离、超时配置。 |
 | [stt.py](../../src/pipecat/services/volcengine/stt.py) | ASR WebSocket 会话、音频上传、转写与话轮事件转换。 |
 | [tts.py](../../src/pipecat/services/volcengine/tts.py) | TTS 二进制协议、音频流、首包计时和取消。 |
 | [_socket.py](../../src/pipecat/services/volcengine/_socket.py) | 豆包语音 WS 连接和可选代理。 |

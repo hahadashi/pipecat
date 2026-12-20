@@ -12,12 +12,48 @@ import os
 import shutil
 from collections.abc import Mapping
 from pathlib import Path
+from typing import Any
 from urllib.parse import urlsplit
 
 ROOT = Path(__file__).resolve().parents[2]
 MCP_DIR = ROOT / "scripts" / "voice-studio" / "mcp"
 PACKAGE = "@brave/brave-search-mcp-server"
 TOOL = "brave_web_search"
+
+# Web Search GET and the pinned MCP web tool use separate search and UI language codes.
+# https://api-dashboard.search.brave.com/api-reference/web/search/get
+_SEARCH_LANGUAGES = frozenset(
+    "ar eu bn bg ca zh-hans zh-hant hr cs da nl en en-gb et fi fr gl de el gu he hi hu is "
+    "it ja jp kn ko lv lt ms ml mr nb pl pt-br pt-pt pa ro ru sr sk sl es sv ta te th tr uk vi".split()
+)
+_UI_LANGUAGES = frozenset(
+    "es-AR en-AU de-AT nl-BE fr-BE pt-BR en-CA fr-CA es-CL da-DK fi-FI fr-FR de-DE el-GR "
+    "zh-HK en-IN en-ID it-IT ja-JP ko-KR en-MY es-MX nl-NL en-NZ no-NO zh-CN pl-PL en-PH "
+    "ru-RU en-ZA es-ES sv-SE fr-CH de-CH zh-TW tr-TR en-GB en-US es-US".split()
+)
+# The locked Brave MCP 2.2.0 UI enum omits this Web Search GET locale.
+_MCP_UI_LANGUAGES = _UI_LANGUAGES - {"el-GR"}
+_SEARCH_ALIASES = {"zh": "zh-hans", "zh-cn": "zh-hans", "zh-tw": "zh-hant", "zh-hk": "zh-hant"}
+
+
+def normalize_languages(arguments: Mapping[str, Any], *, mcp: bool = False) -> dict[str, Any]:
+    """Canonicalize explicit Brave languages before cache lookup, preserving provider defaults."""
+    prepared = dict(arguments)
+    ui_languages = _MCP_UI_LANGUAGES if mcp else _UI_LANGUAGES
+    for key, allowed in (("search_lang", _SEARCH_LANGUAGES), ("ui_lang", ui_languages)):
+        if key not in arguments:
+            continue
+        value = arguments[key]
+        if not isinstance(value, str):
+            raise ValueError(key)
+        value = value.strip()
+        if key == "search_lang":
+            value = value.lower()
+            value = _SEARCH_ALIASES.get(value, value)
+        if value not in allowed:
+            raise ValueError(key)
+        prepared[key] = value
+    return prepared
 
 
 class BraveConfigError(Exception):

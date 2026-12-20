@@ -394,14 +394,14 @@ def search_cache(studio, limit=6):
     return studio.InvestigationToolCache("web", budget), policy
 
 
-async def search_call(client, query, cache=None):
+async def search_call(client, query, cache=None, **kwargs):
     callback = AsyncMock()
     await client._tool_wrapper(
         SimpleNamespace(
             function_name=brave.TOOL,
             tool_call_id=query,
             app_resources=cache,
-            arguments={"query": query},
+            arguments={"query": query, **kwargs},
             result_callback=callback,
         )
     )
@@ -413,6 +413,90 @@ def snippet(topic):
     return json.dumps(
         {"url": f"https://example.org/{topic}", "title": topic, "description": "summary"}
     )
+
+
+@pytest.mark.asyncio
+async def test_brave_mcp_normalizes_chinese_before_dispatch_and_cache(studio):
+    client = search_client(studio)
+    cache, _ = search_cache(studio, limit=1)
+    args = {"query": "q", "search_lang": "zh-hans", "ui_lang": "zh-CN"}
+    with patch.object(client, "_run_tool", return_value=search_result(studio, snippet("q"))) as run:
+        assert "参数无效" in await search_call(client, "q", search_lang="zz")
+        assert "参数无效" in await search_call(client, "q", ui_lang="el-GR")
+        assert await search_call(client, "q", search_lang="zh", ui_lang="zh-CN") == snippet("q")
+        run.assert_awaited_once_with(brave.TOOL, args)
+        assert "参数无效" in await search_call(client, "q", cache, ui_lang="zh-hant")
+        one = await search_call(client, "q", cache, search_lang="zh", ui_lang="zh-CN")
+        two = await search_call(client, "q", cache, search_lang="zh-hans", ui_lang="zh-CN")
+        assert one == two and json.loads(one)["results"]
+        assert run.await_count == 2
+        run.assert_awaited_with(brave.TOOL, dict(args, count=3))
+
+
+@pytest.mark.asyncio
+async def test_brave_api_language_aliases_share_one_remote_budget_slot(studio):
+    import httpx
+
+    provider = studio.BraveAPIProvider({"BRAVE_API_KEY": "test-key"})
+    cache, _ = search_cache(studio, limit=1)
+
+    async def search(language):
+        callback = AsyncMock()
+        params = SimpleNamespace(
+            function_name=brave.TOOL,
+            app_resources=cache,
+            arguments={"query": "q", "search_lang": language, "ui_lang": "zh-CN"},
+            result_callback=callback,
+        )
+        await studio._background_search(params, provider, evidence_mode="enhance")
+        callback.assert_awaited_once()
+        return callback.await_args.args[0]
+
+    async def delayed(*args, **kwargs):
+        await asyncio.sleep(0.01)
+        return httpx.Response(200, json={"web": {"results": [json.loads(snippet("q"))]}})
+
+    try:
+        with patch.object(provider._client, "get", side_effect=delayed) as get:
+            assert "参数无效" in await search("zz")
+            get.assert_not_awaited()
+            one, two = await asyncio.gather(search("zh"), search("zh-hans"))
+            assert json.loads(one)["results"] and one == two == await search("zh-CN")
+            assert "预算" in await search("zh-hant")
+            get.assert_awaited_once()
+            sent = get.await_args.kwargs["params"]
+            assert sent["search_lang"] == "zh-hans" and sent["ui_lang"] == "zh-CN"
+    finally:
+        await provider.close()
+
+
+@pytest.mark.asyncio
+async def test_brave_api_http_status_is_log_only(studio):
+    import httpx
+
+    provider = studio.BraveAPIProvider({"BRAVE_API_KEY": "private-key"})
+    cache, _ = search_cache(studio)
+    params = SimpleNamespace(
+        function_name=brave.TOOL,
+        app_resources=cache,
+        arguments={"query": "private-query"},
+        result_callback=AsyncMock(),
+    )
+    logs = []
+    sink = studio.logger.add(lambda msg: logs.append(msg.record["message"]), level="WARNING")
+    try:
+        with patch.object(
+            provider._client, "get", return_value=httpx.Response(422, text="private-body")
+        ):
+            await studio._background_search(params, provider, evidence_mode="observe")
+    finally:
+        studio.logger.remove(sink)
+        await provider.close()
+    message = next(m for m in logs if "event=call_failed" in m)
+    assert "http_status=422" in message and "reason=http_error" in message
+    reply = params.result_callback.await_args.args[0]
+    assert "422" not in reply
+    assert "private" not in message + reply
 
 
 @pytest.mark.asyncio

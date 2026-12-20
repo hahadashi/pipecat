@@ -135,6 +135,12 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 - 豆包 TTS 连接继续发送 WebSocket 心跳，并以 15 秒的消息接收超时判断连接是否还能输送数据。
 - 若豆包连接失败并报 `gaierror`，先验证 `openspeech.bytedance.com` 能否从服务进程所在环境解析，以及显式代理端口是否正在监听。
 
+### Brave 中文检索排查
+
+中文搜索不需要新增环境变量。工具调用日志可能显示模型原始参数 `search_lang=zh`，前台 MCP 和后台两种数据源都会将它转换为 `zh-hans`。界面语言 `ui_lang=zh-CN` 保持不变。详见[语言参数处理](HARNESS.md#brave-数据源边界)和[中文搜索验证](PROGRESS.md#brave-中文搜索参数验证)。
+
+检查 `event=call_failed` 的 `lane`、`provider` 和 `reason`。无效语言参数在本地返回 `invalid_arguments`，不占用远端预算。后台 HTTP 收到非成功响应时追加 `http_status`，如 `reason=http_error http_status=422`。状态码只能说明错误类别，仍需固定条件复核具体字段。超时、网络异常和 MCP 错误不附加 HTTP 状态码。
+
 ### 网页证据统计
 
 后台网页调查自动记录基础统计。在 `observe` 和 `enhance` 下，有合格摘要就会附加元数据覆盖、来源和日期统计。搜索日志中的 `web_evidence_summary`，按 `task_id` 与 `accepted`、`ready`、`invalidated` 对齐。每次后台网页调查退出时记录一次，包含主动取消和失败的任务。普通前台搜索和 GitHub 任务不会生成此事件。它独立于 `VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE` 的预算设置。

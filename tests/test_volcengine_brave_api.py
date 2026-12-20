@@ -40,6 +40,36 @@ def provider(monkeypatch):
     return api.BraveAPIProvider(CONFIG)
 
 
+@pytest.mark.parametrize(
+    "given,expected",
+    [
+        ("zh", "zh-hans"),
+        (" ZH ", "zh-hans"),
+        ("zh-CN", "zh-hans"),
+        ("zh-hans", "zh-hans"),
+        ("zh-Hant", "zh-hant"),
+        ("zh-TW", "zh-hant"),
+        ("zh-HK", "zh-hant"),
+        ("en-gb", "en-gb"),
+        ("pt-br", "pt-br"),
+    ],
+)
+def test_brave_search_language_aliases(provider, given, expected):
+    raw = {"query": "模型", "search_lang": given, "ui_lang": "zh-CN"}
+    prepared = provider.prepare(raw)
+    assert prepared["search_lang"] == expected
+    assert prepared["ui_lang"] == "zh-CN" and prepared["country"] == "US"
+    assert raw["search_lang"] == given
+    assert api.BraveSearchRequest.model_validate_json(json.dumps(raw)).search_lang == expected
+
+
+def test_brave_ui_language_is_independent_of_query_and_search_language(provider):
+    assert provider.prepare({"query": "q", "ui_lang": "el-GR"})["ui_lang"] == "el-GR"
+    explicit = provider.prepare({"query": "中文", "ui_lang": "zh-TW"})
+    assert explicit["search_lang"] == "en" and explicit["ui_lang"] == "zh-TW"
+    assert provider.prepare({"query": "中文", "search_lang": "zh"})["ui_lang"] == "en-US"
+
+
 def test_config_uses_only_dedicated_proxy_and_trust(monkeypatch, tmp_path):
     monkeypatch.setenv("HTTPS_PROXY", "http://global.invalid")
     monkeypatch.setattr(brave, "ROOT", tmp_path)
@@ -88,6 +118,12 @@ def test_invalid_configuration(config, reason):
         {"query": "x" * 401},
         {"query": "q", "count": 4},
         {"query": "q", "freshness": "yesterday"},
+        {"query": "q", "search_lang": "zz"},
+        {"query": "q", "search_lang": "zh-fake"},
+        {"query": "q", "search_lang": ["zh"]},
+        {"query": "q", "ui_lang": "zh-hans"},
+        {"query": "q", "ui_lang": "xx-XX"},
+        {"query": "q", "ui_lang": None},
         {"query": "q", "result_filter": ["unknown"]},
         {"query": "q", "url": "https://unknown.example/"},
         {"query": "q", "extra_snippets": "true"},
@@ -175,6 +211,7 @@ async def test_same_rows_date_conflicts_and_extra_snippets_stay_private(provider
         (httpx.Response(401, text="secret"), "auth"),
         (httpx.Response(403), "auth"),
         (httpx.Response(429), "rate_limit"),
+        (httpx.Response(422, text="secret"), "http_error"),
         (httpx.Response(503), "http_error"),
         (httpx.Response(302, headers={"Location": "https://other.example"}), "http_error"),
         (httpx.Response(200, text="secret"), "invalid_response"),
@@ -190,8 +227,14 @@ async def test_same_rows_date_conflicts_and_extra_snippets_stay_private(provider
 )
 async def test_single_request_failure_does_not_expose_remote_data(provider, response, reason):
     with patch.object(provider._client, "get", side_effect=[response]) as get:
-        with pytest.raises(SearchError, match=f"^{reason}$"):
+        with pytest.raises(SearchError, match=f"^{reason}$") as caught:
             await provider.search(provider.prepare({"query": "private"}), observe=True)
+        expected = (
+            response.status_code
+            if isinstance(response, httpx.Response) and not response.is_success
+            else None
+        )
+        assert caught.value.http_status == expected
         get.assert_awaited_once()
     await provider.close()
 

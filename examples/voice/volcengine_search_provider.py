@@ -17,6 +17,11 @@ from urllib.parse import urlsplit
 class SearchError(Exception):
     """A log-safe reason for failure, without the query, URL or upstream message."""
 
+    def __init__(self, reason: str, *, http_status: int | None = None):
+        """Keep the optional HTTP status separate from the stable reason code."""
+        super().__init__(reason)
+        self.http_status = http_status
+
 
 @dataclass(frozen=True, slots=True)
 class SearchMetadata:

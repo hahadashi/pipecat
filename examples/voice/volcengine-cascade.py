@@ -530,13 +530,15 @@ def managed_mcp_tool(tool: FunctionSchema) -> FunctionSchema:
     return FunctionSchema(tool.name, tool.description, tool.properties, tool.required, call_tool)
 
 
-def _search_error(reason: str, lane: str, start: float, provider: str) -> str:
+def _search_error(error: SearchError, lane: str, start: float, provider: str) -> str:
+    reason = str(error)
     logger.warning(
-        "voice_studio_mcp tool=brave event=call_failed lane={} reason={} elapsed_ms={} provider={}",
+        "voice_studio_mcp tool=brave event=call_failed lane={} reason={} elapsed_ms={} provider={}{}",
         lane,
         reason,
         round((monotonic() - start) * 1000),
         provider,
+        f" http_status={error.http_status}" if error.http_status is not None else "",
     )
     return {
         "timeout": "网页搜索超时，请稍后再试。",
@@ -571,7 +573,7 @@ async def _background_search(
         arguments = provider.prepare(arguments)
     except SearchError as exc:
         await params.result_callback(
-            _search_error(str(exc), "background", monotonic(), provider.provider_id)
+            _search_error(exc, "background", monotonic(), provider.provider_id)
         )
         return
 
@@ -580,7 +582,7 @@ async def _background_search(
         try:
             response = await provider.search(arguments, observe=evidence_mode != "off")
         except SearchError as exc:
-            return _search_error(str(exc), "background", start, provider.provider_id), False
+            return _search_error(exc, "background", start, provider.provider_id), False
         _search_finished("background", start, provider.provider_id)
         text, prepared = prepare_search(response, enhance=evidence_mode == "enhance")
         return ObservedToolResult(text, prepared), True
@@ -611,8 +613,11 @@ class BraveMCPClient(MCPClient):
             await super()._tool_wrapper(params)
 
     def prepare(self, arguments: dict[str, Any]) -> dict[str, Any]:
-        """Let the MCP server apply its own optional defaults."""
-        return arguments
+        """Normalize language aliases while leaving optional defaults to the MCP server."""
+        try:
+            return brave.normalize_languages(arguments, mcp=True)
+        except ValueError:
+            raise SearchError("invalid_arguments") from None
 
     async def search(self, arguments: Mapping[str, Any], *, observe: bool) -> SearchResponse:
         """Parse only worker results, retaining the original frontend text path."""
@@ -621,9 +626,9 @@ class BraveMCPClient(MCPClient):
     async def _call_tool_text(self, function_name, arguments):
         start = monotonic()
         try:
-            text = "\n".join(await self._chunks(function_name, arguments))
+            text = "\n".join(await self._chunks(function_name, self.prepare(arguments)))
         except SearchError as exc:
-            return _search_error(str(exc), "foreground", start, self.provider_id)
+            return _search_error(exc, "foreground", start, self.provider_id)
         _search_finished("foreground", start, self.provider_id)
         return text
 

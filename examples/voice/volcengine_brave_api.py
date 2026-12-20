@@ -13,7 +13,7 @@ from typing import Any, Literal
 
 import certifi
 import httpx
-from pydantic import BaseModel, ConfigDict, Field, ValidationError
+from pydantic import BaseModel, ConfigDict, Field, ValidationError, model_validator
 
 if __package__:
     from . import volcengine_brave as brave
@@ -48,6 +48,12 @@ class BraveSearchRequest(BaseModel):
     )
     units: Literal["metric", "imperial"] | None = None
     extra_snippets: bool | None = None
+
+    @model_validator(mode="before")
+    @classmethod
+    def validate_languages(cls, data: Any) -> Any:
+        """Apply the same language rules to live tool arguments and benchmark proposals."""
+        return brave.normalize_languages(data) if isinstance(data, Mapping) else data
 
 
 def _ssl_context(config: Mapping[str, str]) -> ssl.SSLContext:
@@ -126,12 +132,11 @@ class BraveAPIProvider:
             raise SearchError("timeout") from None
         except httpx.HTTPError:
             raise SearchError("network") from None
-        if response.status_code in (401, 403):
-            raise SearchError("auth")
-        if response.status_code == 429:
-            raise SearchError("rate_limit")
         if not response.is_success:
-            raise SearchError("http_error")
+            reason = {401: "auth", 403: "auth", 429: "rate_limit"}.get(
+                response.status_code, "http_error"
+            )
+            raise SearchError(reason, http_status=response.status_code)
         try:
             payload = response.json()
         except (ValueError, RecursionError):
