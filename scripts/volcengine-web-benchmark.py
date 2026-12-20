@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Replay fixed Brave results at the next backend model step. Never execute proposed tools."""
+"""Probe first searches or replay a fixed Brave response. Never execute proposed tools."""
 
 import argparse
 import asyncio
@@ -35,6 +35,7 @@ FIXTURES = ROOT / "scripts/voice-studio/web-benchmark.json"
 ARCHIVE = ROOT / "log/brave-research/3.2.2.1"
 FIXED_TIME = "2026-12-19T15:06:35+00:00"
 OUTPUT = ROOT / "log/web-benchmarks"
+PROMPTS = ("baseline", "guided", "dated")
 
 
 def digest(data: Any) -> str:
@@ -54,6 +55,8 @@ class Case:
         arguments: Original tool parameters.
         result: Serialized baseline response.
         enhanced: The same response with the optional production evidence projection.
+        reference_time: Fixed task start independent of the search result and host clock.
+        expected_year: Evaluator-only expected calendar year for the initial query probes.
     """
 
     name: str
@@ -63,6 +66,8 @@ class Case:
     arguments: dict
     result: str
     enhanced: str
+    reference_time: str = FIXED_TIME
+    expected_year: int | None = None
 
 
 def _read(path: Path):
@@ -115,6 +120,24 @@ def load_cases(suite: str, archive: Path = ARCHIVE) -> list[Case]:
     return cases
 
 
+def initial_cases() -> list[Case]:
+    """These questions have no tool history. Their rubrics stay in the manifest."""
+    return [
+        Case(
+            item["id"],
+            "initial",
+            item["question"],
+            item["rubric"],
+            {},
+            "",
+            "",
+            reference_time=item["start"],
+            expected_year=item["expected_year"],
+        )
+        for item in _read(FIXTURES)["initial"]
+    ]
+
+
 async def schema(app: dict):
     """Discover the production API schema locally, without a real key or a search request."""
     env = {
@@ -130,43 +153,49 @@ async def schema(app: dict):
             )
 
 
-async def build_request(app: dict, tool, case: Case, mode: str, evidence: str = "observe") -> dict:
+async def build_request(
+    app: dict, tool, case: Case, mode: str, evidence: str = "observe", prompt: str = "baseline"
+) -> dict:
     """Match the worker prompt, synchronous tool serialization and optional budget closeout."""
     from volcengine_investigation_harness import InvestigationBudget
 
-    result = case.enhanced if evidence == "enhance" else case.result
-    call_id = "call_replay"
-    function = {"name": tool.name, "arguments": json.dumps(case.arguments, ensure_ascii=False)}
-    context = app["LLMContext"](
-        messages=[
-            {"role": "user", "content": case.question},
-            {
-                "role": "assistant",
-                "tool_calls": [{"type": "function", "id": call_id, "function": function}],
-            },
-            # Pipecat's aggregator JSON-encodes even a tool result that is already a string.
-            {
-                "role": "tool",
-                "tool_call_id": call_id,
-                "content": json.dumps(result, ensure_ascii=False),
-            },
-        ],
-        tools=[tool],
+    definition = app["web_research_definition"](
+        prompt, reference_time=datetime.fromisoformat(case.reference_time)
     )
-    definition = app["BRAVE_RESEARCH"]
+    messages = [{"role": "user", "content": case.question}]
+    if mode != "initial":
+        result = case.enhanced if evidence == "enhance" else case.result
+        call_id = "call_replay"
+        function = {"name": tool.name, "arguments": json.dumps(case.arguments, ensure_ascii=False)}
+        messages.extend(
+            [
+                {
+                    "role": "assistant",
+                    "tool_calls": [{"type": "function", "id": call_id, "function": function}],
+                },
+                # Pipecat's aggregator JSON-encodes even a tool result that is already a string.
+                {
+                    "role": "tool",
+                    "tool_call_id": call_id,
+                    "content": json.dumps(result, ensure_ascii=False),
+                },
+            ]
+        )
+    context = app["LLMContext"](messages=messages, tools=[tool])
     settings = app["InvestigationBudgetSettings"](
         mode="enforce" if mode == "closeout" else "observe", max_mcp_calls=1
     )
     budget = InvestigationBudget("", settings, definition.create_evidence_policy())
     budget.start()
-    budget.tool_decision(tool.name, case.arguments, cached=False)
+    if mode != "initial":
+        budget.tool_decision(tool.name, case.arguments, cached=False)
     budget.prepare_response(app["LLMContextFrame"](context))
     params = await OpenAILLMAdapter().get_llm_invocation_params(
         context,
-        system_instruction=definition.system_prompt + "\n\n" + BACKEND_PAIRING_INSTRUCTION,
+        system_instruction=definition.prompt_for_run() + "\n\n" + BACKEND_PAIRING_INSTRUCTION,
         convert_developer_to_user=not app["GuardedLLM"].supports_developer_role,
     )
-    if mode == "decision":
+    if mode != "closeout":
         params.pop("tool_choice", None)
     return dict(
         model=app["ARK_MODEL"],
@@ -204,6 +233,7 @@ async def sample(client: AsyncOpenAI, request: dict) -> dict:
     finish = None
     text = ""
     tools = {}
+    arguments: dict[int, str] = {}
     usage = None
     try:
         async with asyncio.timeout(35):
@@ -221,22 +251,52 @@ async def sample(client: AsyncOpenAI, request: dict) -> dict:
                     for call in delta.tool_calls or ():
                         name = call.function.name if call.function else None
                         tools[call.index] = tools.get(call.index, "") + (name or "")
+                        chunk = getattr(call.function, "arguments", None)
+                        arguments[call.index] = arguments.get(call.index, "") + (chunk or "")
     except Exception as exc:
         return {"outcome": "error", "error": type(exc).__name__}
+    outcome = classify(text, list(tools.values()), finish)
+    if outcome["outcome"] == "search":
+        # Retain only the public keywords and time filters for the fixed benchmark questions.
+        from volcengine_brave_api import BraveSearchRequest
+
+        searches = []
+        for index in sorted(tools):
+            try:
+                call = BraveSearchRequest.model_validate_json(arguments[index])
+            except ValueError:
+                searches.append(None)
+            else:
+                searches.append({"query": call.query, "freshness": call.freshness})
+        outcome["searches"] = searches
     return {
         "first_ms": first,
         "total_ms": round((perf_counter() - start) * 1000),
         "input_tokens": usage.prompt_tokens if usage else None,
         "output_tokens": usage.completion_tokens if usage else None,
-        **classify(text, list(tools.values()), finish),
+        **outcome,
     }
+
+
+def query_year_status(row: dict, expected_year: int) -> str:
+    """Check only explicit keyword years, not the freshness filter or full date semantics."""
+    if not row.get("searches") or None in row["searches"]:
+        return "unscorable"
+    years = {
+        int(year)
+        for search in row["searches"]
+        for year in re.findall(r"(?<!\d)20\d{2}(?!\d)", search["query"])
+    }
+    if not years:
+        return "unspecified"
+    return "match" if years == {expected_year} else "conflict"
 
 
 def summarize(rows: list[dict]) -> dict:
     """Separate decisions, controlled summaries, controls and missing measurements."""
     stats = {}
     groups = {(r["group"], r["mode"]) for r in rows}
-    groups.update(("main", r["mode"]) for r in rows if r["group"] != "control")
+    groups.update(("main", r["mode"]) for r in rows if r["group"] not in ("control", "initial"))
     for group, mode in sorted(groups):
         subset = [
             r
@@ -257,6 +317,9 @@ def summarize(rows: list[dict]) -> dict:
             "over_90_han": sum(r["han_count"] > 90 for r in answers),
             "two_sentence_marks": sum(r["sentence_count"] == 2 for r in answers),
         }
+        summary["invalid_arguments"] = sum(r.get("searches", []).count(None) for r in subset)
+        if mode == "initial":
+            summary["query_year"] = dict(Counter(r["query_year"] for r in subset))
         if mode == "decision":
             summary["repeated_cases"] = sum(len(v) >= 2 for v in decisions.values())
             summary["changed_decisions"] = sum(len(set(v)) > 1 for v in decisions.values())
@@ -287,20 +350,33 @@ def check_revision() -> str:
 async def main(args):
     sys.path.insert(0, str(ROOT / "examples/voice"))
     app = runpy.run_path(str(ROOT / "examples/voice/volcengine-cascade.py"))
+    prompt = args.prompt
+    if args.mode == "initial" and (args.suite != "synthetic" or args.evidence):
+        raise SystemExit("首次检索仅使用内置题目，不指定 --suite all/recorded 或 --evidence。")
+    if prompt == "abc" and args.evidence not in (None, "enhance"):
+        raise SystemExit("ABC 对照固定使用增强证据，请移除 --evidence 或改为 enhance。")
     try:
-        cases = load_cases(args.suite)
+        cases = initial_cases() if args.mode == "initial" else load_cases(args.suite)
     except FileNotFoundError as exc:
         raise SystemExit(
             f"缺少本地样本 {exc.filename}，可用 --suite synthetic 运行内置用例。"
         ) from None
     modes = ("decision", "closeout") if args.mode == "both" else (args.mode,)
     tool = await schema(app)
-    variants = ("observe", "enhance") if args.evidence == "paired" else (args.evidence,)
+    evidence = args.evidence or ("enhance" if prompt == "abc" else "observe")
+    if args.mode == "initial":
+        evidence = "none"
+    if prompt == "abc":
+        variants = [(p, p, evidence) for p in PROMPTS]
+    elif evidence == "paired":
+        variants = [(e, prompt, e) for e in ("observe", "enhance")]
+    else:
+        variants = [(evidence, prompt, evidence)]
     jobs = [
-        (case, mode, variant, await build_request(app, tool, case, mode, variant))
+        (case, mode, p, e, await build_request(app, tool, case, mode, e, p))
         for case in cases
         for mode in modes
-        for variant in variants
+        for _, p, e in variants
     ]
     print(f"{len(cases)} cases, {len(jobs) * args.repeat} Ark requests planned. No Brave calls.")
     if not args.live:
@@ -323,6 +399,8 @@ async def main(args):
                 case.name: {
                     "question": case.question,
                     "rubric": case.rubric,
+                    "reference_time": case.reference_time,
+                    "expected_year": case.expected_year,
                     "result_hash": digest(case.result),
                     "enhanced_hash": digest(case.enhanced),
                 }
@@ -337,25 +415,29 @@ async def main(args):
         api_key=key, base_url=app["ARK_URL"], timeout=30, max_retries=0
     ) as client:
 
-        async def run(case, mode, variant, params, trial):
+        async def run(case, mode, prompt_mode, evidence_mode, params, trial):
             async with limit:
                 row = {
                     "id": case.name,
                     "group": case.group,
                     "mode": mode,
-                    "evidence": variant,
+                    "prompt": prompt_mode,
+                    "evidence": evidence_mode,
                     "evidence_changed": case.enhanced != case.result,
                     "trial": trial,
                     "input_hash": digest(params),
                     **await sample(client, params),
                 }
+                if case.expected_year is not None:
+                    row["query_year"] = query_year_status(row, case.expected_year)
                 rows.append(row)
                 with (directory / "runs.jsonl").open("a", encoding="utf-8") as out:
                     print(json.dumps(row, ensure_ascii=False), file=out)
                 print(
                     case.name,
                     mode,
-                    variant,
+                    prompt_mode,
+                    evidence_mode,
                     trial,
                     row["outcome"],
                     row.get("error", ""),
@@ -363,11 +445,14 @@ async def main(args):
                 )
 
         for trial in range(1, args.repeat + 1):
-            # Adjacent paired jobs use the same case. Reverse the order on alternate trials.
+            # Counterbalance the order within a case across trials.
             ordered = jobs if trial % 2 or len(variants) == 1 else reversed(jobs)
             await asyncio.gather(*(run(*job, trial) for job in ordered))
-    stats = {v: summarize([row for row in rows if row["evidence"] == v]) for v in variants}
-    write_json(directory / "summary.json", stats if len(variants) > 1 else stats[variants[0]])
+    stats = {
+        label: summarize([r for r in rows if r["prompt"] == p and r["evidence"] == e])
+        for label, p, e in variants
+    }
+    write_json(directory / "summary.json", stats if len(stats) > 1 else next(iter(stats.values())))
     if any(r["outcome"] == "error" for r in rows):
         raise SystemExit("部分请求失败，详见本机 runs.jsonl。")
 
@@ -375,8 +460,11 @@ async def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--suite", choices=("synthetic", "recorded", "all"), default="synthetic")
-    parser.add_argument("--mode", choices=("decision", "closeout", "both"), default="both")
-    parser.add_argument("--evidence", choices=("observe", "enhance", "paired"), default="observe")
+    parser.add_argument(
+        "--mode", choices=("decision", "closeout", "both", "initial"), default="both"
+    )
+    parser.add_argument("--evidence", choices=("observe", "enhance", "paired"))
+    parser.add_argument("--prompt", choices=(*PROMPTS, "abc"), default="baseline")
     parser.add_argument("--repeat", type=int, choices=range(1, 6), default=1)
     parser.add_argument(
         "--live", action="store_true", help="Send requests to Ark. May incur charges."

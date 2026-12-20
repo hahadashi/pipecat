@@ -43,6 +43,7 @@
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
 | `VOLCENGINE_WEB_EVIDENCE_MODE` | 默认 `observe`，在任务内记录[来源类型和日期线索](HARNESS.md#来源与日期观察)。`off` 仅保留基础统计。`enhance` 在观察基础上向后台网页调查模型提供[筛选过的特征](HARNESS.md#网页证据增强输入)。 |
+| `VOLCENGINE_WEB_PROMPT_MODE` | 默认 `baseline`。`guided` 加强证据使用说明，`dated` 再加入每次调查启动时的[上海日历](HARNESS.md#网页调查提示词与日历)。只影响后台网页调查。 |
 | `VOLCENGINE_BACKGROUND_DEMO` | 默认关闭。设为 `1` 后可以单独测试原生异步工具。 |
 | `VOLCENGINE_STREAM_INVESTIGATION_REPORT` | 默认 `1`，允许有证据支撑的 GitHub 调查首句提前送 TTS。设为 `0` 等待完整稿。网页调查始终等待完整稿。 |
 
@@ -54,13 +55,16 @@
 VOLCENGINE_BACKEND_AGENT=1
 VOLCENGINE_WEB_SEARCH_PROVIDER=api
 VOLCENGINE_WEB_EVIDENCE_MODE=observe
+VOLCENGINE_WEB_PROMPT_MODE=baseline
 ```
 
 按上述示例启动，日志应包含 `web_research provider=api observe_metadata=True evidence_mode=observe` 和后台任务 `web_research`。委派后核对 `call_finished` 的 `lane=background` 和 `provider=api`。普通查询仍显示 `lane=foreground` 和 `provider=mcp`。旧日志前缀 `voice_studio_mcp` 与预算事件名 `mcp_call_started` 对两种模式均保留。API 失败不会自动再发 MCP 请求。改回 `mcp` 后重启即可恢复原路径。
 
 如需试用增强输入，保留 `VOLCENGINE_BACKEND_AGENT=1`，将 `VOLCENGINE_WEB_EVIDENCE_MODE` 改为 `enhance` 后重启，检查启动日志中有 `evidence_mode=enhance`。两种数据源都能根据网址判断部分来源。要验证文章和页面日期，优先用 `api`，普通网页经过 MCP 后通常缺少这两个字段。调查结束后检查 `web_evidence_summary` 的 `enhanced_result_count`。值为 0 表示这批摘要没有可传入的特征。改回 `observe` 并重启即可恢复基线。
 
-两项配置只接受表中列出的值。无效值会禁用后台网页调查，日志记录 `web_research registration_failed`，不影响其他已注册能力。`api` 使用独立的 HTTP 连接池，不继承通用 `HTTPS_PROXY`。系统证书选项使用 `truststore`，旧环境缺失依赖时重新执行 Python 安装步骤。
+试用日历时，将 `VOLCENGINE_WEB_PROMPT_MODE` 设为 `dated` 后重启，确认日志有 `web_research prompt_mode=dated`。试问“请在后台调查上个月发布的开源语音识别模型，分别说明发布日期的依据。” 同时看委派条件、搜索词、时间筛选和汇报。改回 `baseline` 后重启即可恢复。提示词配置无效时记录告警，回退到 `baseline`。
+
+搜索数据源和证据模式只接受表中列出的值。这两项配置无效时会禁用后台网页调查，日志记录 `web_research registration_failed`，不影响其他已注册能力。`api` 使用独立的 HTTP 连接池，不继承通用 `HTTPS_PROXY`。系统证书选项使用 `truststore`，旧环境缺失依赖时重新执行 Python 安装步骤。
 
 ### 办公网的 Brave 配置
 
@@ -313,7 +317,7 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 
 ## 网页调查回答基线
 
-[基准脚本](../../scripts/volcengine-web-benchmark.py)在后台第一次拿到搜索结果的位置插入固定证据，测量下一次方舟推理。无需启动网页服务或配置 Brave 凭证。使用工作台的 Python 环境，在仓库根目录执行。
+[基准脚本](../../scripts/volcengine-web-benchmark.py)可以单独测试后台模型的首次检索建议，或在第一次拿到搜索结果的位置插入固定证据，测量下一次方舟推理。无需启动网页服务或配置 Brave 凭证。使用工作台的 Python 环境，在仓库根目录执行。
 
 | 目的 | 命令 |
 | --- | --- |
@@ -322,16 +326,20 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 | 复现全量基线，含本机采样，共 96 次推理 | `.venv/bin/python scripts/volcengine-web-benchmark.py --suite all --mode both --repeat 2 --live` |
 | 对照原始与增强输入，先离线检查内置题 | `.venv/bin/python scripts/volcengine-web-benchmark.py --evidence paired` |
 | 同题对照，含本机采样，共 192 次推理 | `.venv/bin/python scripts/volcengine-web-benchmark.py --suite all --mode both --repeat 2 --evidence paired --live` |
+| 对照提示词，首次检索，离线构造 48 次请求 | `.venv/bin/python scripts/volcengine-web-benchmark.py --mode initial --prompt abc --repeat 2` |
+| 对照提示词，固定增强输入，离线构造 288 次请求 | `.venv/bin/python scripts/volcengine-web-benchmark.py --suite all --prompt abc --repeat 2` |
 
 **费用和数据范围。** 只有显式添加 `--live` 才会使用 `ARK_API_KEY`，将题目、模拟工具调用、搜索摘要及所选的证据字段发给方舟，可能产生费用。脚本不会执行任何模型提出的工具调用。`--suite synthetic` 使用[内置题目与判读要点](../../scripts/voice-studio/web-benchmark.json)。`recorded` 需要本地 `log/brave-research/3.2.2.1/` 的原始样本，`all` 合并两组。其他机器没有这些文件时可独立跑内置题。缺少本地文件或重建的回传文本与原始记录不一致时，全量测试在推理前停止。
 
+- `--prompt` 独立于服务配置。可单测 `baseline`（默认）、`guided` 或 `dated`。`abc` 对照三者，搜索后固定使用 `enhance`。要单独重跑 C 的搜索后测试，指定 `--prompt dated --evidence enhance`。
+- `--mode initial` 仅用 8 道内置题，无需历史样本，不指定 `--evidence`。`query_year` 检查每次推理全部搜索词中显式出现的年份，分别记录一致、冲突、未写年份或无法评分。筛选条件和完整日期范围需另行复核。
 - `--evidence` 独立于服务配置。默认 `observe` 复现原始回包，`enhance` 使用线上同一套特征筛选，`paired` 将两种输入按题配对，相邻轮次交换提交次序。`evidence_changed=false` 表示两版工具消息完全一致，仍保留两份输出观察随机波动。
 - `--mode decision` 允许模型直接回答或提出补查。`proposed_calls` 统计建议的工具调用次数，一次推理可提出多个。`changed_decisions` 只比较同题多次有效输出是否在回答和补查之间变化。
 - `--mode closeout` 模拟一次搜索后用完取证预算，复用 Harness 收尾指令。用相同证据检查报告能否回答问题、承认缺失并正确归属信息。`both` 运行两组。`--repeat` 接受 1 至 5，默认 1。
-- 真实运行生成 `log/web-benchmarks/<UTC 批次>/`。`manifest.json` 保存模型、版本、题目、判读标准和指纹。`runs.jsonl` 记录每次的输入指纹、原始文本、决策、首个文本或工具增量耗时、请求总耗时和 Token。`summary.json` 按样本组和模式汇总。配对运行时，最外层用 `observe` 和 `enhance` 区分输入版本。`main` 合并内置题和独立采样题，重复检索对照单列为 `control`，不能与分组数重复相加。
+- 真实运行生成 `log/web-benchmarks/<UTC 批次>/`。`manifest.json` 保存模型、版本、题目、判读标准和指纹。`runs.jsonl` 记录每次的输入指纹、原始文本、决策、首个文本或工具增量耗时、请求总耗时和 Token。`summary.json` 按样本组和模式汇总。`searches` 保存通过参数校验的检索词与时间筛选，未通过的参数记为 `null`。证据配对按输入版本分组，提示词对照按 `baseline`、`guided` 和 `dated` 分组。`main` 合并内置题和独立采样题，重复检索对照单列为 `control`，不能与分组数重复相加。
 - 耗时和用量取有效输出的中位数，每项单独记录有效样本量 `n`。错误、无播报标记和异常协议单列。格式检查只统计播报标记、是否含“摘要”、汉字数和句末标点。事实与缺失信息需要对照本题实际可见摘要及判读标准逐项核实。
 
-参见[首次基线](PROGRESS.md#网页调查回答基线验证)和[同批配对结果](PROGRESS.md#网页证据增强输入验证)。底层检索、模型多轮调查、前台重述和 TTS 的耗时均不在这里统计。
+参见[首次基线](PROGRESS.md#网页调查回答基线验证)、[同批配对结果](PROGRESS.md#网页证据增强输入验证)和[提示词对照](PROGRESS.md#网页调查提示词对照)。实际调查的搜索批次和交付时长见[五组语音实测](PROGRESS.md#网页调查日历语音实测)。底层检索、模型多轮调查、前台重述和 TTS 的耗时均不在这里统计。
 
 ## 前台路由回归
 

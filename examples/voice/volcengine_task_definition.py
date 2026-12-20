@@ -75,7 +75,7 @@ class TaskDefinition:
     name: str
     description: str
     request_description: str
-    system_prompt: str
+    system_prompt: str | Callable[[], str]
     tool_names: tuple[str, ...]
     source: str = ""
     routing_instruction: str = ""
@@ -84,6 +84,10 @@ class TaskDefinition:
     # Pre-admission recovery is opt-in. Sharing an MCP tool with a worker
     # does not by itself make foreground calls candidates for arbitration.
     create_coordinator: Callable[[str, str], DelegationCoordinator | None] | None = None
+
+    def prompt_for_run(self) -> str:
+        """Resolve dynamic instructions once at worker creation, never at tool registration."""
+        return self.system_prompt() if callable(self.system_prompt) else self.system_prompt
 
 
 @dataclass(frozen=True)

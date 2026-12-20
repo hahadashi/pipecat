@@ -56,7 +56,7 @@ from volcengine_output_guard import GuardedLLM
 from volcengine_search_provider import SearchError, SearchProvider, SearchResponse, mcp_response
 from volcengine_task_definition import RegisteredTask, TaskDefinition, register_tasks
 from volcengine_web_evidence import prepare_search
-from volcengine_web_research import BRAVE_DIRECT_ROUTING, BRAVE_RESEARCH
+from volcengine_web_research import BRAVE_DIRECT_ROUTING, BRAVE_RESEARCH, web_research_definition
 from volcengine_web_research import search_evidence as search_evidence
 
 from pipecat.adapters.llm.schemas.direct_function import tool_options
@@ -386,7 +386,7 @@ async def run_bot(
                 function_call_timeout_secs=30,
                 settings=OpenAILLMService.Settings(
                     model=ARK_MODEL,
-                    system_instruction=definition.system_prompt,
+                    system_instruction=definition.prompt_for_run(),
                     extra={"extra_body": {"thinking": {"type": "disabled"}}},
                 ),
             ),
@@ -779,7 +779,7 @@ class InvestigationMCPClient(MCPClient):
 
 
 @asynccontextmanager
-async def load_tools(*, definitions=(GITHUB_RESEARCH, BRAVE_RESEARCH)):
+async def load_tools(*, definitions=None):
     clock = StdioServerParameters(
         command=sys.executable,
         args=[str(Path(__file__).with_name("volcengine-time-mcp.py").resolve())],
@@ -840,6 +840,17 @@ async def load_tools(*, definitions=(GITHUB_RESEARCH, BRAVE_RESEARCH)):
                     for tool in github_tools.standard_tools
                     if tool.name in allowed
                 ]
+        if definitions is None:
+            web = BRAVE_RESEARCH
+            if sources["brave"]:
+                prompt_mode = os.getenv("VOLCENGINE_WEB_PROMPT_MODE", "baseline").strip().lower()
+                try:
+                    web = web_research_definition(prompt_mode)
+                except ValueError:
+                    logger.warning("web_research invalid_prompt_mode, falling back to baseline")
+                    prompt_mode = "baseline"
+                logger.info("web_research prompt_mode={}", prompt_mode)
+            definitions = (GITHUB_RESEARCH, web)
         tasks = register_tasks(definitions, sources, enabled=enable_backend)
         if enable_backend and not tasks:
             logger.warning("No backend task has all required tools.")

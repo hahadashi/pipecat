@@ -119,6 +119,7 @@ def create_template():
             "# Enable web research with Brave, repository research with GitHub, or both.\n"
             "# VOLCENGINE_BACKEND_AGENT=1\n"
             "VOLCENGINE_WEB_SEARCH_PROVIDER=mcp\nVOLCENGINE_WEB_EVIDENCE_MODE=observe\n"
+            "VOLCENGINE_WEB_PROMPT_MODE=baseline\n"
             "# VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE=enforce\n"
         )
     print(f"已创建空白配置文件 {ENV_FILE}")

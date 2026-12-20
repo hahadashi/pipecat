@@ -2,7 +2,7 @@
 
 [整体架构](DESIGN.md) · [开发约束](AGENTS.md) · [实施进度](PROGRESS.md#待办与验收标准)
 
-**阶段 3.2.2.4.2 已支持可选的[网页证据增强输入](#网页证据增强输入)。** 默认只观察[来源与日期](#来源与日期观察)。 后台网页调查[可选 MCP 或 HTTP API](#brave-数据源边界)。后台开关开启后，按工具可用性独立注册 GitHub 与 Brave。前台仍可直接搜索。每次调查使用单一来源。
+**阶段 3.2.2.4.3 支持独立切换[网页调查提示词与日历](#网页调查提示词与日历)和[网页证据增强输入](#网页证据增强输入)。** 默认使用原提示词，只观察[来源与日期](#来源与日期观察)。后台网页调查[可选 MCP 或 HTTP API](#brave-数据源边界)。后台开关开启后，按工具可用性独立注册 GitHub 与 Brave。前台仍可直接搜索。每次调查使用单一来源。
 
 ## 1. 目标与边界
 
@@ -95,7 +95,7 @@ flowchart TD
 
 ## 4. 任务定义与证据策略
 
-[TaskDefinition](../../examples/voice/volcengine_task_definition.py) 固定任务名、委派与请求说明、后台提示词、工具名和证据策略工厂。启动时按 [GITHUB_RESEARCH](../../examples/voice/volcengine_github_research.py) 和 [BRAVE_RESEARCH](../../examples/voice/volcengine_web_research.py) 独立检查工具。每次运行都创建新的 `EvidencePolicy`、预算、缓存和 Worker。默认策略等待完整结论，工具目标字段默认为空。
+[TaskDefinition](../../examples/voice/volcengine_task_definition.py) 声明任务名、委派与请求说明、后台提示词或生成函数、工具名和证据策略工厂。启动时按 [GITHUB_RESEARCH](../../examples/voice/volcengine_github_research.py) 和 [BRAVE_RESEARCH](../../examples/voice/volcengine_web_research.py) 独立检查工具。每次运行都创建新的 `EvidencePolicy`、预算、缓存和 Worker。默认策略等待完整结论，工具目标字段默认为空。
 
 缓存未命中时先记录请求，检查预算后执行工具。新回包触发 `observe_tool_fetch`，默认委托给 `observe_tool_result`。Worker 回传最终工具事件时也会调用 `observe_tool_result`，这个方法必须保持幂等。GitHub 策略使用集合记录 SHA 和文件坐标。基准事件包含 `patch_received`、`patch_commits`、`cited_patch_commits`、`complete_file_count` 和 `file_gap`。
 
@@ -205,9 +205,25 @@ flowchart TD
 
 例如某条结果的 `evidence` 为 `{"source_type":"blog","article_date":"2021-04-15","page_date":"2026-12-14","date_disagreement":true}`。询问文章标注的年份时可以使用 2021 年。询问文中产品何时发布时，仍需查找明确描述该事件的证据。
 
-同一地址出现两次，两个位置分别绑定各自日期。某条没有可用字段或分析异常时，整条沿用原摘要，其他条目照常增强。来源显示名、相对时间、补充摘要和原始元数据留在任务内。命中缓存直接返回已组装的文本，Worker 回传只复核原始 URL、发工具事件，不再分析或计数。前台搜索、GitHub 调查和后台提示词均保持原样。
+同一地址出现两次，两个位置分别绑定各自日期。某条没有可用字段或分析异常时，整条沿用原摘要，其他条目照常增强。来源显示名、相对时间、补充摘要和原始元数据留在任务内。命中缓存直接返回已组装的文本，Worker 回传只复核原始 URL、发工具事件，不再分析或计数。切换证据模式不改变前台搜索、GitHub 调查或后台提示词。
 
 **验收边界。** 先用[配对测试](PROGRESS.md#网页证据增强输入验证)固定摘要，比较后端对文章日期和事件日期的判断。再用[语音实测](PROGRESS.md#网页证据增强语音实测)检查 ASR 定稿、委派要求、检索时间范围和最终播报。只要其中一环改变了调查目标，即使所有结果都带有 `evidence`，该主题也不能算验收通过。
+
+### 网页调查提示词与日历
+
+阶段 3.2.2.4.3 在注册 `web_research` 时选择[网页任务定义](../../examples/voice/volcengine_web_research.py)。每个后台 Worker 创建时调用一次 `TaskDefinition.prompt_for_run()`，把返回值作为该次模型的系统指令。GitHub 和默认网页调查仍使用静态字符串。
+
+| `VOLCENGINE_WEB_PROMPT_MODE` | 模型收到的指令 | 边界 |
+| --- | --- | --- |
+| `baseline`（默认） | 保留原版检索、证据和口语输出要求 | 未知值记录告警并回退到原版 |
+| `guided` | 按对象和时间范围核对来源、数字与日期，只为关键缺口补查 | 不提供当前日历。没有时间基准时提示使用相对筛选 |
+| `dated` | 在 `guided` 前加入上海时区的今天、明天、今年、去年和上个自然月 | 用户指定的基准日或历史范围优先。最近一个月按滚动范围理解 |
+
+日历由 Python 根据任务启动时间计算。服务跨午夜运行时，新任务取新的基准，同一调查各轮沿用启动时的日期。回放使用带时区的固定时刻。日历只用于换算相对时间，不证明事件发生过。`guided` 和 `dated` 要求从标题或摘要中确认对象、事件与日期的对应关系。文章日期、页面日期、检索时间及筛选条件各有自己的含义。证据不足时只报告可核实的部分。
+
+提示词不决定数据源或是否附带 `evidence`。所有版本共用 `>>` 汇报协议、原有工具和预算，不增加独立推理。模型仍能自行选择补查，提示词无法强制保证日期归属正确，详见[提示词对照](PROGRESS.md#网页调查提示词对照)和[五组语音实测](PROGRESS.md#网页调查日历语音实测)。
+
+**如何统计一次调查。** 模型的一次推理可提出多项搜索。Pipecat 默认并发执行同批调用，等这批调用结束后再推理。任务内相同查询按缓存键协调，只有实际发出的请求消耗调用预算。搜索批次数、远端调用数和模型推理轮次分别统计，最后的总结也计入推理。阶段 3.2.2.4.4 计划先验证参数和强制收尾，3.2.2.4.5 再保持预算不变，比较独立查询同批提交的效果。
 
 ### 网页调查回答基线
 
@@ -216,6 +232,10 @@ flowchart TD
 ```mermaid
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":40,"padding":14}}}%%
 flowchart TD
+    T(选择提示词与固定任务时间) --> C
+    T --> I(首次检索题，仅给委派请求)
+    I --> K(记录模型建议的关键词及筛选条件)
+    K --> S
     F(内置题或历史搜索回包) --> R(校验摘要格式与检索时间)
     R -->|observe| O(原始摘要)
     R -->|enhance| H(摘要附带可用特征)
@@ -232,13 +252,13 @@ flowchart TD
     J(判读要点) -.->|仅用于复核| S
     classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
     classDef metric fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class P,Q,S metric
+    class K,P,Q,S metric
     linkStyle default stroke:#8195AE,stroke-width:1.6px
 ```
 
-两次推理互相独立。复用 `BRAVE_RESEARCH.system_prompt`、Pipecat 的后台协作指令、API 路径的工具定义以及实际预算收尾逻辑。工具消息遵循聚合器对字符串结果的 JSON 编码。第一步搜索由样本提供，未运行选词、现场搜索或后续工具。脚本记录模型原始输出，尚未经过 `review_text` 或交付链路处理。因此可以检查模型是否主动交代摘要边界，不能推断最终用户听到了什么。
+三种测试独立发起请求。首次检索题没有工具历史，另外两种测试由样本提供第一步搜索。基准复用 `prompt_for_run()`、Pipecat 的后台协作指令、API 路径的工具定义以及实际预算收尾逻辑。工具消息遵循聚合器对字符串结果的 JSON 编码。所有测试仅记录工具调用建议。脚本记录模型原始输出，尚未经过 `review_text` 或交付链路处理。因此可以检查模型是否主动交代摘要边界，不能推断最终用户听到了什么。
 
-**后续对照。** 本轮保持提示词不变，只在回包中增加筛选后的字段。下一步单独评估提示词调整。对照时固定问题、原始响应、检索时间、工具定义、模型和预算条件。文章日期与页面日期只辅助回答对应问题，天气生效日、模型发布日期等仍需摘要中的明确证据。
+**控制变量。** `--evidence paired` 固定提示词，对比原始与增强输入。`--prompt abc` 在搜索后固定增强输入，对比三套提示词。首次检索单独对比，不带回包。判读要点和预期年份只用于本地评估。
 
 ### 阶段 2 的路由与渐进式交互
 

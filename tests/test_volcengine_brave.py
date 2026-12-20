@@ -46,6 +46,7 @@ def studio(monkeypatch):
         "BRAVE_MCP_CALL_TIMEOUT_SECS",
         "VOLCENGINE_WEB_SEARCH_PROVIDER",
         "VOLCENGINE_WEB_EVIDENCE_MODE",
+        "VOLCENGINE_WEB_PROMPT_MODE",
     ):
         monkeypatch.delenv(key, raising=False)
     with patch("dotenv.load_dotenv", return_value=False):
@@ -809,3 +810,66 @@ async def test_invalid_evidence_setting_keeps_frontend_available(studio, monkeyp
         assert studio._web_research_tools(stack, [front]) == []
     with patch.object(client, "_run_tool", return_value=search_result(studio, snippet("front"))):
         assert await search_call(client, "q") == snippet("front")
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "configured,expected",
+    [(None, "baseline"), ("invalid", "baseline"), ("guided", "guided"), (" DATED ", "dated")],
+)
+async def test_web_prompt_is_per_task_and_does_not_change_routing(
+    studio, monkeypatch, configured, expected
+):
+    monkeypatch.setenv("VOLCENGINE_BACKEND_AGENT", "1")
+    if configured is not None:
+        monkeypatch.setenv("VOLCENGINE_WEB_PROMPT_MODE", configured)
+    clock = MagicMock()
+    clock.__aenter__.return_value.tools = AsyncMock(return_value=SimpleNamespace(standard_tools=[]))
+    front = studio.FunctionSchema(brave.TOOL, "front", {}, [], AsyncMock())
+    with (
+        patch.object(studio, "MCPClient", return_value=clock),
+        patch.object(studio, "load_brave_tools", return_value=[front]),
+    ):
+        async with studio.load_tools() as (tools, tasks):
+            web = tasks["web_research"].definition
+            assert web.prompt_for_run() == studio.web_research_definition(expected).prompt_for_run()
+            assert web.routing_instruction == studio.BRAVE_RESEARCH.routing_instruction
+            assert web.tool_names == studio.BRAVE_RESEARCH.tool_names
+            assert web.create_evidence_policy is studio.BRAVE_RESEARCH.create_evidence_policy
+            routing = studio.frontend_instructions(tools, tasks)
+            assert "调查日历" not in routing and "article_date" not in routing
+            assert studio.GITHUB_RESEARCH.prompt_for_run() == studio.GITHUB_RESEARCH.system_prompt
+
+
+def test_web_prompt_recomputes_dates_per_worker_after_midnight(studio):
+    from datetime import datetime
+
+    import volcengine_web_research as web
+
+    with patch.object(web, "datetime") as clock:
+        clock.now.side_effect = [
+            datetime.fromisoformat("2026-12-31T23:59:59+08:00"),
+            datetime.fromisoformat("2027-01-01T00:00:00+08:00"),
+        ]
+        task = web.web_research_definition("dated")
+        clock.now.assert_not_called()
+        first = task.prompt_for_run()
+        second = task.prompt_for_run()
+        assert clock.now.call_count == 2
+        assert clock.now.call_args.args[0].key == "Asia/Shanghai"
+    assert "今天=2026-12-31，明天=2027-01-01" in first
+    assert "今年=2027年，去年=2026年，上个月=2026年12月" in second
+    assert first.split("\n", 1)[1] == second.split("\n", 1)[1]
+
+
+def test_web_prompt_validates_replay_clock(studio):
+    from datetime import datetime
+
+    with pytest.raises(ValueError, match="timezone"):
+        studio.web_research_definition("dated", reference_time=datetime(2026, 12, 31))
+    with pytest.raises(ValueError, match="prompt mode"):
+        studio.web_research_definition("typo")
+    leap = studio.web_research_definition(
+        "dated", reference_time=datetime.fromisoformat("2024-02-28T13:00:00Z")
+    )
+    assert "明天=2024-02-29" in leap.prompt_for_run()
