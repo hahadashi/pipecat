@@ -150,6 +150,8 @@ VOLCENGINE_BACKEND_AGENT=1
 
 如果只想体验后台网页调查，也可以填写 `BRAVE_API_KEY`，开启后台 Agent，将 `VOLCENGINE_WEB_SEARCH_PROVIDER` 设为 `api` 后重启。此时后台可直接调用 Brave API，无需 Node.js。没有安装 Brave MCP 时从第 ② 步开始。详见[切换后台网页搜索](docs/voice-studio/README.md#切换后台网页搜索)。
 
+想体验来源和日期提示，可在上述 `api` 配置下将 `VOLCENGINE_WEB_EVIDENCE_MODE` 设为 `enhance`，重启后试说“请在后台查两篇介绍开源语音识别的文章，对比它们标注的文章日期。没有日期的请说明。” 这项设置只影响后台网页调查。改回 `observe` 并重启即可恢复默认输入。
+
 | 步骤 | 推荐对白与观察点 |
 | --- | --- |
 | ① 单次搜索 | “帮我搜一下中国国家图书馆的官网。” 看工作台的 `brave_web_search` 记录。 |

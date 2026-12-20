@@ -113,12 +113,12 @@ def extra_ca_file(config: Mapping[str, str]) -> Path | None:
     return None
 
 
-def observe_metadata() -> bool:
-    """Keep optional fields private until an explicit model enhancement is implemented."""
+def evidence_mode() -> str:
+    """Validate the background search mode independently of foreground MCP startup."""
     mode = os.getenv("VOLCENGINE_WEB_EVIDENCE_MODE", "observe").strip().lower()
-    if mode not in ("off", "observe"):
+    if mode not in ("off", "observe", "enhance"):
         raise BraveConfigError("invalid_evidence_mode")
-    return mode == "observe"
+    return mode
 
 
 def timeout_seconds(name: str, default: float, *, config: Mapping[str, str] = os.environ) -> float:

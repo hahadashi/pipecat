@@ -578,9 +578,9 @@ async def test_search_observation_preserves_model_input_and_cache(studio, observ
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["observe", "off"])
+@pytest.mark.parametrize("mode", ["observe", "off", "enhance"])
 @pytest.mark.parametrize("source", ["mcp", "api"])
-async def test_worker_records_metadata_once_per_fetch_and_never_returns_it(
+async def test_worker_records_once_and_returns_only_allowed_fields(
     studio, monkeypatch, mode, source
 ):
     import httpx
@@ -626,7 +626,14 @@ async def test_worker_records_metadata_once_per_fetch_and_never_returns_it(
         ):
             first, second = await asyncio.gather(call(query="q", count=10), call(query="q"))
             assert first == second == await call(query="q", count=3)
-            assert json.loads(first)["results"] == [json.loads(snippet("subject"))]
+            expected = json.loads(snippet("subject"))
+            if mode == "enhance":
+                expected["evidence"] = {
+                    "article_date": "2026-12-18",
+                    "page_date": "2026-12-19",
+                    "date_disagreement": True,
+                }
+            assert json.loads(first)["results"] == [expected]
             assert "private detail" not in first and "page_age" not in first
             assert "预算" in await call(query="next")
             assert (get.await_count, mcp.await_count) == ((1, 0) if source == "api" else (0, 1))
@@ -638,7 +645,8 @@ async def test_worker_records_metadata_once_per_fetch_and_never_returns_it(
             (obs,) = entry.observations
             fields = policy.summary_event(1)[1]
             assert fields["raw_result_count"] == 1
-            if mode == "observe":
+            assert fields.get("enhanced_result_count") == (1 if mode == "enhance" else None)
+            if mode != "off":
                 assert obs.metadata.page_age == "2026-12-19"
                 assert obs.metadata.extra_snippets == ("private detail",)
                 assert fields["source_name_count"] == fields["page_age_count"] == 1
@@ -687,7 +695,7 @@ async def test_api_registration_independent_of_mcp_and_closes_once(studio, monke
         ("BRAVE_API_KEY", ""),
         ("BRAVE_PROXY", "ftp://invalid"),
         ("VOLCENGINE_WEB_SEARCH_PROVIDER", "bad"),
-        ("VOLCENGINE_WEB_EVIDENCE_MODE", "enhance"),
+        ("VOLCENGINE_WEB_EVIDENCE_MODE", "invalid"),
         ("BRAVE_MCP_CALL_TIMEOUT_SECS", "nan"),
     ],
 )
@@ -766,3 +774,38 @@ async def test_http_cancel_and_failure_do_not_commit_or_reissue_search(studio, m
             await tool.handler(params)
             get.assert_awaited_once()
             assert policy.urls == {"https://example.org/retry"}
+
+
+@pytest.mark.asyncio
+async def test_enhance_only_applies_to_fresh_worker_fetches(studio, monkeypatch):
+    import volcengine_web_analysis as analysis
+
+    monkeypatch.setenv("VOLCENGINE_WEB_EVIDENCE_MODE", " ENHANCE ")
+    client = search_client(studio)
+    cache, policy = search_cache(studio)
+    data = json.dumps(dict(json.loads(snippet("doc")), page_age="2026-12-01"))
+    with (
+        patch.object(client, "_run_tool", return_value=search_result(studio, data)) as fetch,
+        patch.object(analysis, "analyze", wraps=analysis.analyze) as analyze,
+    ):
+        assert await search_call(client, "q") == data
+        analyze.assert_not_called()
+        first, second = await asyncio.gather(
+            search_call(client, "q", cache), search_call(client, "q", cache)
+        )
+        assert first == second == await search_call(client, "q", cache)
+        assert json.loads(first)["results"][0]["evidence"] == {"page_date": "2026-12-01"}
+        assert await search_call(client, "q") == data
+        assert fetch.await_count == 3 and analyze.call_count == 1
+        assert policy.summary_event(1)[1]["enhanced_result_count"] == 1
+
+
+@pytest.mark.asyncio
+async def test_invalid_evidence_setting_keeps_frontend_available(studio, monkeypatch):
+    monkeypatch.setenv("VOLCENGINE_WEB_EVIDENCE_MODE", "invalid")
+    client = search_client(studio)
+    front = studio.FunctionSchema(brave.TOOL, "test", {}, [], client._tool_wrapper)
+    async with AsyncExitStack() as stack:
+        assert studio._web_research_tools(stack, [front]) == []
+    with patch.object(client, "_run_tool", return_value=search_result(studio, snippet("front"))):
+        assert await search_call(client, "q") == snippet("front")

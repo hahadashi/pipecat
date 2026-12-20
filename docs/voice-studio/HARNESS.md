@@ -2,7 +2,7 @@
 
 [整体架构](DESIGN.md) · [开发约束](AGENTS.md) · [实施进度](PROGRESS.md#待办与验收标准)
 
-**阶段 3.2.2.3 支持按搜索结果观察[来源与日期](#来源与日期观察)。** 后台网页调查[可选 MCP 或 HTTP API](#brave-数据源边界)。后台开关开启后，按工具可用性独立注册 GitHub 与 Brave。前台仍可直接搜索。每次调查使用单一来源。
+**阶段 3.2.2.4.2 已支持可选的[网页证据增强输入](#网页证据增强输入)。** 默认只观察[来源与日期](#来源与日期观察)。 后台网页调查[可选 MCP 或 HTTP API](#brave-数据源边界)。后台开关开启后，按工具可用性独立注册 GitHub 与 Brave。前台仍可直接搜索。每次调查使用单一来源。
 
 ## 1. 目标与边界
 
@@ -128,18 +128,24 @@ flowchart TD
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
 flowchart TD
     W(后台搜索请求) --> C{本次任务有缓存}
-    C -->|命中| R(原有工具结果)
+    C -->|命中| R(模型可见的工具结果)
     C -->|未命中且预算允许| F{已注册的数据源}
     F -->|mcp| M(共享 Brave MCP)
     F -->|api| A(独立 Brave HTTP)
     M --> V(校验并构建 SearchResponse)
     A --> V
-    V -->|只缓存模型可见的主摘要| R
-    V -.->|新回包及可选元数据| I(规范化 URL 与摘要指纹)
+    V --> D{证据模式}
+    D -->|off| B(保留原有摘要)
+    D -->|observe 或 enhance| T(逐条分析来源与日期)
+    T -->|observe| B
+    T -->|enhance| H(按行添加可用证据字段)
+    B --> K(仅缓存工具文本)
+    H --> K
+    K --> R
+    V -.->|新回包| I(规范化 URL 与摘要指纹)
     I --> E(分配或复用证据 ID)
-    E -->|off| P(保留每次查询和来源)
-    E -->|observe| T(来源分类与日期解析)
-    T -->|逐条附加特征或保留原记录| P
+    E --> P(保留每次查询和来源)
+    T -.->|复用本次分析| P
     P -.->|任务结束| S(只输出统计)
     R --> L(后台模型继续推理)
     R -.->|Worker 回传| U(原始 URL 校验和工具事件)
@@ -147,7 +153,7 @@ flowchart TD
     classDef record fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
     class I,E,P,S,T record
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
-    class C,F decision
+    class C,F,D decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
 ```
 
@@ -169,12 +175,12 @@ flowchart TD
 
 [统一搜索接口](../../examples/voice/volcengine_search_provider.py)由 `BraveMCPClient` 和 `BraveAPIProvider` 实现。HTTP 模式先校验参数并补齐默认值，然后进入任务内互斥、缓存和预算检查。无效参数不发请求。查询失败时不自动换源重查，避免重复消耗预算。两种路径都受单次调用超时和任务取消控制。
 
-- **证据与模型分开。** `ObservedToolResult` 携带两份数据。`observe_tool_fetch` 在新回包时接收结构化结果。工具缓存、回调和 Worker 只收到 `scope`、`retrieved_at` 和由 `url`、`title`、`description` 组成的 `results`。固定时间后的[对照结果](PROGRESS.md#网页搜索数据源切换验证)逐字一致。
-- **按出现次数记录。** `observe` 将来源名、页面日期、文章日期、可读时间、语言、内容类型和补充摘要关联到各自的 `WebObservation`。同一 URL 与摘要再次出现仍可保留不同日期。MCP 未提供的字段留空。`off` 只保留阶段 3.2.1 的基础观察。两种模式都不请求网页正文。
+- **证据与模型分开。** `ObservedToolResult` 携带两份数据。`observe_tool_fetch` 在新回包时接收结构化结果。工具缓存、回调和 Worker 只收到模型可见文本。`off` 和 `observe` 的文本包含 `scope`、`retrieved_at` 和由 `url`、`title`、`description` 组成的 `results`。固定时间后的[对照结果](PROGRESS.md#网页搜索数据源切换验证)逐字一致。`enhance` 允许给单条结果附加 `evidence`。
+- **按出现次数记录。** `observe` 与 `enhance` 将来源名、页面日期、文章日期、可读时间、语言、内容类型和补充摘要关联到各自的 `WebObservation`。同一 URL 与摘要再次出现仍可保留不同日期。MCP 未提供的字段留空。`off` 只保留阶段 3.2.1 的基础观察。三种模式都不请求网页正文。
 
 ### 来源与日期观察
 
-阶段 3.2.2.3 在 `observe` 下通过[网页分析模块](../../examples/voice/volcengine_web_analysis.py)为每条 `WebObservation` 生成独立的 `features`。同一条证据再次出现可以有不同日期。单条分析失败仍保留原记录，继续处理后续结果。`off` 跳过分析。两种模式都沿用原有摘要顺序、缓存、调用预算和汇报检查。
+`observe` 和 `enhance` 通过[网页分析模块](../../examples/voice/volcengine_web_analysis.py)为每条 `WebObservation` 生成独立的 `features`。同一条证据再次出现可以有不同日期。单条分析失败仍保留原记录，继续处理后续结果。`off` 跳过分析。三种模式都沿用原有摘要顺序、缓存规则、调用预算和汇报检查。
 
 | 特征 | 取值与边界 |
 | --- | --- |
@@ -186,7 +192,53 @@ flowchart TD
 
 例如页面时间为 `2026-12-16T22:05:00`，文章日期为 `Dec 17, 2026`，相差 −1 天。页面可能记录更新日期，时间戳也可能缺少时区。单凭这一差异不能认定内容矛盾或已过期。统计口径见[运行指南](README.md#网页证据统计)，样本覆盖与耗时见[离线对照](PROGRESS.md#网页来源与日期验证)。
 
-**3.2.2.4 规划。** 评估将少量来源和日期线索提供给模型。当前特征只留在任务内，不参与筛选、排序或补查。
+### 网页证据增强输入
+
+阶段 3.2.2.4.2 仅改变显式选择 `enhance` 的后台网页调查。`prepare_search` 按回包顺序处理每条摘要。`PreparedSearch` 给任务索引保留原始响应和分析结果，`WebAnalysis.model_fields()` 为模型挑选以下字段。所有字段均可缺省。
+
+| `results[i].evidence` 中的字段 | 传入条件 | 解释边界 |
+| --- | --- | --- |
+| `source_type` | 已匹配已知来源规则 | 描述来源类型，不能据此断言内容可信或来源独立。 |
+| `article_date` | 文章日期可解析为绝对日期 | `YYYY-MM-DD`，只说明文章所标日期。 |
+| `page_date` | 页面日期可解析为绝对日期 | 同一日期格式，可能对应最后修改。 |
+| `date_disagreement` | 两个绝对日期都存在且日历日不同 | 仅在此时传 `true`。缺省也可能是无法比较。 |
+
+例如某条结果的 `evidence` 为 `{"source_type":"blog","article_date":"2021-04-15","page_date":"2026-12-14","date_disagreement":true}`。询问文章标注的年份时可以使用 2021 年。询问文中产品何时发布时，仍需查找明确描述该事件的证据。
+
+同一地址出现两次，两个位置分别绑定各自日期。某条没有可用字段或分析异常时，整条沿用原摘要，其他条目照常增强。来源显示名、相对时间、补充摘要和原始元数据留在任务内。命中缓存直接返回已组装的文本，Worker 回传只复核原始 URL、发工具事件，不再分析或计数。前台搜索、GitHub 调查和后台提示词均保持原样。
+
+**验收边界。** 先用[配对测试](PROGRESS.md#网页证据增强输入验证)固定摘要，比较后端对文章日期和事件日期的判断。再用[语音实测](PROGRESS.md#网页证据增强语音实测)检查 ASR 定稿、委派要求、检索时间范围和最终播报。只要其中一环改变了调查目标，即使所有结果都带有 `evidence`，该主题也不能算验收通过。
+
+### 网页调查回答基线
+
+阶段 3.2.2.4.1 建立[独立基准](README.md#网页调查回答基线)，阶段 3.2.2.4.2 增加[同题配对](PROGRESS.md#网页证据增强输入验证)。基准固定第一次工具回包，分别考察模型如何选择下一步以及证据有限时能否谨慎汇报。
+
+```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":40,"padding":14}}}%%
+flowchart TD
+    F(内置题或历史搜索回包) --> R(校验摘要格式与检索时间)
+    R -->|observe| O(原始摘要)
+    R -->|enhance| H(摘要附带可用特征)
+    O --> C(组装后台提示词、委派请求和工具消息)
+    H --> C
+    C --> D(允许继续调用工具)
+    C --> B(触发 Harness 预算收尾)
+    D --> A(独立推理一次)
+    B --> E(独立推理一次)
+    A --> P(记录直接回答或补查建议)
+    E --> Q(记录口语汇报文本)
+    P --> S(按题目和轮次对照)
+    Q --> S
+    J(判读要点) -.->|仅用于复核| S
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef metric fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
+    class P,Q,S metric
+    linkStyle default stroke:#8195AE,stroke-width:1.6px
+```
+
+两次推理互相独立。复用 `BRAVE_RESEARCH.system_prompt`、Pipecat 的后台协作指令、API 路径的工具定义以及实际预算收尾逻辑。工具消息遵循聚合器对字符串结果的 JSON 编码。第一步搜索由样本提供，未运行选词、现场搜索或后续工具。脚本记录模型原始输出，尚未经过 `review_text` 或交付链路处理。因此可以检查模型是否主动交代摘要边界，不能推断最终用户听到了什么。
+
+**后续对照。** 本轮保持提示词不变，只在回包中增加筛选后的字段。下一步单独评估提示词调整。对照时固定问题、原始响应、检索时间、工具定义、模型和预算条件。文章日期与页面日期只辅助回答对应问题，天气生效日、模型发布日期等仍需摘要中的明确证据。
 
 ### 阶段 2 的路由与渐进式交互
 

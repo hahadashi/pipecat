@@ -55,6 +55,7 @@ from volcengine_investigations import (
 from volcengine_output_guard import GuardedLLM
 from volcengine_search_provider import SearchError, SearchProvider, SearchResponse, mcp_response
 from volcengine_task_definition import RegisteredTask, TaskDefinition, register_tasks
+from volcengine_web_evidence import prepare_search
 from volcengine_web_research import BRAVE_DIRECT_ROUTING, BRAVE_RESEARCH
 from volcengine_web_research import search_evidence as search_evidence
 
@@ -559,7 +560,7 @@ async def _background_search(
     params: FunctionCallParams,
     provider: SearchProvider,
     *,
-    observe: bool,
+    evidence_mode: str,
 ) -> None:
     """Keep both search transports inside the same task's cache and research budget."""
     cache: InvestigationToolCache = params.app_resources
@@ -577,11 +578,12 @@ async def _background_search(
     async def fetch() -> tuple[ObservedToolResult | str, bool]:
         start = monotonic()
         try:
-            response = await provider.search(arguments, observe=observe)
+            response = await provider.search(arguments, observe=evidence_mode != "off")
         except SearchError as exc:
             return _search_error(str(exc), "background", start, provider.provider_id), False
         _search_finished("background", start, provider.provider_id)
-        return ObservedToolResult(response.model_text(), response), True
+        text, prepared = prepare_search(response, enhance=evidence_mode == "enhance")
+        return ObservedToolResult(text, prepared), True
 
     await params.result_callback(await cache.call(params.function_name, arguments, fetch))
 
@@ -595,14 +597,16 @@ class BraveMCPClient(MCPClient):
         """Limit the server to web search and validate the timeout before spawning Node."""
         super().__init__(server_params=server_params, tools_filter=[brave.TOOL])
         self._search_timeout = brave.timeout_seconds("BRAVE_MCP_CALL_TIMEOUT_SECS", 8)
-        self._observe = (
-            os.getenv("VOLCENGINE_WEB_EVIDENCE_MODE", "observe").strip().lower() == "observe"
-        )
+        # Invalid worker settings must not disable the independent foreground tool.
+        try:
+            self._evidence_mode = brave.evidence_mode()
+        except brave.BraveConfigError:
+            self._evidence_mode = "off"
 
     async def _tool_wrapper(self, params: FunctionCallParams) -> None:
         """Only workers have an investigation cache."""
         if isinstance(getattr(params, "app_resources", None), InvestigationToolCache):
-            await _background_search(params, self, observe=self._observe)
+            await _background_search(params, self, evidence_mode=self._evidence_mode)
         else:
             await super()._tool_wrapper(params)
 
@@ -650,7 +654,7 @@ def _web_research_tools(
     """Register a single worker provider independently of foreground MCP discovery."""
     mode = os.getenv("VOLCENGINE_WEB_SEARCH_PROVIDER", "mcp").strip().lower()
     try:
-        observe = brave.observe_metadata()
+        evidence_mode = brave.evidence_mode()
         if mode == "mcp":
             tools = [managed_mcp_tool(t) for t in search_tools]
         elif mode == "api":
@@ -660,7 +664,7 @@ def _web_research_tools(
             stack.push_async_callback(provider.close)
 
             async def call(params: FunctionCallParams):
-                await _background_search(params, provider, observe=observe)
+                await _background_search(params, provider, evidence_mode=evidence_mode)
 
             schema = BraveSearchRequest.model_json_schema()
             tools = [
@@ -679,7 +683,12 @@ def _web_research_tools(
         logger.warning("web_research registration_failed reason={}", reason)
         return []
     if tools:
-        logger.info("web_research provider={} observe_metadata={}", mode, observe)
+        logger.info(
+            "web_research provider={} observe_metadata={} evidence_mode={}",
+            mode,
+            evidence_mode != "off",
+            evidence_mode,
+        )
     return tools
 
 

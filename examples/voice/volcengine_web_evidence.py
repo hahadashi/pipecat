@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Observe search snippets within one web investigation without changing the model input."""
+"""Share per-occurrence features between evidence observations and optional model input."""
 
 import hashlib
 import html
@@ -16,10 +16,10 @@ from urllib.parse import urlsplit
 
 if __package__:
     from . import volcengine_web_analysis as analysis
-    from .volcengine_search_provider import SearchMetadata, SearchResult
+    from .volcengine_search_provider import SearchMetadata, SearchResponse
 else:
     import volcengine_web_analysis as analysis
-    from volcengine_search_provider import SearchMetadata, SearchResult
+    from volcengine_search_provider import SearchMetadata, SearchResponse
 
 # Keep business parameters, their order, escaped values and fragment-based routes intact.
 _TRACKING_KEYS = frozenset(
@@ -45,6 +45,51 @@ def content_fingerprint(description: str) -> str:
     normalized = " ".join(text.split())
     # A markup-only snippet carries no comparable text. Avoid grouping unrelated placeholders.
     return hashlib.sha256((normalized or description).encode("utf-8", "surrogatepass")).hexdigest()
+
+
+@dataclass(frozen=True, slots=True)
+class PreparedSearch:
+    """A fresh response with one analysis per occurrence, kept out of the tool cache.
+
+    Parameters:
+        response: Original provider data.
+        features: Parsed features in result order, including gaps for failed rows.
+        analysis_ns: Time to derive and project the features.
+        enhanced_count: Number of snippets with nonempty fields, or None in observation mode.
+    """
+
+    response: SearchResponse
+    features: tuple[analysis.WebAnalysis | None, ...]
+    analysis_ns: int
+    enhanced_count: int | None
+
+
+def prepare_search(response: SearchResponse, *, enhance: bool) -> tuple[str, PreparedSearch]:
+    """Analyze once before caching. Each projection failure falls back to that row's snippet."""
+    start = perf_counter_ns()
+    features = []
+    projections = [] if enhance else None
+    for row in response.results:
+        feature = None
+        fields = {}
+        if row.metadata is not None:
+            try:
+                feature = analysis.analyze(row.url, row.metadata, response.retrieved_at)
+                if enhance:
+                    fields = feature.model_fields()
+            except Exception:
+                # Optional analysis cannot invalidate this hit or shift subsequent fields.
+                feature = None
+        features.append(feature)
+        if projections is not None:
+            projections.append(fields)
+    prepared = PreparedSearch(
+        response,
+        tuple(features),
+        perf_counter_ns() - start,
+        sum(bool(f) for f in projections) if projections is not None else None,
+    )
+    return response.model_text(evidence=projections), prepared
 
 
 @dataclass(frozen=True, slots=True)
@@ -79,28 +124,17 @@ class WebEvidenceIndex:
         self._processing_ns = 0
         self._analysis_ns = 0
         self._analysis_errors = 0
+        self._enhanced_count: int | None = None
 
-    def _analyze(
-        self, snippet: SearchResult, retrieved_at: str | None
-    ) -> analysis.WebAnalysis | None:
-        if snippet.metadata is None:
-            return None
-        start = perf_counter_ns()
-        try:
-            return analysis.analyze(snippet.url, snippet.metadata, retrieved_at)
-        except Exception:
-            # Preserve the raw occurrence and continue with the rest of the batch.
-            self._analysis_errors += 1
-            return None
-        finally:
-            self._analysis_ns += perf_counter_ns() - start
-
-    def record(
-        self, query: str, retrieved_at: str | None, snippets: tuple[SearchResult, ...]
-    ) -> None:
+    def record(self, query: str, prepared: PreparedSearch) -> None:
         """Associate every valid row with its source, including cross-query duplicates."""
         start = perf_counter_ns()
-        for snippet in snippets:
+        self._analysis_ns += prepared.analysis_ns
+        if prepared.enhanced_count is not None:
+            self._enhanced_count = (self._enhanced_count or 0) + prepared.enhanced_count
+        for snippet, feature in zip(prepared.response.results, prepared.features, strict=True):
+            if snippet.metadata is not None and feature is None:
+                self._analysis_errors += 1
             url = normalize_url(snippet.url)
             digest = content_fingerprint(snippet.description)
             key = (url, digest)
@@ -114,13 +148,13 @@ class WebEvidenceIndex:
             self.entries[key].observations.append(
                 WebObservation(
                     query,
-                    retrieved_at,
+                    prepared.response.retrieved_at,
                     **snippet.snippet(),
                     metadata=snippet.metadata,
-                    features=self._analyze(snippet, retrieved_at),
+                    features=feature,
                 )
             )
-        self._processing_ns += perf_counter_ns() - start
+        self._processing_ns += prepared.analysis_ns + perf_counter_ns() - start
 
     def summary(self, search_count: int) -> dict[str, Any]:
         """Return aggregate counts only. Domains do not imply independent sources."""
@@ -140,6 +174,8 @@ class WebEvidenceIndex:
                 "source_name_count": sum(m.source_name is not None for m in metadata),
                 "extra_snippet_count": sum(len(m.extra_snippets) for m in metadata),
             }
+            if self._enhanced_count is not None:
+                coverage["enhanced_result_count"] = self._enhanced_count
             try:
                 coverage.update(
                     analysis.summarize([o.features for o in observations if o.features])

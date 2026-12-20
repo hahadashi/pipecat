@@ -221,3 +221,110 @@ def test_feature_summary_failure_keeps_baseline_metrics():
         == 1
     )
     assert "private" not in str(counts)
+
+
+@pytest.mark.parametrize(
+    ("metadata", "fields"),
+    [
+        (SearchMetadata(), {}),
+        (SearchMetadata(age="3 days ago", page_age="yesterday", article_date="2025-02-29"), {}),
+        (SearchMetadata(page_age="2026-01-01T00:45:00+02:00"), {"page_date": "2025-12-31"}),
+        (
+            SearchMetadata(page_age="2 weeks ago", article_date="Dec 13, 2026"),
+            {"article_date": "2026-12-13"},
+        ),
+        (
+            SearchMetadata(page_age="2026-12-13", article_date="Dec 13, 2026"),
+            {"article_date": "2026-12-13", "page_date": "2026-12-13"},
+        ),
+        (
+            SearchMetadata(page_age="2026-12-14", article_date="Dec 13, 2026"),
+            {"article_date": "2026-12-13", "page_date": "2026-12-14", "date_disagreement": True},
+        ),
+    ],
+)
+def test_projection_omits_empty_relative_and_invalid_hints(metadata, fields):
+    from examples.voice.volcengine_web_evidence import prepare_search
+
+    row = SearchResult("https://unknown.example/a", "title", "snippet", metadata)
+    result = SearchResponse((row,), RETRIEVED)
+    plain = result.model_text()
+    observed, _ = prepare_search(result, enhance=False)
+    enhanced, prepared = prepare_search(result, enhance=True)
+    assert observed == plain == result.model_text()
+    assert prepared.enhanced_count == int(bool(fields))
+    assert json.loads(enhanced)["results"] == [
+        row.snippet() | ({"evidence": fields} if fields else {})
+    ]
+    if not fields:
+        assert enhanced == plain
+
+
+def test_projection_does_not_copy_external_fields_or_untrusted_evidence():
+    from examples.voice.volcengine_web_evidence import prepare_search
+
+    result = SearchResponse.from_rows(
+        [
+            {
+                "url": URL,
+                "title": "test",
+                "description": "中文",
+                "evidence": {"article_date": "1999-01-01", "source_type": "private"},
+                "language": "private",
+                "subtype": "article",
+                "profile": {"name": "private"},
+                "extra_snippets": ["private"],
+                "age": "today",
+                "page_age": "invalid",
+            }
+        ],
+        observe=True,
+    )
+    text, prepared = prepare_search(result, enhance=True)
+    assert json.loads(text)["results"] == [
+        result.results[0].snippet() | {"evidence": {"source_type": "code_host"}}
+    ]
+    assert prepared.features[0].page_kind == "article"
+    assert prepared.response.results[0].metadata.extra_snippets == ("private",)
+    assert "private" not in text and "1999" not in text
+
+
+@pytest.mark.parametrize("failure", ["analysis", "projection"])
+def test_one_row_failure_preserves_positions_and_does_not_retry(failure):
+    from examples.voice.volcengine_web_evidence import prepare_search
+
+    result = batch(*(SearchMetadata(page_age=f"2026-11-0{d}") for d in (1, 2, 3)))
+    original = analysis.analyze
+    project = analysis.WebAnalysis.model_fields
+
+    def analyze(url, meta, retrieved):
+        if failure == "analysis" and meta.page_age == "2026-11-02":
+            raise RuntimeError("private failure")
+        return original(url, meta, retrieved)
+
+    def project_fields(features):
+        if failure == "projection" and features.page.day.day == 2:
+            raise RuntimeError("private failure")
+        return project(features)
+
+    policy = BraveEvidencePolicy()
+    with (
+        patch.object(analysis, "analyze", side_effect=analyze) as calls,
+        patch.object(analysis.WebAnalysis, "model_fields", project_fields),
+    ):
+        text, prepared = prepare_search(result, enhance=True)
+        policy.observe_tool_fetch(TOOL, {"query": "private"}, prepared)
+        policy.observe_tool_result(TOOL, {}, text)
+        _, fields = policy.summary_event(1)
+        assert calls.call_count == 3
+    rows = json.loads(text)["results"]
+    assert rows[0]["evidence"]["page_date"] == "2026-11-01"
+    assert rows[1] == result.results[1].snippet()
+    assert rows[2]["evidence"]["page_date"] == "2026-11-03"
+    assert fields["enhanced_result_count"] == fields["analyzed_count"] == 2
+    assert fields["analysis_errors"] == fields["unique_evidence_count"] == 1
+    assert fields["raw_result_count"] == 3
+    (entry,) = policy.evidence.entries.values()
+    assert tuple(o.features for o in entry.observations) == prepared.features
+    assert entry.observations[0].features is prepared.features[0]
+    assert "private" not in str(fields)

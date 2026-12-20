@@ -17,12 +17,12 @@ if __package__:
     from .volcengine_brave import TOOL
     from .volcengine_search_provider import SearchError, SearchResponse, SearchResult, mcp_response
     from .volcengine_task_definition import EvidencePolicy, TaskDefinition
-    from .volcengine_web_evidence import WebEvidenceIndex
+    from .volcengine_web_evidence import PreparedSearch, WebEvidenceIndex, prepare_search
 else:
     from volcengine_brave import TOOL
     from volcengine_search_provider import SearchError, SearchResponse, SearchResult, mcp_response
     from volcengine_task_definition import EvidencePolicy, TaskDefinition
-    from volcengine_web_evidence import WebEvidenceIndex
+    from volcengine_web_evidence import PreparedSearch, WebEvidenceIndex, prepare_search
 
 
 def search_evidence(chunks: Iterable[str]) -> str | None:
@@ -41,14 +41,12 @@ class BraveEvidencePolicy(EvidencePolicy):
         self.evidence = WebEvidenceIndex()
         self._observation_errors = 0
 
-    def _accept_snippets(
-        self, name: str, result: Any
-    ) -> tuple[str | None, tuple[SearchResult, ...]] | None:
+    def _accept_snippets(self, name: str, result: Any) -> SearchResponse | None:
         if name != TOOL:
             return None
         if isinstance(result, SearchResponse):
             self.urls.update(s.url for s in result.results)
-            return result.retrieved_at, result.results
+            return result
         if not isinstance(result, str):
             return None
         try:
@@ -65,15 +63,18 @@ class BraveEvidencePolicy(EvidencePolicy):
             return None
         self.urls.update(s.url for s in snippets)
         retrieved = payload.get("retrieved_at")
-        return retrieved if isinstance(retrieved, str) else None, snippets
+        return SearchResponse(snippets, retrieved if isinstance(retrieved, str) else None)
 
     def observe_tool_fetch(self, name: str, arguments: Mapping[str, Any], result: Any) -> None:
         """Record fresh rows before the Worker echoes them with possibly different arguments."""
-        if batch := self._accept_snippets(name, result):
-            retrieved, snippets = batch
+        prepared = result if isinstance(result, PreparedSearch) else None
+        if response := self._accept_snippets(name, prepared.response if prepared else result):
             query = arguments.get("query")
             try:
-                self.evidence.record(query if isinstance(query, str) else "", retrieved, snippets)
+                if prepared is None:
+                    # Direct replays can supply a raw SearchResponse or the legacy tool text.
+                    _, prepared = prepare_search(response, enhance=False)
+                self.evidence.record(query if isinstance(query, str) else "", prepared)
             except Exception as exc:
                 # Optional observations must never prevent a successful tool response.
                 self._observation_errors += 1
@@ -83,9 +84,8 @@ class BraveEvidencePolicy(EvidencePolicy):
         self, name: str, arguments: Mapping[str, Any], result: Any
     ) -> tuple[str, dict[str, Any]] | None:
         """Preserve per-call events and the raw URL guard independently of deduplication."""
-        if batch := self._accept_snippets(name, result):
-            _, snippets = batch
-            return "web_snippets_received", {"url_count": len({s.url for s in snippets})}
+        if response := self._accept_snippets(name, result):
+            return "web_snippets_received", {"url_count": len({s.url for s in response.results})}
         return None
 
     def summary_event(self, calls_started: int) -> tuple[str, dict[str, Any]]:

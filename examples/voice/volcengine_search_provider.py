@@ -99,7 +99,7 @@ class SearchResponse:
     """One fresh search with a shared retrieval timestamp for all valid rows."""
 
     results: tuple[SearchResult, ...]
-    retrieved_at: str
+    retrieved_at: str | None
 
     @classmethod
     def from_rows(cls, rows: Iterable[Any], *, observe: bool) -> "SearchResponse":
@@ -109,13 +109,18 @@ class SearchResponse:
             raise SearchError("no_results")
         return cls(results, datetime.now(UTC).isoformat(timespec="seconds"))
 
-    def model_text(self) -> str:
-        """Serialize the original snippet contract independently of observation settings."""
+    def model_text(self, *, evidence: list[dict[str, str | bool]] | None = None) -> str:
+        """Attach optional, projected fields by position, preserving duplicate URLs."""
+        rows: list[dict[str, Any]] = [s.snippet() for s in self.results]
+        if evidence is not None:
+            for row, fields in zip(rows, evidence, strict=True):
+                if fields:
+                    row["evidence"] = fields
         return json.dumps(
             {
                 "scope": "search_snippets",
                 "retrieved_at": self.retrieved_at,
-                "results": [s.snippet() for s in self.results],
+                "results": rows,
             },
             ensure_ascii=False,
         )

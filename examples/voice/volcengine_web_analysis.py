@@ -143,6 +143,19 @@ class WebAnalysis:
     article: DateHint
     display_age: DateHint
 
+    def model_fields(self) -> dict[str, str | bool]:
+        """Project only known source types and unambiguous calendar fields."""
+        fields: dict[str, str | bool] = {}
+        if self.source_type != "unknown":
+            fields["source_type"] = self.source_type
+        if self.article.day is not None:
+            fields["article_date"] = self.article.day.isoformat()
+        if self.page.day is not None:
+            fields["page_date"] = self.page.day.isoformat()
+        if self.date_delta_days:
+            fields["date_disagreement"] = True
+        return fields
+
     @property
     def date_delta_days(self) -> int | None:
         """Return page day minus article day when both dates are explicit."""
