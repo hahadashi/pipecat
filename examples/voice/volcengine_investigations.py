@@ -12,6 +12,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from time import monotonic
+from typing import Literal
 from uuid import uuid4
 
 from loguru import logger
@@ -68,6 +69,7 @@ else:
     from volcengine_task_definition import delegation_tool
 
 INVESTIGATION_REPORT_TEXT_TYPE = "investigation-report"
+MAX_NO_AUDIO_ATTEMPTS = 2
 
 
 @dataclass
@@ -80,6 +82,7 @@ class InvestigationResultFrame(LLMMessagesAppendFrame):
     spoken_text: str = ""
     speech: investigation_harness.InvestigationSpeech | None = None
     retry: bool = False
+    no_audio_attempts: int = 0
 
 
 @dataclass
@@ -283,11 +286,14 @@ class InvestigationAggregator(LLMAssistantAggregator):
                     self._playback_state = "ended"
                     self._log_playback(attempt, "playout_ended")
                     self._attempt = None
-                else:
+                elif self._playback_state != "unplayed":
                     # No audio arrived. Keep the result for the next user turn,
                     # without spinning on an unavailable synthesis service.
                     self._playback_state = "unplayed"
+                    attempt.report.no_audio_attempts += 1
                     self._log_playback(attempt, "no_audio")
+                    if attempt.report.no_audio_attempts >= MAX_NO_AUDIO_ATTEMPTS:
+                        self._log_playback(attempt, "retry_paused")
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMFullResponseEndFrame):
             # The output transport forwards this marker in order, behind the reply's audio.
@@ -348,7 +354,11 @@ class InvestigationAggregator(LLMAssistantAggregator):
 
     async def _queue_pending_result(self):
         frame = self._pending_result
-        if frame is not None and self._can_deliver_result(frame):
+        if (
+            frame is not None
+            and frame.no_audio_attempts < MAX_NO_AUDIO_ATTEMPTS
+            and self._can_deliver_result(frame)
+        ):
             self._pending_result = None
             await self.queue_frame(frame)
 
@@ -511,6 +521,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
             origin_turn=report.origin_turn,
             spoken_text=text,
             retry=True,
+            no_audio_attempts=report.no_audio_attempts,
         )
         retry.interruptible = False
         self._pending_result = retry
@@ -520,6 +531,24 @@ class InvestigationAggregator(LLMAssistantAggregator):
         report = self._pending_result
         return report is not None and report.version == version and report.speech is None
 
+    def delivery_paused(self, version: int) -> bool:
+        """Check for an unheard conclusion that exhausted its automatic retry."""
+        report = self._pending_result
+        return (
+            report is not None
+            and report.version == version
+            and report.no_audio_attempts >= MAX_NO_AUDIO_ATTEMPTS
+        )
+
+    def retry_delivery(self, version: int) -> bool:
+        """Permit one more delivery once the foreground reply drains."""
+        report = self._pending_result
+        if report is None or not self.delivery_paused(version):
+            return False
+        report.no_audio_attempts = MAX_NO_AUDIO_ATTEMPTS - 1
+        logger.info("investigation version={} event=result_retry_requested", version)
+        return True
+
     def playback_hint(self, version: int) -> str:
         """Give the model the known delivery state without inferring client audibility."""
         if self.delivered_version == version:
@@ -528,6 +557,11 @@ class InvestigationAggregator(LLMAssistantAggregator):
             if self._playback_state == "ended":
                 return "汇报已开播，服务端播放已结束。"
             return "汇报已经开播。"
+        if self.delivery_paused(version):
+            return (
+                "上次汇报连续未能开播，已保留结论并暂停自动重试。用户询问进度或要求新调查时，"
+                "说明情况并询问要重播还是放弃。只有用户明确要求重播才用 retry_delivery。"
+            )
         if self.has_pending_conclusion(version):
             return (
                 "调查已完成，结果尚未开播，当前回复结束后由程序安排汇报。"
@@ -754,6 +788,14 @@ class Investigation:
     task_id: str = ""
     origin_turn: int | None = None
     resumed_from: int | None = None
+    report_state: Literal["pending", "submitted", "failed"] = "pending"
+
+    @property
+    def failed_without_report(self) -> bool:
+        """A worker can be cancelled before its coroutine starts, or during cleanup."""
+        return self.report_state == "failed" or (
+            self.report_state == "pending" and self.task is not None and self.task.cancelled()
+        )
 
 
 class InvestigationManager:
@@ -787,6 +829,21 @@ class InvestigationManager:
     def is_current(self, version: int) -> bool:
         """Return whether this version may still deliver a result."""
         return self._current is not None and self._current.version == version
+
+    def _admission_blocker(self) -> str | None:
+        """Reserve the single slot until both execution and first-frame delivery are done."""
+        current = self._current
+        if current is None:
+            return None
+        if current.task is None or not current.task.done():
+            return "investigation_in_progress"
+        if current.failed_without_report:
+            return None
+        # The frame may be between the worker, the aggregator and TTS. None of
+        # those queues can prove that this version reached the audio track.
+        if self._aggregator.delivered_version != current.version:
+            return "investigation_delivery_pending"
+        return None
 
     def tool(self) -> FunctionSchema:
         """Build the frontend's structured investigation tool."""
@@ -847,12 +904,15 @@ class InvestigationManager:
         active = self._current
         if not active:
             return "当前没有后台调查。" + hint
-        finished = active.task and active.task.done()
+        if active.failed_without_report:
+            return "上次后台调查异常结束，没有可汇报的结果。可以受理新调查。" + hint
+        finished = active.task is not None and active.task.done()
+        state = "已结束执行" if finished else "正在执行"
         playback = "执行结束不代表已经播报。"
         if isinstance(self._aggregator, InvestigationAggregator):
-            finished = finished or self._aggregator.has_pending_conclusion(active.version)
+            if not finished and self._aggregator.has_pending_conclusion(active.version):
+                state = "结论已就绪，后台仍在收尾"
             playback = self._aggregator.playback_hint(active.version)
-        state = "已结束执行" if finished else "正在执行"
         return (
             f"最近受理的 {active.task_type} 调查（版本 {active.version}）{state}。"
             + playback
@@ -895,6 +955,18 @@ class InvestigationManager:
                 else {"status": "cancelled", "version": cancelled}
             )
             return
+        if operation == "retry_delivery":
+            current = self._current
+            if (
+                current
+                and params.arguments.get("task_type", current.task_type) == current.task_type
+                and self._aggregator.retry_delivery(current.version)
+            ):
+                self._generation += 1
+                await params.result_callback({"status": "delivery_retry_scheduled"})
+            else:
+                await params.result_callback({"status": "no_paused_delivery"})
+            return
         if operation not in ("start", "replace") or not request:
             await params.result_callback({"status": "invalid_operation_or_request"})
             return
@@ -918,6 +990,16 @@ class InvestigationManager:
             )
             return
         target = self.targets.get(task_type)
+        if operation == "start" and (blocker := self._admission_blocker()):
+            # A rejected start must not open a new target clarification that
+            # would also prevent the existing report from being released.
+            logger.info(
+                "investigation version={} event=start_blocked reason={}",
+                self._current.version,
+                blocker,
+            )
+            await params.result_callback({"status": blocker})
+            return
         if target:
             request, refusal = target.validate(params.arguments)
             if refusal:
@@ -926,13 +1008,6 @@ class InvestigationManager:
                 logger.info("investigation event=target_rejected reason={}", refusal["reason"])
                 await params.result_callback(refusal)
                 return
-        if operation == "start" and self._current and self._current.task:
-            if not self._current.task.done():
-                if target:
-                    target.clear_pending()
-                await params.result_callback({"status": "investigation_in_progress"})
-                return
-
         investigation = self._accept(
             params.pipeline_worker,
             task_type,
@@ -974,12 +1049,7 @@ class InvestigationManager:
             or self._aggregator._input_open
         ):
             return "stale"
-        current = self._current
-        if current and (
-            not current.task
-            or not current.task.done()
-            or current.version != self._aggregator.delivered_version
-        ):
+        if self._admission_blocker():
             return "occupied"
         task_type = tracker.coordinator.task_type
         target = self.targets.get(task_type)
@@ -1076,6 +1146,8 @@ class InvestigationManager:
             elif isinstance(event, investigation_harness.InvestigationConclusion):
                 await self._deliver(version, event.result, spoken_text=event.spoken_text)
             elif speech_frame is not None and speech_frame.speech is event:
+                if event.accepted and event.finished and event.final_text:
+                    investigation.report_state = "submitted"
                 await self._aggregator.update_speech(speech_frame)
             elif self.is_current(version) and not event.finished:
                 speech_frame = InvestigationResultFrame(
@@ -1089,14 +1161,22 @@ class InvestigationManager:
                 speech_frame.interruptible = False
                 await self._aggregator.queue_frame(speech_frame)
 
-        await self._harnesses[investigation.task_type].run(
-            parent,
-            request,
-            task_id=investigation.task_id,
-            version=version,
-            is_current=lambda: self.is_current(version),
-            emit=publish,
-        )
+        try:
+            await self._harnesses[investigation.task_type].run(
+                parent,
+                request,
+                task_id=investigation.task_id,
+                version=version,
+                is_current=lambda: self.is_current(version),
+                emit=publish,
+            )
+        except (Exception, asyncio.CancelledError):
+            # Pipecat's task wrapper logs worker failures and can return normally.
+            # A cleanup error must never retire a report already handed to delivery.
+            if self.is_current(version) and investigation.report_state == "pending":
+                investigation.report_state = "failed"
+                logger.warning("investigation version={} event=failed_without_report", version)
+            raise
 
     async def _deliver(self, version: int, result: str, *, spoken_text: str = ""):
         current = self._current
@@ -1119,3 +1199,4 @@ class InvestigationManager:
         # Preserve the result while moving it to the TTS gate. Playback itself is interruptible.
         frame.interruptible = False
         await self._aggregator.queue_frame(frame)
+        current.report_state = "submitted"

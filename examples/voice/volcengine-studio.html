@@ -155,6 +155,9 @@ function receive({type, data}) {
         : outcome === "clarification_required" ? "待澄清"
         : outcome === "delegated" ? "已提交"
         : outcome === "investigation_in_progress" ? "已有调查"
+        : outcome === "investigation_delivery_pending" ? "上一项待汇报，本次未启动"
+        : outcome === "delivery_retry_scheduled" ? "已安排重播"
+        : outcome === "no_paused_delivery" ? "没有暂停的汇报"
         : outcome === "invalid_task_type" ? "调查类型不可用" : "已返回";
       call.status.textContent = `${call.kind} · ${data.function_name || call.name} · ${label}`;
     }

@@ -235,7 +235,7 @@ async def test_normal_acceptance_wins_in_either_order(monkeypatch, accepted_firs
     call.worker.run.assert_awaited_once()
 
 
-@pytest.mark.parametrize("stage", ["running", "queued", "delivered"])
+@pytest.mark.parametrize("stage", ["running", "queued", "started_running", "delivered"])
 async def test_protect_another_investigation_through_delivery(monkeypatch, stage):
     call, c = setup(monkeypatch)
     done = asyncio.Event()
@@ -243,12 +243,12 @@ async def test_protect_another_investigation_through_delivery(monkeypatch, stage
     async def hold(*args, **kwargs):
         await done.wait()
 
-    if stage == "running":
+    if stage in ("running", "started_running"):
         call.worker.run.side_effect = hold
     await call.say("先调查另外一个问题")
     await call.delegate()
     prior = call.manager._current
-    if stage == "delivered":
+    if stage in ("delivered", "started_running"):
         call.out.delivered_version = prior.version
     try:
         await interrupt(call)

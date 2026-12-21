@@ -329,7 +329,10 @@ def frontend_instructions(tools: ToolsSchema, tasks: dict[str, RegisteredTask]) 
         )
     if tasks:
         rules.append(
-            "仅一项后台调查。按任务范围选择 delegate 的 task_type，request 保留用户的篇幅与格式要求。开始用 start，明确替换当前目标用 replace，取消或不用汇报用 cancel。独立的第二项调查先问是否替换。"
+            "仅一项后台调查。按任务范围选择 delegate 的 task_type，request 保留用户的篇幅与格式要求。开始用 start，用户明确要求替换当前目标才用 replace，取消或不用汇报用 cancel。"
+            "用户要求另一项独立调查时，前项还在执行则先问是否替换。前项已结束但尚未开播或返回 investigation_delivery_pending 时，"
+            "说明前项待汇报、新任务未启动也未排队，保留原结论交给程序汇报。不要自行重试、取消或改用 replace。"
+            "仅当汇报暂停且用户明确要求重播时用 retry_delivery，返回 delivery_retry_scheduled 后由程序播报，不要复述结论。"
             "先调用再确认，按返回状态答复。仅成功受理或改查后说一句简短确认，插问不取消任务，结论只汇报一次。"
         )
         for name, task in tasks.items():

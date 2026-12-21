@@ -706,9 +706,9 @@
       <tbody>
         <tr id="manager">
           <th scope="row"><strong>任务管理器</strong><small>调查管理</small></th>
-          <td>统一受理开始、替换和取消调查的请求。每通电话同时只保留一项当前调查。</td>
+          <td>每通电话同时保留一项调查。前项仍在执行或结论尚未开播时，拦截独立新建和自动补派。用户可以明确取消或改查。</td>
           <td><a href="#agent">前台</a>发起的 delegate 操作，或<a href="#coordinator">协调器</a>提出的补派请求，以及当前任务状态。</td>
-          <td>受理后创建任务 ID 和版本，把目标交给 <a href="#harness">Harness</a>。前台先收到受理状态，调查结论稍后返回。</td>
+          <td>受理后创建任务 ID 和版本，把目标交给 <a href="#harness">Harness</a>。被拦截的请求不排队。重试暂停的汇报只交给<a href="#delivery">交付管理</a>。</td>
         </tr>
         <tr id="calls">
           <th scope="row"><strong>同步与异步工具</strong><small>框架调用机制</small></th>

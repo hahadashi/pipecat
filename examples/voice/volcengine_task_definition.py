@@ -161,13 +161,13 @@ def delegation_tool(tasks, handler) -> FunctionSchema:
             **selection,
             "operation": {
                 "type": "string",
-                "enum": ["start", "replace", "cancel"],
-                "description": "开始新调查、替换旧调查、或取消当前调查。",
+                "enum": ["start", "replace", "cancel", "retry_delivery"],
+                "description": "开始、替换或取消调查。仅在结论因无音频暂停且用户要求重播时用 retry_delivery，不重新调查。",
             },
             "task_type": {
                 "type": "string",
                 "enum": list(tasks),
-                "description": "开始或替换时必须指定任务类型，取消时省略。",
+                "description": "开始或替换时必须指定任务类型，取消或重播时省略。",
             },
             "request": {
                 "type": "string",

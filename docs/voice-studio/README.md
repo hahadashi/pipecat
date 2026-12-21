@@ -134,11 +134,14 @@ mkdir -p log
 | `volcengine_tts ... event=synthesis_end` | `completed` 表示是否收到豆包合成完成事件。`last_audio_age_ms` 是结束时距离最后一包音频的时间，`audio_ms` 是累计收到的音频时长，`max_packet_gap_ms` 是本次 PCM 包的最大到达间隔。断连时记录本地与对端的关闭码、原因和关闭发起方。 |
 | `started_playout_discarded` | 服务端已送出首帧，随后因打断清理本地旧音频。结合 `playout_start`、`playout_stop` 排查，实际扬声器停声时间需要在浏览器侧测量。 |
 | `accepted`、`invalidated` | 后台调查的接收和失效事件。同一通话内按 `version` 追踪改查和取消，跨通话用 `investigation_benchmark` 中的 `task_id` 区分。 |
+| `start_blocked` | 新建被拦截，日志中的 `version` 属于原调查。看 `reason` 区分仍在执行的 `investigation_in_progress` 和已结束待开播的 `investigation_delivery_pending`。新请求不排队。自动补派遇到相同占用返回 `occupied`。 |
+| `failed_without_report` | 当前调查在提交汇报前异常退出。执行结束后可新建。若已有失败说明等待播报，按正常汇报保护。 |
 | `target_rejected` | `target_mismatch` 检查候选顺序与提交 ID，`repository_mismatch` 检查是否夹带其他仓库，`unverified_order` 检查分页、过滤条件、重复或缺失的 SHA 及同轮列表冲突。 |
 | `result_held`、`result_dropped` | 前台忙时暂存，版本失效时丢弃。 |
 | `result_released`、`result_deferred` | 前者允许重述或合成，后者表示首帧前被打断并保留结论。同一版本重新放行时 `attempt` 递增。 |
 | `result_delivered`、`result_playout_ended` | 服务端音轨送出该汇报的首帧、该次播放结束。不能据此推断用户实际听到的时刻。 |
-| `result_interrupted`、`result_no_audio` | 首帧后打断，不自动续播。合成结束却没有首帧时，按未交付处理，不自动循环重试。 |
+| `result_interrupted`、`result_no_audio` | 前者表示首帧后打断，不自动续播。后者表示合成结束时未确认首帧，保留结论，下一话轮可再试。 |
+| `result_retry_paused`、`result_retry_requested` | 两次尝试均无首帧则暂停自动重试。用户明确要求重播时，`retry_delivery` 返回 `delivery_retry_scheduled`，前台空闲后再试一次。没有匹配的暂停汇报时返回 `no_paused_delivery`。 |
 
 ```sh
 rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation version=|investigation_benchmark|volcengine_tts|smallwebrtc_audio|Volcengine ASR|MCP startup failed|MCP tools ready' \
