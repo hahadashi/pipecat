@@ -129,6 +129,89 @@ def test_entrypoint_follows_the_locked_bin_in_a_path_with_spaces(monkeypatch, tm
         brave.node_entrypoint()
 
 
+def test_studio_setup_copies_only_the_studio_section_once(tmp_path, monkeypatch):
+    """Install the complete annotated template once and preserve local edits on re-install."""
+    dotenv = pytest.importorskip("dotenv")
+    script = load_module(ROOT / "scripts/voice-studio/check-env.py")
+    config = tmp_path / ".env"
+    monkeypatch.setattr(script, "ENV_FILE", config)
+    monkeypatch.setattr(script, "setup", Mock())
+    monkeypatch.setitem(sys.modules, "volcengine_brave", brave)
+    monkeypatch.setattr(sys, "path", sys.path.copy())
+    monkeypatch.setattr(sys, "argv", ["check-env.py", "--setup", "--python-only"])
+    monkeypatch.setenv("BRAVE_API_KEY", "shell-only")
+    assert script.main() is None
+
+    generated = config.read_text(encoding="utf-8")
+    example = (ROOT / "env.example").read_text(encoding="utf-8")
+    assert generated == example.split(script.STUDIO_END)[0].rstrip("\n") + "\n"
+    settings = dotenv.dotenv_values(config, interpolate=False)
+    names = [
+        line.split("=", 1)[0]
+        for line in generated.splitlines()
+        if line and not line.startswith("#")
+    ]
+    assert len(names) == len(settings) == 30
+    assert list(settings) == names
+    assert set(script.REQUIRED) <= settings.keys()
+    expected = {
+        "VOLCENGINE_VOICE_API_KEY": "",
+        "ARK_API_KEY": "",
+        "BRAVE_API_KEY": "",
+        "GITHUB_PERSONAL_ACCESS_TOKEN": "",
+        "VOLCENGINE_VOICE_PROXY": "",
+        "HTTPS_PROXY": "",
+        "NO_PROXY": "localhost,127.0.0.1,::1",
+        "BRAVE_PROXY": "",
+        "VOLCENGINE_BACKEND_AGENT": "1",
+        "VOLCENGINE_WEB_SEARCH_PROVIDER": "api",
+        "VOLCENGINE_WEB_EVIDENCE_MODE": "enhance",
+        "VOLCENGINE_WEB_PROMPT_MODE": "parallel",
+        "VOLCENGINE_STREAM_INVESTIGATION_REPORT": "1",
+        "VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE": "enforce",
+        "VOLCENGINE_INVESTIGATION_MAX_MCP_CALLS": "6",
+        "VOLCENGINE_INVESTIGATION_SUMMARY_RESERVE_SECS": "20",
+        "VOLCENGINE_PENDING_INTENT_MODE": "observe",
+        "VOLCENGINE_PENDING_INTENT_TTL_SECS": "30",
+        "VOLCENGINE_INTENT_ARBITRATION_MODE": "observe",
+        "VOLCENGINE_INTENT_ARBITRATION_MODEL": "",
+        "VOLCENGINE_INTENT_ARBITRATION_TIMEOUT_SECS": "3",
+        "VOLCENGINE_INTENT_ARBITRATION_MAX_TOKENS": "256",
+        "VOLCENGINE_DELEGATION_COORDINATOR_MODE": "revise",
+        "VOLCENGINE_COORDINATION_TIMEOUT_SECS": "10",
+        "VOLCENGINE_BACKGROUND_DEMO": "0",
+    }
+    assert {key: settings.get(key) for key in expected} == expected
+    assert script.read_environment()["BRAVE_API_KEY"] == "shell-only"
+
+    custom = b"VOLCENGINE_BACKEND_AGENT=0\r\nBRAVE_API_KEY=local-only\r\n"
+    config.write_bytes(custom)
+    assert script.main() is None
+    assert config.read_bytes() == custom
+
+
+def test_studio_template_handles_windows_encoding_and_rejects_missing_boundary(
+    tmp_path, monkeypatch
+):
+    """A damaged example must not copy unrelated settings or leave a partial .env behind."""
+    script = load_module(ROOT / "scripts/voice-studio/check-env.py")
+    monkeypatch.setattr(script, "ENV_FILE", tmp_path / ".env")
+    monkeypatch.setattr(script, "ENV_EXAMPLE", tmp_path / "env.example")
+    with pytest.raises(SystemExit, match="env.example"):
+        script.create_template()
+    example = (ROOT / "env.example").read_text(encoding="utf-8")
+    script.ENV_EXAMPLE.write_text(example.replace(script.STUDIO_END, ""), encoding="utf-8")
+    with pytest.raises(SystemExit, match="结束标记"):
+        script.create_template()
+    assert not script.ENV_FILE.exists()
+    script.ENV_EXAMPLE.write_text(example, encoding="utf-8-sig", newline="\r\n")
+    script.create_template()
+    assert (
+        script.ENV_FILE.read_text(encoding="utf-8")
+        == example.split(script.STUDIO_END)[0].rstrip("\n") + "\n"
+    )
+
+
 @pytest.mark.parametrize(
     "args,key,expected_calls,status",
     [

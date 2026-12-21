@@ -15,7 +15,7 @@
 
 ## 本地运行
 
-在仓库根目录运行，推荐 Python 3.12。前台搜索或默认的后台 Brave 搜索需要安装 Node.js 和 npm，推荐 Node.js 24.6 及以上的 24.x 版本。基础语音和时间工具不需要 Node.js。
+在仓库根目录运行，推荐 Python 3.12。前台搜索或选择 `mcp` 的后台 Brave 搜索需要安装 Node.js 和 npm，推荐 Node.js 24.6 及以上的 24.x 版本。基础语音、时间工具和直连 Brave API 的后台调查不需要 Node.js。
 
 | 操作 | macOS | Windows PowerShell |
 | --- | --- | --- |
@@ -24,9 +24,11 @@
 | 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
 | 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-安装会创建仓库内的 `.venv`，缺少 `.env` 时生成空白模板。填写前三个变量即可通话。启动脚本使用当前终端环境覆盖同名的 `.env` 配置，重启服务后生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 30 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
 
 若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
+
+下表中的默认值指未设置变量时的代码回退值。新模板会显式指定后台调查配置。
 
 | 变量 | 用途 |
 | --- | --- |
@@ -48,20 +50,32 @@
 | `VOLCENGINE_BACKGROUND_DEMO` | 默认关闭。设为 `1` 后可以单独测试原生异步工具。 |
 | `VOLCENGINE_STREAM_INVESTIGATION_REPORT` | 默认 `1`，允许有证据支撑的 GitHub 调查首句提前送 TTS。设为 `0` 等待完整稿。网页调查始终等待完整稿。 |
 
-### 切换后台网页搜索
+### 新电脑的调查配置
 
-在根目录 `.env` 中保留 `BRAVE_API_KEY`，将下列配置改好后重启服务。使用 `api` 时，后台独立于 Node.js。只用后台时可以通过安装脚本的 `--python-only`（Windows 为 `-PythonOnly`）准备 Python 依赖。若还要问天气或单次搜索，请保留 Brave MCP。
+macOS 和 Windows 共用同一份模板。已有 `.env` 的电脑升级时，对照 [env.example](../../env.example) 开头至 `Voice Studio 配置结束` 标记前的内容，修改同名项并补齐缺项。保留本机凭证、代理和证书路径，保存后重启服务。第 6 组指定后台调查和预算参数。
 
 ```dotenv
 VOLCENGINE_BACKEND_AGENT=1
 VOLCENGINE_WEB_SEARCH_PROVIDER=api
-VOLCENGINE_WEB_EVIDENCE_MODE=observe
-VOLCENGINE_WEB_PROMPT_MODE=baseline
+VOLCENGINE_WEB_EVIDENCE_MODE=enhance
+VOLCENGINE_WEB_PROMPT_MODE=parallel
+VOLCENGINE_STREAM_INVESTIGATION_REPORT=1
+VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE=enforce
+VOLCENGINE_INVESTIGATION_MAX_MCP_CALLS=6
+VOLCENGINE_INVESTIGATION_SUMMARY_RESERVE_SECS=20
 ```
 
-按上述示例启动，日志应包含 `web_research provider=api observe_metadata=True evidence_mode=observe` 和后台任务 `web_research`。委派后核对 `call_finished` 的 `lane=background` 和 `provider=api`。普通查询仍显示 `lane=foreground` 和 `provider=mcp`。旧日志前缀 `voice_studio_mcp` 与预算事件名 `mcp_call_started` 对两种模式均保留。API 失败不会自动再发 MCP 请求。改回 `mcp` 后重启即可恢复原路径。
+填写 `BRAVE_API_KEY` 可启用后台网页调查，填写 `GITHUB_PERSONAL_ACCESS_TOKEN` 可启用仓库调查。两种调查均按每项任务最多 6 次远端调用、预留 20 秒总结的[预算](DESIGN.md#取证预算与收尾)执行。仅需前台时设为 `VOLCENGINE_BACKEND_AGENT=0`。
 
-如需试用增强输入，保留 `VOLCENGINE_BACKEND_AGENT=1`，将 `VOLCENGINE_WEB_EVIDENCE_MODE` 改为 `enhance` 后重启，检查启动日志中有 `evidence_mode=enhance`。两种数据源都能根据网址判断部分来源。要验证文章和页面日期，优先用 `api`，普通网页经过 MCP 后通常缺少这两个字段。调查结束后检查 `web_evidence_summary` 的 `enhanced_result_count`。值为 0 表示这批摘要没有可传入的特征。改回 `observe` 并重启即可恢复基线。
+第 7 至 9 组控制 GitHub 单提交调查在委派前遇到插话时的处理。模板将[请求跟踪](#委派前请求观察)和[独立语义仲裁](#仲裁观察配置)设为 `observe`，将[委派协调器](#委派协调观察配置)设为 `revise`。符合条件时，协调器可恢复漏派的调查、合并补充要求或改查同仓库的另一笔提交。仲裁模型留空会复用前台模型。只需记录建议时，将协调器改为 `observe`。
+
+### 切换后台网页搜索
+
+使用 `api` 时，后台独立于 Node.js。只用后台时可以通过安装脚本的 `--python-only`（Windows 为 `-PythonOnly`）准备 Python 依赖。若还要问天气或单次搜索，请保留 Brave MCP。
+
+按上述配置填写 Brave 密钥并启动，检查日志中的 `provider=api`、`evidence_mode=enhance` 和 `prompt_mode=parallel`。委派后核对 `call_finished` 的 `lane=background` 和 `provider=api`。普通查询仍显示 `lane=foreground` 和 `provider=mcp`。旧日志前缀 `voice_studio_mcp` 与预算事件名 `mcp_call_started` 对两种模式均保留。API 失败不会自动再发 MCP 请求。将 `VOLCENGINE_WEB_SEARCH_PROVIDER` 改为 `mcp` 后重启即可切换。
+
+两种数据源都能根据网址判断部分来源。要验证文章和页面日期，优先用 `api`，普通网页经过 MCP 后通常缺少这两个字段。调查结束后检查 `web_evidence_summary` 的 `enhanced_result_count`。值为 0 表示这批摘要没有可传入的特征。将 `VOLCENGINE_WEB_EVIDENCE_MODE` 改为 `observe` 并重启即可恢复基线。
 
 试用日历时，将 `VOLCENGINE_WEB_PROMPT_MODE` 设为 `dated` 后重启，确认日志有 `web_research prompt_mode=dated`。试问“请在后台调查上个月发布的开源语音识别模型，分别说明发布日期的依据。” 同时看委派条件、搜索词、时间筛选和汇报。改回 `baseline` 后重启即可恢复。提示词配置无效时记录告警，回退到 `baseline`。
 
@@ -82,7 +96,7 @@ BRAVE_USE_SYSTEM_CA=1
 
 ### 启动与冒烟测试
 
-也可以绕过启动脚本，手动运行以下 macOS 命令。体验调查时设置 `VOLCENGINE_BACKEND_AGENT=1`，准备 Brave Key（默认路径还需要 MCP 组件）或 GitHub 读取凭证，也可同时配置两者。
+也可以绕过启动脚本，手动运行以下 macOS 命令。体验调查时设置 `VOLCENGINE_BACKEND_AGENT=1`，准备 Brave Key（选择 `mcp` 时还需要 MCP 组件）或 GitHub 读取凭证，也可同时配置两者。
 
 ```sh
 mkdir -p log
@@ -210,7 +224,7 @@ rg 'web_evidence_summary|web_snippets_received|mcp_call_started|tool_reused' log
 
 | 环境变量 | 默认值 | 说明 |
 | --- | --- | --- |
-| `VOLCENGINE_INTENT_ARBITRATION_MODE` | `observe` | 只记录建议。`off` 关闭，未知值也关闭 |
+| `VOLCENGINE_INTENT_ARBITRATION_MODE` | `observe` | 生成建议，是否执行由协调器控制。`off` 关闭，未知值也关闭 |
 | `VOLCENGINE_INTENT_ARBITRATION_MODEL` | 留空 | 复用前台模型，使用同一方舟地址及密钥，独立上下文 |
 | `VOLCENGINE_INTENT_ARBITRATION_TIMEOUT_SECS` | 3 | 大于 0 且不超过 30 秒 |
 | `VOLCENGINE_INTENT_ARBITRATION_MAX_TOKENS` | 256 | 输出限制 32 至 1024，数字配置无效时关闭观察 |
@@ -221,16 +235,16 @@ rg 'web_evidence_summary|web_snippets_received|mcp_call_started|tool_reused' log
 
 自动补派需要请求跟踪和独立仲裁同时开启，并且已经注册 GitHub 调查。Brave 可以同时启用，当前网页调查不参与自动补派。判断是否补派复用同一次仲裁。补派成功会发生正常的后台模型调用和只读 MCP 查询。前台先受理时允许这次仲裁返回以核对差异。修改配置后重启服务。
 
-| 环境变量 | 默认值 | 说明 |
+| 环境变量 | 模板值 | 说明 |
 | --- | --- | --- |
-| `VOLCENGINE_DELEGATION_COORDINATOR_MODE` | `observe` | `observe` 仅记录建议，`resume` 只恢复未改变的 GitHub 单提交调查，`revise` 还支持委派前补充要求或改查另一笔，`off` 或未知值关闭协调，保留 B.2 |
+| `VOLCENGINE_DELEGATION_COORDINATOR_MODE` | `revise` | 缺省时使用 `observe`，仅记录建议。`resume` 只恢复未改变的 GitHub 单提交调查，`revise` 还支持委派前补充要求或改查另一笔。`off` 或未知值关闭协调，保留 B.2 |
 | `VOLCENGINE_COORDINATION_TIMEOUT_SECS` | 10 | 有限正数，非法值回退至 10 秒，窗口不超过原候选剩余有效期 |
 
 在 `delegation_coordinator` 中按同一会话、`origin_turn` 和 `turn` 对齐仲裁与前台。用 `intent_id` 关联连续插话，`revision` 是模拟修订号，`version` 是当前窗口观察到的实际受理版本。用 `action`、`reason`、`target_verified` 和 `conflict` 判断依据。取消时分别查看 `stop_tool` 和 `suppress_delivery`。这些字段仅表示建议。
 
 `elapsed_ms` 从新一轮提交并打开窗口起算。汇总中的 `opened` 是窗口数，`WAIT` 按等待原因变化计数。查看漏派时筛选 `action=RESUME reason=missing_delegation`，实际受理仍以调查管理器日志为准。见[协调决策表](HARNESS.md#委派协调观察)。
 
-如需体验自动恢复，在 `.env` 中设置 `VOLCENGINE_DELEGATION_COORDINATOR_MODE=resume` 并重启。默认观察模式可用于同一句话的对照。为方便按同一意图排查，依次查看以下事件。
+如需单独体验自动恢复，在 `.env` 中设置 `VOLCENGINE_DELEGATION_COORDINATOR_MODE=resume` 并重启。可切换到 `observe` 对照同一句话。为方便按同一意图排查，依次查看以下事件。
 
 1. `action=RESUME` 表示建议补派。若是 `KEEP / already_accepted`，前台已经受理，协调器无需启动任务。
 2. `event=resume outcome=accepted` 表示恢复成功。`revise` 模式下，`action=UPDATE` 仅为建议，`event=update outcome=accepted` 才表示合并要求后启动了一项调查。`action=REPLACE` 同样只表示建议，`event=replace outcome=accepted` 表示委派前已按改查目标启动。按同一 `intent_id` 查找 `investigation_benchmark` 的 `accepted` 事件，取得实际 `task_id` 和版本。补派直接进入管理器，前端不会多出一条模拟的 `delegate` 调用。

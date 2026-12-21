@@ -17,6 +17,8 @@ from pathlib import Path
 ROOT = Path(__file__).resolve().parents[2]
 ENTRY = ROOT / "examples" / "voice" / "volcengine-cascade.py"
 ENV_FILE = ROOT / ".env"
+ENV_EXAMPLE = ROOT / "env.example"
+STUDIO_END = "# --- Voice Studio 配置结束 ---"
 LOG = ROOT / "log" / "pipecat-volc-timing.log"
 HOST = "127.0.0.1"
 SETUP = "setup-windows.ps1" if os.name == "nt" else "setup-macos.sh"
@@ -107,22 +109,18 @@ def install_brave(env):
 
 
 def create_template():
-    """Create a minimal local configuration without copying or overwriting credentials."""
-    with ENV_FILE.open("x", encoding="utf-8") as template:
-        for key in REQUIRED:
-            template.write(f"{key}=\n")
-        template.write(
-            "\n# Optional voice proxy and MCP tools\n"
-            "VOLCENGINE_VOICE_PROXY=\nBRAVE_API_KEY=\nBRAVE_PROXY=\nBRAVE_USE_SYSTEM_CA=0\n"
-            "BRAVE_EXTRA_CA_CERTS=\nBRAVE_MCP_STARTUP_TIMEOUT_SECS=10\n"
-            "BRAVE_MCP_CALL_TIMEOUT_SECS=8\nGITHUB_PERSONAL_ACCESS_TOKEN=\n"
-            "# Enable web research with Brave, repository research with GitHub, or both.\n"
-            "# VOLCENGINE_BACKEND_AGENT=1\n"
-            "VOLCENGINE_WEB_SEARCH_PROVIDER=mcp\nVOLCENGINE_WEB_EVIDENCE_MODE=observe\n"
-            "VOLCENGINE_WEB_PROMPT_MODE=baseline\n"
-            "# VOLCENGINE_INVESTIGATION_CLOSEOUT_MODE=enforce\n"
-        )
-    print(f"已创建空白配置文件 {ENV_FILE}")
+    """Copy only Voice Studio's section, preserving comments and excluding unrelated examples."""
+    if not ENV_EXAMPLE.is_file():
+        sys.exit(f"请先恢复配置模板 {ENV_EXAMPLE}。")
+    source = ENV_EXAMPLE.read_text(encoding="utf-8-sig")
+    studio, marker, _ = source.partition(f"\n{STUDIO_END}\n")
+    if not marker or not studio.strip():
+        sys.exit(f"无法识别 {ENV_EXAMPLE} 中的 Voice Studio 配置，请检查结束标记 {STUDIO_END}。")
+    with open(
+        ENV_FILE, "x", encoding="utf-8", opener=lambda path, flags: os.open(path, flags, 0o600)
+    ) as template:
+        template.write(studio.rstrip("\n") + "\n")
+    print(f"已创建配置文件 {ENV_FILE}，请填写语音和方舟密钥，并确认示例音色可用。")
 
 
 def check_port(port):
