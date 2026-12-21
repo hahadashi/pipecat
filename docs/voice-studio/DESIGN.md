@@ -6,7 +6,7 @@
 
 ## 总体架构
 
-用浏览器打开[五层架构与业务场景执行路径](architecture.html)，可以对照查看各层职责和四类请求的去向。下图进一步展示实际管道中的上下文、结果回传和播放控制。
+用浏览器打开[五层架构与业务场景执行路径](architecture.html)。点选图一的模块可查看输入、职责和输出，[讲解提纲](architecture.html#guide)用三轮对话串起这些模块。五层按职责划分，同一个类可以承担多个职责。下图进一步展示实际管道中的上下文、结果回传和播放控制。
 
 ```mermaid
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
