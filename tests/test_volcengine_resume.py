@@ -19,6 +19,8 @@ from examples.voice.volcengine_github_research import coordination_choices, coor
 from examples.voice.volcengine_intent_arbitration import ArbitrationObserver, ArbitrationSettings
 from examples.voice.volcengine_investigation_harness import InvestigationConclusion
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     FunctionCallFromLLM,
     FunctionCallResultFrame,
     FunctionCallResultProperties,
@@ -29,6 +31,7 @@ from pipecat.frames.frames import (
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.processors.frame_processor import FrameDirection
 from tests.test_volcengine_targets import ROWS, A, B, Call
+from tests.volcengine_frames import end_reply, output_frame
 
 pytestmark = pytest.mark.asyncio
 SOURCE = {"owner": "org", "repo": "project"}
@@ -36,10 +39,10 @@ QUESTION = "帮我深入分析一下最近第二笔提交。"
 ASIDE = "对了，现在上海几点了？"
 
 
-def setup(monkeypatch, mode="resume"):
+def setup(monkeypatch, mode="resume", *, queue_speech=None):
     monkeypatch.setenv("VOLCENGINE_PENDING_INTENT_MODE", "observe")
     monkeypatch.setenv("VOLCENGINE_DELEGATION_COORDINATOR_MODE", mode)
-    call = Call()
+    call = Call(queue_speech=queue_speech)
     t = call.out.tracker
     t.observer = Mock()
     call.parent = object()
@@ -237,20 +240,32 @@ async def test_normal_acceptance_wins_in_either_order(monkeypatch, accepted_firs
 
 @pytest.mark.parametrize("stage", ["running", "queued", "started_running", "delivered"])
 async def test_protect_another_investigation_through_delivery(monkeypatch, stage):
-    call, c = setup(monkeypatch)
+    call, c = setup(monkeypatch, queue_speech=AsyncMock())
+    call.out.queue_frame = AsyncMock()
     done = asyncio.Event()
 
-    async def hold(*args, **kwargs):
-        await done.wait()
+    async def run(*args, emit, version, **kwargs):
+        if version == 1:
+            if stage != "running":
+                await emit(InvestigationConclusion("原结论", spoken_text="原结论。"))
+            if stage in ("running", "started_running"):
+                await done.wait()
 
-    if stage in ("running", "started_running"):
-        call.worker.run.side_effect = hold
+    call.worker.run.side_effect = run
     await call.say("先调查另外一个问题")
-    await call.delegate()
+    assert await call.delegate() == "delegated"
     prior = call.manager.registry.current
-    if stage in ("delivered", "started_running"):
-        prior.delivery.delivered_attempt = 1
     try:
+        await call.out.observe_llm_output(None, LLMFullResponseStartFrame())
+        await end_reply(call.out)
+        if stage in ("delivered", "started_running"):
+            report = call.out.queue_frame.await_args.args[0]
+            assert await call.out.accept_speech(report)
+            report.metadata["audio_playback"].mark_started()
+            assert prior.delivery.delivered
+        if stage == "queued":
+            assert prior.execution_done and not prior.delivery.delivered
+            call.out.queue_frame.assert_awaited_once()
         await interrupt(call)
         await lookup(call)
         await answer(call)
@@ -286,7 +301,8 @@ async def test_failure_to_schedule_does_not_mark_accepted_or_change_version(monk
 
 
 async def test_real_observer_after_foreground_and_held_speech(monkeypatch):
-    call, c = setup(monkeypatch)
+    queue_speech = AsyncMock()
+    call, c = setup(monkeypatch, queue_speech=queue_speech)
     observer = call.out.tracker.observer = ArbitrationObserver(
         call.frontend, AsyncMock(), "model", ArbitrationSettings(), c.session
     )
@@ -307,12 +323,11 @@ async def test_real_observer_after_foreground_and_held_speech(monkeypatch):
     observer.client.chat.completions.create.side_effect = classify
     call.worker.run.side_effect = finish
     call.out.queue_frame = AsyncMock()
-    call.out._queue_speech = AsyncMock()
     try:
         await interrupt(call)
         await lookup(call)
         await answer(call)
-        call.out._bot_speaking = True
+        await output_frame(call.out, BotStartedSpeakingFrame())
         gate.set()
         await asyncio.wait_for(observer.task, 1)
         await call.manager.registry.current.task
@@ -321,12 +336,14 @@ async def test_real_observer_after_foreground_and_held_speech(monkeypatch):
         call.out.queue_frame.assert_awaited_once()
         frame = call.out.queue_frame.await_args.args[0]
         await call.out._handle_llm_messages_append(frame)
-        call.out._queue_speech.assert_not_called()
+        queue_speech.assert_not_called()
         assert call.manager.registry.current.delivery.pending_result is frame
-        call.out._bot_speaking = call.out._waiting_for_reply = False
-        await call.out._queue_pending_result()
+        await end_reply(call.out)
+        call.out.queue_frame.assert_awaited_once()
+        await output_frame(call.out, BotStoppedSpeakingFrame())
+        assert call.out.queue_frame.await_count == 2
         await call.out._handle_llm_messages_append(call.out.queue_frame.await_args.args[0])
-        call.out._queue_speech.assert_awaited_once_with(frame)
+        queue_speech.assert_awaited_once_with(frame)
     finally:
         call.manager.invalidate("disconnected")
         await observer.close()

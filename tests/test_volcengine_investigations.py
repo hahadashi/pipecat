@@ -76,6 +76,7 @@ from pipecat.turns.user_turn_strategies import ExternalUserTurnStrategies
 from pipecat.utils.text.base_text_aggregator import TextType
 from pipecat.utils.time import time_now_iso8601
 from pipecat.workers.llm.backend_llm_worker import BackendIdle, BackendOutput, BackendToolCall
+from tests.volcengine_frames import output_frame
 
 
 class TestInvestigationEvidence(TestCase):
@@ -563,8 +564,12 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
         )
 
     async def output(self, frame):
-        with patch.object(LLMAssistantAggregator, "process_frame", new_callable=AsyncMock):
-            await self.aggregator.process_frame(frame, FrameDirection.DOWNSTREAM)
+        # These synthetic receipts have no matching tool call in the native aggregator.
+        if isinstance(frame, FunctionCallResultFrame):
+            with patch.object(LLMAssistantAggregator, "process_frame", new_callable=AsyncMock):
+                await self.aggregator.process_frame(frame, FrameDirection.DOWNSTREAM)
+        else:
+            await output_frame(self.aggregator, frame)
 
     async def test_reused_confirmation_releases_result_after_audio_and_receipt(self):
         for receipt_first in (True, False):
@@ -624,12 +629,11 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
         await self.aggregator.finish_user_input(turn, has_reply=True)
         await self.output(await self.llm_reply_end(tool_call=True))
         final_reply = await self.llm_reply_end()
-        self.aggregator._bot_speaking = True
+        await self.output(BotStartedSpeakingFrame())
         await self.output(final_reply)
         self.assertEqual(self.context.get_messages(), [])
         self.aggregator.queue_frame.assert_not_awaited()
 
-        self.aggregator._bot_speaking = False
         await self.output(BotStoppedSpeakingFrame())
         self.aggregator.queue_frame.assert_awaited_once_with(self.result)
         await self.aggregator._handle_llm_messages_append(self.result)
@@ -693,12 +697,11 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
         self.result.origin_turn = turn
         self.result.spoken_text = "这项改动清理了待发送音频。"
         await self.aggregator.finish_user_input(turn, has_reply=True)
-        self.aggregator._bot_speaking = True
+        await self.output(BotStartedSpeakingFrame())
         await self.aggregator._handle_llm_messages_append(self.result)
         await self.output(await self.llm_reply_end())
         self.queue_speech.assert_not_awaited()
 
-        self.aggregator._bot_speaking = False
         await self.output(BotStoppedSpeakingFrame())
         await self.aggregator._handle_llm_messages_append(self.result)
         self.queue_speech.assert_awaited_once_with(self.result)

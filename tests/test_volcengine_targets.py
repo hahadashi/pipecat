@@ -45,6 +45,7 @@ from pipecat.processors.aggregators.llm_response_universal import (
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection
+from tests.volcengine_frames import end_reply
 
 A = "6a8875a4870c973e24347d473ca52548df917d01"
 B = "78588c0ebb110eb5aec59cf784f92efd5b120154"
@@ -56,9 +57,9 @@ ROWS = [
 
 
 class Call:
-    def __init__(self):
+    def __init__(self, *, queue_speech=None):
         context = LLMContext()
-        self.out = InvestigationAggregator(context, InvestigationRegistry())
+        self.out = InvestigationAggregator(context, InvestigationRegistry(), queue_speech)
         self.user = InvestigationUserAggregator(context, LLMUserAggregatorParams(), self.out)
         self.worker = SimpleNamespace(definition=GITHUB_RESEARCH, run=AsyncMock())
         self.frontend = SimpleNamespace(
@@ -307,23 +308,26 @@ async def test_preserve_result_until_disambiguation_or_dismissal():
     from examples.voice.volcengine_investigations import InvestigationResultFrame
 
     call = Call()
+
+    async def foreground_reply():
+        await call.out.observe_llm_output(None, LLMFullResponseStartFrame())
+        await end_reply(call.out)
+
     assert await call.delegate() == "delegated"
     await call.introduce()
     await call.say("帮我分析那一笔")
-    call.out._waiting_for_reply = False
+    await foreground_reply()
     frame = InvestigationResultFrame(
         task_id=call.manager.registry.current.task_id, version=1, messages=[], origin_turn=0
     )
     await call.out._handle_llm_messages_append(frame)
     assert call.manager.registry.current.delivery.pending_result is frame
     await call.say("上海几点了")
-    call.out._waiting_for_reply = False
-    await call.out._queue_pending_result()
+    await foreground_reply()
     assert call.manager.registry.current.delivery.pending_result is frame
     await call.say("算了")
-    call.out._waiting_for_reply = False
     with patch.object(call.out, "queue_frame", AsyncMock()) as queue:
-        await call.out._queue_pending_result()
+        await foreground_reply()
         queue.assert_awaited_once_with(frame)
     assert call.manager.registry.current.version == 1
 

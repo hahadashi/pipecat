@@ -24,13 +24,14 @@ from examples.voice.volcengine_investigation_harness import (
     InvestigationToolCache,
 )
 from examples.voice.volcengine_investigation_registry import InvestigationRegistry
-from examples.voice.volcengine_investigations import InvestigationManager
+from examples.voice.volcengine_investigations import InvestigationAggregator, InvestigationManager
 from examples.voice.volcengine_task_definition import (
     TaskDefinition,
     delegation_tool,
     register_tasks,
 )
 from pipecat.adapters.llm.schemas.function_schema import FunctionSchema
+from pipecat.processors.aggregators.llm_context import LLMContext
 
 pytest.importorskip("mcp")
 from mcp.types import CallToolResult, EmbeddedResource, TextContent, TextResourceContents
@@ -91,12 +92,8 @@ async def test_invalid_replacement_does_not_cancel_or_reroute_live_task():
     frontend = SimpleNamespace(
         create_task=lambda coro, name: asyncio.create_task(coro), cancel_task=AsyncMock()
     )
-    aggregator = SimpleNamespace(
-        registry=InvestigationRegistry(),
-        current_turn=1,
-        discard_result=Mock(),
-        can_reuse_confirmation=lambda _: False,
-    )
+    aggregator = InvestigationAggregator(LLMContext(), InvestigationRegistry())
+    aggregator.discard_result = Mock(wraps=aggregator.discard_result)
     manager = InvestigationManager(frontend, aggregator, workers)
 
     async def call(**arguments):
@@ -150,6 +147,161 @@ def app(monkeypatch):
     monkeypatch.setenv("VOLCENGINE_BACKEND_AGENT", "1")
     with patch("dotenv.load_dotenv", return_value=False):
         return runpy.run_path(str(root / "volcengine-cascade.py"))
+
+
+@pytest.fixture
+def offline_bot(app, monkeypatch):
+    """Use the app's real pipeline assembly without creating any cloud clients."""
+    from pipecat.adapters.llm.schemas.tools_schema import ToolsSchema
+    from pipecat.processors.filters.identity_filter import IdentityFilter
+
+    for key in ("ARK_API_KEY", "VOLCENGINE_VOICE_API_KEY", "VOLCENGINE_TTS_SPEAKER"):
+        monkeypatch.setenv(key, "offline")
+    setup = app["run_bot"].__globals__
+    for name in ("VolcengineSTTService", "VolcengineTTSService", "InvestigationTTS", "RoutingLLM"):
+        monkeypatch.setitem(setup, name, Mock(return_value=IdentityFilter()))
+    monkeypatch.setitem(setup, "SileroVADAnalyzer", Mock(return_value=None))
+    transport = Mock()
+    transport.input.return_value = IdentityFilter()
+    transport.output.return_value = IdentityFilter()
+    tools = [tool("get_current_time")]
+
+    def call(investigate, *, enabled=True):
+        tasks = register_tasks([CLOCK], {"clock": tools}, enabled=enabled)
+        monkeypatch.setitem(
+            setup,
+            "InvestigationHarness",
+            Mock(return_value=SimpleNamespace(run=investigate, definition=CLOCK)),
+        )
+        return app["run_bot"](
+            transport,
+            SimpleNamespace(pipeline_idle_timeout_secs=0.15, handle_sigint=False),
+            ToolsSchema(standard_tools=tools),
+            tasks=tasks,
+        )
+
+    return setup, transport, call
+
+
+@pytest.mark.asyncio
+async def test_native_idle_shutdown_drains_before_runner_exits(offline_bot, monkeypatch):
+    """The real runner checks for dangling tasks before returning to run_bot."""
+    setup, _, call = offline_bot
+    frontend = setup["RoutingLLM"].return_value
+    runner = setup["WorkerRunner"](handle_sigint=False)
+    run = runner.run
+    events = []
+
+    async def investigate(*args, **kwargs):
+        events.append("started")
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            events.append("stopped")
+
+    async def run_with_investigation():
+        await run()
+        events.append("runner_finished")
+
+    async def on_started(worker, _frame):
+        await frontend.investigation.delegate(
+            SimpleNamespace(
+                arguments={"operation": "start", "request": "test"},
+                result_callback=AsyncMock(),
+                tool_call_id="test",
+                pipeline_worker=worker,
+            )
+        )
+
+    worker_type = setup["PipelineWorker"]
+
+    def make_worker(*args, **kwargs):
+        worker = worker_type(*args, **kwargs)
+        worker.add_event_handler("on_pipeline_started", on_started)
+        return worker
+
+    monkeypatch.setitem(setup, "PipelineWorker", make_worker)
+    monkeypatch.setattr(runner, "run", run_with_investigation)
+    monkeypatch.setitem(setup, "WorkerRunner", Mock(return_value=runner))
+    await asyncio.wait_for(call(investigate), 5)
+    assert events == ["started", "stopped", "runner_finished"]
+    assert frontend.investigation.registry.closed
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("exit_path", ["disconnect", "error", "disabled"])
+async def test_run_bot_closes_investigations_without_finish_event(
+    offline_bot, monkeypatch, exit_path
+):
+    """A missing pipeline finish event still needs the runner's final cleanup."""
+    setup, transport, call = offline_bot
+    started = asyncio.Event()
+    stopped = asyncio.Event()
+    handlers = {}
+    transport.event_handler.side_effect = lambda event: lambda fn: handlers.setdefault(event, fn)
+    runner = Mock(add_workers=AsyncMock(), cancel=AsyncMock())
+    frontend = Mock(investigation=None)
+    frontend.create_task.side_effect = lambda coro, name: asyncio.create_task(coro, name=name)
+
+    async def cancel(task):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    frontend.cancel_task = AsyncMock(side_effect=cancel)
+
+    async def investigate(*args, **kwargs):
+        started.set()
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await asyncio.sleep(0)
+            stopped.set()
+
+    async def run():
+        manager = frontend.investigation
+        if exit_path == "disabled":
+            assert manager is None
+            return
+        registry = manager.registry
+        registry.register(registry.prepare("clock_test", "history"))
+        registry.invalidate(registry.current.ref, "cancel")
+        callback = AsyncMock()
+        await manager.delegate(
+            SimpleNamespace(
+                arguments={"operation": "start", "request": "investigate"},
+                result_callback=callback,
+                tool_call_id="request",
+                pipeline_worker=None,
+            )
+        )
+        assert callback.await_args.args[0] == {"status": "delegated", "version": 2}
+        await asyncio.wait_for(started.wait(), 1)
+        if exit_path == "disconnect":
+            await handlers["on_client_disconnected"](transport, None)
+            assert registry.closed
+        if exit_path == "error":
+            raise RuntimeError("runner failed")
+
+    runner.run = run
+    for name in ("VoiceTimingObserver", "PipelineWorker", "Pipeline"):
+        monkeypatch.setitem(setup, name, Mock())
+    monkeypatch.setitem(setup, "RoutingLLM", Mock(return_value=frontend))
+    monkeypatch.setitem(setup, "WorkerRunner", Mock(return_value=runner))
+    if exit_path == "error":
+        with pytest.raises(RuntimeError, match="runner failed"):
+            await call(investigate)
+    else:
+        await call(investigate, enabled=exit_path != "disabled")
+    if exit_path == "disabled":
+        setup["InvestigationTTS"].assert_not_called()
+        setup["VolcengineTTSService"].assert_called_once()
+        return
+    registry = frontend.investigation.registry
+    assert registry.closed and not registry.history and not registry.active_tasks()
+    assert stopped.is_set()
+    frontend.cancel_task.assert_awaited_once()
+    assert runner.cancel.await_count == (1 if exit_path == "disconnect" else 0)
 
 
 @pytest.mark.asyncio
@@ -333,7 +485,6 @@ def test_clarification_keeps_tool_schema_and_disables_execution(app):
 @pytest.mark.parametrize("interrupt", [False, True])
 async def test_routing_inference_binds_native_parallel_delegate(app, interrupt):
     from pipecat.frames.frames import FunctionCallFromLLM, FunctionCallResultFrame
-    from pipecat.processors.aggregators.llm_context import LLMContext
     from tests.frame_processor_helpers import frame_processor_setup
 
     llm = app["RoutingLLM"](api_key="offline")
@@ -343,9 +494,8 @@ async def test_routing_inference_binds_native_parallel_delegate(app, interrupt):
     llm.broadcast_frame = AsyncMock()
     llm._call_event_handler = AsyncMock()
     llm.create_task = asyncio.create_task
-    aggregator = SimpleNamespace(
-        registry=InvestigationRegistry(), current_turn=1, transcript_turn=1
-    )
+    aggregator = InvestigationAggregator(LLMContext(), InvestigationRegistry())
+    aggregator.transcript_turn = aggregator.start_user_input()
     manager = InvestigationManager(
         llm, aggregator, {"github_research": SimpleNamespace(definition=GITHUB_RESEARCH)}
     )
@@ -370,7 +520,7 @@ async def test_routing_inference_binds_native_parallel_delegate(app, interrupt):
     with patch.object(app["OpenAILLMService"], "_process_context", side_effect=infer):
         await llm._process_context(LLMContext())
     if interrupt:
-        aggregator.current_turn += 1
+        aggregator.start_user_input()
     assert tasks
     await asyncio.gather(*tasks)
     if interrupt:

@@ -67,6 +67,16 @@ class DeliveryState:
             and not self.retry_requested
         )
 
+    @property
+    def can_release(self) -> bool:
+        """Require a fresh turn after silence and the matching final text after deferral."""
+        return (
+            not self.delivered
+            and not self.paused
+            and self.playback_state != "unplayed"
+            and self.awaiting_final is None
+        )
+
 
 @dataclass(slots=True)
 class Investigation:
@@ -91,6 +101,11 @@ class Investigation:
     @property
     def version(self) -> int:
         return self.ref.version
+
+    @property
+    def execution_done(self) -> bool:
+        """Only the supervised task can confirm that execution and cleanup are complete."""
+        return self.task is not None and self.task.done()
 
     @property
     def failed_without_report(self) -> bool:
@@ -231,7 +246,7 @@ class InvestigationRegistry:
                 created_at=entry.created_at,
                 retired_at=datetime.now(UTC),
                 reason=reason,
-                execution_done=entry.task is not None and entry.task.done(),
+                execution_done=entry.execution_done,
                 report_state="failed" if entry.failed_without_report else entry.report_state,
                 result=entry.result,
                 delivered_attempt=entry.delivery.delivered_attempt,

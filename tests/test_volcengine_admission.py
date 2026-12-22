@@ -7,11 +7,13 @@
 """Exercise the single-investigation gate across worker and audio boundaries."""
 
 import asyncio
+import io
 from collections import deque
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, patch
 
 import pytest
+from loguru import logger
 
 from examples.voice.volcengine_github_research import GITHUB_RESEARCH
 from examples.voice.volcengine_investigation_harness import (
@@ -22,13 +24,14 @@ from examples.voice.volcengine_investigation_registry import InvestigationRegist
 from examples.voice.volcengine_investigations import InvestigationAggregator, InvestigationManager
 from examples.voice.volcengine_web_research import BRAVE_RESEARCH
 from pipecat.frames.frames import (
-    LLMFullResponseEndFrame,
+    BotStoppedSpeakingFrame,
     LLMFullResponseStartFrame,
     TTSStoppedFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
-from pipecat.processors.frame_processor import FrameDirection
+from scripts.volcengine_replay.checks import parse_line
+from tests.volcengine_frames import end_reply, output_frame
 
 pytestmark = pytest.mark.asyncio
 GITHUB = GITHUB_RESEARCH.name
@@ -73,18 +76,13 @@ class Session:
         await self.out.finish_user_input(turn, has_reply=True)
 
     async def finish_reply(self):
-        end = LLMFullResponseEndFrame()
         await self.out.observe_llm_output(None, LLMFullResponseStartFrame())
-        await self.out.observe_llm_output(None, end)
-        with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
-            await self.out.process_frame(end, FrameDirection.DOWNSTREAM)
-        await self.out._queue_pending_result()
+        await end_reply(self.out)
 
-    async def no_audio(self, report):
+    async def stop_audio(self, report):
         stop = TTSStoppedFrame()
         stop.metadata.update(report.metadata)
-        with patch.object(LLMAssistantAggregator, "process_frame", AsyncMock()):
-            await self.out.process_frame(stop, FrameDirection.DOWNSTREAM)
+        await output_frame(self.out, stop)
 
 
 @pytest.mark.parametrize("first", [GITHUB, WEB])
@@ -132,7 +130,7 @@ async def test_second_request_at_audio_boundaries(first, second, stage, operatio
             if stage.startswith("started"):
                 frame.metadata["audio_playback"].mark_started()
             if stage == "no_audio":
-                await session.no_audio(frame)
+                await session.stop_audio(frame)
         await session.interrupt()
         if stage == "held":
             await out._handle_llm_messages_append(frame)
@@ -197,6 +195,125 @@ async def test_second_request_at_audio_boundaries(first, second, stage, operatio
 
 async def emit_report(*args, emit, **kwargs):
     await emit(InvestigationConclusion(result="原调查", spoken_text="原调查。"))
+
+
+async def test_late_playback_after_repeated_replacements_is_isolated_per_call():
+    """An old first frame or stop cannot claim or free another call's output."""
+    session, other = Session(emit_report), Session(emit_report)
+    registry = session.manager.registry
+    assert await other.submit(WEB) == "delegated"
+    independent = other.manager.registry.current
+    await independent.task
+    other_frame = other.out.queue_frame.await_args.args[0]
+    assert await other.out.accept_speech(other_frame)
+    frames = []
+    for version in range(1, 13):
+        task_type = GITHUB if version % 2 else WEB
+        operation = "start" if version == 1 else "replace"
+        assert await session.submit(task_type, operation) == "delegated"
+        (active,) = registry.active_tasks()
+        assert active.version == version
+        await active.task
+        frame = session.out.queue_frame.await_args.args[0]
+        assert await session.out.accept_speech(frame)
+        frames.append(frame)
+
+    assert [item.ref.version for item in registry.history] == list(range(2, 12))
+    assert independent.version == frames[0].version == 1
+    for stale in frames[:-1]:
+        stale.metadata["audio_playback"].mark_started()
+        await session.stop_audio(stale)
+        assert not await session.out.accept_speech(stale)
+    await other.stop_audio(frames[0])
+    assert not active.delivery.delivered and not independent.delivery.delivered
+    frames[-1].metadata["audio_playback"].mark_started()
+    assert active.delivery.delivered_attempt == 12
+    await session.manager.close()
+    assert not registry.active_tasks() and not registry.history
+    assert await session.submit(GITHUB) == "stale_request"
+    assert session.run.await_count == 12
+    other_frame.metadata["audio_playback"].mark_started()
+    assert independent.delivery.delivered_attempt == 1
+    await other.stop_audio(other_frame)
+    assert independent.delivery.playback_state == "ended"
+    await other.manager.close()
+
+
+async def test_close_waits_for_retired_workers_without_blocking_replacement():
+    """Drain previously retired workers even if they finish after the last disconnect."""
+    started = asyncio.Queue()
+    gate = asyncio.Event()
+    stopped = []
+
+    async def run(*args, version, emit, **kwargs):
+        started.put_nowait(version)
+        try:
+            await asyncio.Event().wait()
+        finally:
+            await gate.wait()
+            await emit_report(emit=emit)
+            stopped.append(version)
+
+    async def cancel(task):
+        task.cancel()
+        await asyncio.gather(task, return_exceptions=True)
+
+    session = Session(run)
+    session.front.cancel_task.side_effect = cancel
+    manager = session.manager
+    try:
+        for version, task_type in enumerate((WEB, GITHUB, WEB), 1):
+            operation = "start" if version == 1 else "replace"
+            assert await asyncio.wait_for(session.submit(task_type, operation), 1) == "delegated"
+            assert await asyncio.wait_for(started.get(), 1) == version
+        assert manager.invalidate("disconnected") == 3
+        assert manager.registry.closed and not manager.registry.history
+        closing = asyncio.create_task(manager.close())
+        await asyncio.sleep(0)
+        assert not closing.done()
+    finally:
+        gate.set()
+        await asyncio.wait_for(manager.close(), 1)
+    await closing
+    assert sorted(stopped) == [1, 2, 3]
+    assert session.front.cancel_task.await_count == 3
+    session.out.queue_frame.assert_not_awaited()
+
+
+async def test_replay_reads_actual_deferred_retry_and_delivery_events():
+    """Verify the offline replay parser against the production benchmark emitter."""
+    session = Session(emit_report)
+    output = io.StringIO()
+    sink = logger.add(
+        output, format="{time:YYYY-MM-DD HH:mm:ss.SSS} | {level} | {name} - {message}"
+    )
+    try:
+        assert await session.submit(GITHUB) == "delegated"
+        entry = session.manager.registry.current
+        await entry.task
+        assert await session.out.accept_speech(session.out.queue_frame.await_args.args[0])
+        await session.interrupt()
+        await session.finish_reply()
+        retry = session.out.queue_frame.await_args.args[0]
+        assert await session.out.accept_speech(retry)
+        retry.metadata["audio_playback"].mark_started()
+        await session.stop_audio(retry)
+        await session.manager.close()
+    finally:
+        logger.remove(sink)
+    events = [event for line in output.getvalue().splitlines() if (event := parse_line(line))]
+    assert [(event.kind, event.attempt) for event in events] == [
+        ("accepted", 0),
+        ("released", 1),
+        ("deferred", 1),
+        ("released", 2),
+        ("delivered", 2),
+        ("playout_ended", 2),
+        ("invalidated", 0),
+    ]
+    assert all(event.task == entry.task_id for event in events[:-1])
+    assert events[0].version == events[-1].version == entry.version
+    assert events[-1].value == "disconnected"
 
 
 @pytest.mark.skipif(not hasattr(asyncio, "eager_task_factory"), reason="Requires Python 3.12")
@@ -346,12 +463,11 @@ async def test_repeated_empty_audio_holds_until_explicit_action(operation):
         report = out.queue_frame.await_args.args[0]
         out.queue_frame.reset_mock()
         assert await out.accept_speech(report)
-        await session.no_audio(report)
-        await session.no_audio(report)  # duplicate stop for the same attempt
+        await session.stop_audio(report)
+        await session.stop_audio(report)  # duplicate stop for the same attempt
         assert first.delivery.no_audio_attempts == index + 1
         assert first.delivery.playback_state == "unplayed"
-        assert out._attempt is None
-        await out._queue_pending_result()
+        await output_frame(out, BotStoppedSpeakingFrame())
         out.queue_frame.assert_not_called()
         report.metadata["audio_playback"].mark_started()
         assert not first.delivery.delivered
@@ -386,7 +502,7 @@ async def test_repeated_empty_audio_holds_until_explicit_action(operation):
         assert retry.version == 1 and retry.spoken_text == "原调查。"
         assert await out.accept_speech(retry)
         if operation == "retry_silent":
-            await session.no_audio(retry)
+            await session.stop_audio(retry)
             assert first.delivery.no_audio_attempts == 3
             await session.interrupt()
             await session.finish_reply()

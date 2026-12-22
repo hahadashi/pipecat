@@ -157,6 +157,30 @@ class InvestigationAggregator(LLMAssistantAggregator):
         """Identify the user turn that requested the investigation."""
         return self._turn
 
+    def can_resume_turn(self, turn: int) -> bool:
+        """Only recover after the matching input has closed with a transcript."""
+        return self._turn == self.transcript_turn == turn and not self._input_open
+
+    @contextmanager
+    def track_inference(self, origin: tuple | None):
+        """Bind parallel tools to their request and observe only completed responses."""
+        if origin and self.tracker:
+            self._tracked_reply_turn = self.tracker.inference(origin[0])
+        token = self.inference_origin.set(origin)
+        try:
+            yield
+            # The foreground chain can settle before downstream speech drains.
+            if origin and self.tracker and self.tracker.coordinator:
+                self.tracker.coordinator.reply(
+                    origin[0],
+                    spoken=self._reply_has_spoken_text,
+                    has_tools=self._reply_has_tools,
+                    clarified=self._reply_has_spoken_text
+                    and any(target.ask_now for target in self.targets.values()),
+                )
+        finally:
+            self.inference_origin.reset(token)
+
     def start_user_input(self) -> int:
         """Close delivery as soon as the user starts, before the transcript arrives."""
         self._turn += 1
@@ -362,9 +386,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if (
             frame is not None
             and frame.ref == entry.ref
-            and not state.delivered
-            and not state.paused
-            and state.playback_state != "unplayed"
+            and state.can_release
             and self._can_deliver_result(frame)
         ):
             state.pending_result = None
@@ -379,10 +401,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
             return None
         state = entry.delivery
         if (
-            state.delivered
-            or state.paused
-            or state.playback_state == "unplayed"
-            or state.awaiting_final is not None
+            not state.can_release
             or "audio_playback" in frame.metadata
             or (self._attempt and self._attempt.ref == entry.ref)
         ):
@@ -853,20 +872,16 @@ class InvestigationManager:
                 self.targets[name] = definition.create_target_context()
         aggregator.targets = self.targets
         self._generation = 0
-        self._tracker = None
-        if isinstance(aggregator, InvestigationAggregator):
-            self._origin = aggregator.inference_origin
-            self._tracker = aggregator.tracker = RequestTracker.for_harnesses(harnesses)
-        else:
-            self._origin = ContextVar("investigation_origin", default=None)
+        aggregator.tracker = RequestTracker.for_harnesses(harnesses)
         self.registry = aggregator.registry
+        self._stopping: set[asyncio.Task] = set()
 
     def _admission_blocker(self) -> str | None:
         """Reserve the single slot until both execution and first-frame delivery are done."""
         current = self.registry.current
         if current is None:
             return None
-        if current.task is None or not current.task.done():
+        if not current.execution_done:
             return "investigation_in_progress"
         if current.failed_without_report:
             return None
@@ -887,7 +902,6 @@ class InvestigationManager:
             tuple((name, target.snapshot()) for name, target in self.targets.items()),
         )
 
-    @contextmanager
     def inference_scope(self):
         """Pipecat's parallel tool tasks inherit the originating inference context."""
         # A queued inference may first run after a newer speech-start event,
@@ -895,26 +909,10 @@ class InvestigationManager:
         origin = None
         if self._aggregator.transcript_turn == self._aggregator.current_turn:
             origin = self._request_state()
-            if self._tracker:
-                self._aggregator._tracked_reply_turn = self._tracker.inference(origin[0])
-        token = self._origin.set(origin)
-        try:
-            yield
-            # Observe a completed generation before downstream speech drains.
-            # Cancelled or failed inference cannot settle the foreground chain.
-            if origin and self._tracker and self._tracker.coordinator:
-                self._tracker.coordinator.reply(
-                    origin[0],
-                    spoken=self._aggregator._reply_has_spoken_text,
-                    has_tools=self._aggregator._reply_has_tools,
-                    clarified=any(target.ask_now for target in self.targets.values())
-                    and self._aggregator._reply_has_spoken_text,
-                )
-        finally:
-            self._origin.reset(token)
+        return self._aggregator.track_inference(origin)
 
     async def _delegate_from_inference(self, params: FunctionCallParams):
-        origin = self._origin.get()
+        origin = self._aggregator.inference_origin.get()
         # Compare before any mutation, including cancellation. Validation and
         # acceptance run without yielding, so a matching snapshot is still live.
         if origin is None or origin != self._request_state():
@@ -937,13 +935,11 @@ class InvestigationManager:
             return "当前没有后台调查。" + hint
         if active.failed_without_report:
             return "上次后台调查异常结束，没有可汇报的结果。可以受理新调查。" + hint
-        finished = active.task is not None and active.task.done()
+        finished = active.execution_done
         state = "已结束执行" if finished else "正在执行"
-        playback = "执行结束不代表已经播报。"
-        if isinstance(self._aggregator, InvestigationAggregator):
-            if not finished and active.delivery.has_pending_conclusion:
-                state = "结论已就绪，后台仍在收尾"
-            playback = self._aggregator.playback_hint(active.ref)
+        if not finished and active.delivery.has_pending_conclusion:
+            state = "结论已就绪，后台仍在收尾"
+        playback = self._aggregator.playback_hint(active.ref)
         return (
             f"最近受理的 {active.task_type} 调查（版本 {active.version}）{state}。"
             + playback
@@ -952,6 +948,8 @@ class InvestigationManager:
 
     def invalidate(self, reason: str) -> int | None:
         """Retire the active task, or forget the entire session on disconnect."""
+        if self.registry.closed:
+            return None
         if reason == "disconnected":
             entries = self.registry.close()
         else:
@@ -964,9 +962,15 @@ class InvestigationManager:
             self._stop(entry, reason)
         return entries[0].version if entries else None
 
+    async def close(self) -> None:
+        """Revoke the call and drain cancellations from both retirement and disconnect."""
+        self.invalidate("disconnected")
+        if self._stopping:
+            await asyncio.gather(*self._stopping)
+
     def _reset_request_state(self, reason: str):
-        if self._tracker and reason in ("cancel", "disconnected"):
-            self._tracker.reset(reason)
+        if self._aggregator.tracker and reason in ("cancel", "disconnected"):
+            self._aggregator.tracker.reset(reason)
         self._generation += 1
         for target in self.targets.values():
             target.clear_pending()
@@ -980,10 +984,13 @@ class InvestigationManager:
         )
         investigation_harness.log_benchmark_event(previous.task_id, "invalidated", reason=reason)
         self._aggregator.discard_result(previous)
-        if previous.task is not None and not previous.task.done():
-            self._frontend.create_task(
+        if previous.task is not None and not previous.execution_done:
+            # Keep normal turn processing non-blocking. Only call teardown waits for cleanup.
+            stopping = self._frontend.create_task(
                 self._frontend.cancel_task(previous.task), f"stop-investigation-{previous.version}"
             )
+            self._stopping.add(stopping)
+            stopping.add_done_callback(self._stopping.discard)
 
     async def delegate(self, params: FunctionCallParams):
         """Apply the requested operation before acknowledging it to the LLM."""
@@ -1051,8 +1058,8 @@ class InvestigationManager:
         if target:
             request, refusal = target.validate(params.arguments)
             if refusal:
-                if self._tracker and target.ask_now:
-                    self._tracker.clarify()
+                if self._aggregator.tracker and target.ask_now:
+                    self._aggregator.tracker.clarify()
                 logger.info("investigation event=target_rejected reason={}", refusal["reason"])
                 await params.result_callback(refusal)
                 return
@@ -1076,7 +1083,7 @@ class InvestigationManager:
 
     def resume(self, parent: PipelineWorker, window: DecisionWindow, candidate: Candidate) -> str:
         """Recheck eligibility and admit at most one missed request without a synthetic tool call."""
-        tracker = self._tracker
+        tracker = self._aggregator.tracker
         intent = window.intent
         if not tracker or not tracker.coordinator:
             return "disabled"
@@ -1093,9 +1100,7 @@ class InvestigationManager:
             or intent.resumed_version is not None
             or intent.proposed
             or monotonic() >= window.deadline
-            or self._aggregator.current_turn != window.turn
-            or self._aggregator.transcript_turn != window.turn
-            or self._aggregator._input_open
+            or not self._aggregator.can_resume_turn(window.turn)
         ):
             return "stale"
         if self._admission_blocker():
@@ -1173,12 +1178,12 @@ class InvestigationManager:
         self._reset_request_state(operation)
         if previous:
             self._stop(previous, operation)
-        if self._tracker:
-            if not recovery and self._tracker.coordinator:
-                self._tracker.coordinator.accepted(
+        if tracker := self._aggregator.tracker:
+            if not recovery and tracker.coordinator:
+                tracker.coordinator.accepted(
                     investigation.origin_turn, task_type, request, ids, investigation.version
                 )
-            self._tracker.reset("resumed" if recovery else "accepted")
+            tracker.reset("resumed" if recovery else "accepted")
         investigation_harness.log_benchmark_event(
             investigation.task_id,
             "accepted",

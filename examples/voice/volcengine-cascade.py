@@ -487,6 +487,13 @@ async def run_bot(
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
 
+    if investigation is not None:
+
+        @worker.event_handler("on_pipeline_finished")
+        async def on_pipeline_finished(_worker, _frame):
+            # Idle shutdown also needs to drain workers before the runner checks for leaks.
+            await investigation.close()
+
     await runner.add_workers(worker)
 
     @transport.event_handler("on_client_connected")
@@ -502,20 +509,24 @@ async def run_bot(
         await runner.cancel()
 
     observer = None
-    if investigation and assistant_aggregator.tracker:
-        tracker = assistant_aggregator.tracker
-        observer = ArbitrationObserver.from_env(
-            llm, tracker.session, os.environ["ARK_API_KEY"], ARK_URL, ARK_MODEL
-        )
-        tracker.attach_observer(
-            observer, lambda window, target: investigation.resume(worker, window, target)
-        )
     try:
+        if investigation and assistant_aggregator.tracker:
+            tracker = assistant_aggregator.tracker
+            observer = ArbitrationObserver.from_env(
+                llm, tracker.session, os.environ["ARK_API_KEY"], ARK_URL, ARK_MODEL
+            )
+            tracker.attach_observer(
+                observer, lambda window, target: investigation.resume(worker, window, target)
+            )
         await runner.run()
     finally:
-        if observer:
-            tracker.reset("disconnected")
-            await observer.close()
+        # A runner error can bypass both the disconnect and pipeline finish events.
+        try:
+            if investigation is not None:
+                await investigation.close()
+        finally:
+            if observer:
+                await observer.close()
 
 
 def managed_mcp_tool(tool: FunctionSchema) -> FunctionSchema:

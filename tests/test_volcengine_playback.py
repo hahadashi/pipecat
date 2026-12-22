@@ -27,24 +27,28 @@ from examples.voice.volcengine_investigations import (
     InvestigationTTS,
 )
 from pipecat.frames.frames import (
+    BotStartedSpeakingFrame,
+    BotStoppedSpeakingFrame,
     LLMContextFrame,
-    LLMFullResponseEndFrame,
     LLMFullResponseStartFrame,
     LLMTextFrame,
     TTSAudioRawFrame,
     TTSStoppedFrame,
+    UserStartedSpeakingFrame,
+    UserStoppedSpeakingFrame,
 )
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import LLMAssistantAggregator
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.volcengine.tts import VolcengineTTSService
+from tests.volcengine_frames import end_reply, output_frame
 
 
-def make_delivery(*, using_track=True):
+def make_delivery(*, using_track=True, queue_speech=None):
     registry = InvestigationRegistry()
     registry.register(Investigation(InvestigationRef("one", 1), "github", "test"))
     delivery = InvestigationAggregator(
-        LLMContext(), registry, AsyncMock(), track_confirms_playback=using_track
+        LLMContext(), registry, queue_speech or AsyncMock(), track_confirms_playback=using_track
     )
     delivery.queue_frame = AsyncMock()
     return delivery
@@ -69,15 +73,11 @@ async def interrupt_with_poem(delivery):
     delivery.queue_frame.assert_not_awaited()
     await delivery.observe_llm_output(None, LLMFullResponseStartFrame())
     await delivery.observe_llm_output(None, LLMTextFrame("空山不见人，但闻人语响。"))
-    end = LLMFullResponseEndFrame()
-    await delivery.observe_llm_output(None, end)
-    delivery._bot_speaking = True
-    with patch.object(LLMAssistantAggregator, "process_frame", new_callable=AsyncMock):
-        await delivery.process_frame(end, FrameDirection.DOWNSTREAM)
+    await output_frame(delivery, BotStartedSpeakingFrame())
+    await end_reply(delivery)
     delivery.queue_frame.assert_not_awaited()
-    delivery._bot_speaking = False
-    await delivery._queue_pending_result()
-    await delivery._queue_pending_result()
+    await output_frame(delivery, BotStoppedSpeakingFrame())
+    await output_frame(delivery, BotStoppedSpeakingFrame())
     delivery.queue_frame.assert_awaited_once()
     return delivery.queue_frame.await_args.args[0]
 
@@ -105,7 +105,8 @@ async def test_stream_acceptance_is_not_playout():
 @pytest.mark.asyncio
 @pytest.mark.parametrize("finish", ["before_interrupt", "during_poem", "after_poem"])
 async def test_stream_retains_only_reviewed_final_text(finish):
-    delivery = make_delivery()
+    queue_speech = AsyncMock()
+    delivery = make_delivery(queue_speech=queue_speech)
     report = conclusion()
     report.speech = InvestigationSpeech(deque(["首句。"]))
     assert await delivery.accept_speech(report)
@@ -123,20 +124,20 @@ async def test_stream_retains_only_reviewed_final_text(finish):
         await finish_report()
     await delivery.finish_user_input(turn, has_reply=True)
     delivery.queue_frame.assert_not_awaited()
-    delivery._waiting_for_reply = False
-    await delivery._queue_pending_result()
+    await delivery.observe_llm_output(None, LLMFullResponseStartFrame())
+    await end_reply(delivery)
     if finish == "after_poem":
         delivery.queue_frame.assert_not_awaited()
         await finish_report()
     await delivery.update_speech(report)
-    await delivery._queue_pending_result()
+    await output_frame(delivery, BotStoppedSpeakingFrame())
     delivery.queue_frame.assert_awaited_once()
     retry = delivery.queue_frame.await_args.args[0]
     assert retry.speech is None and retry.spoken_text == report.speech.final_text
     assert retry.version == report.version and retry.task_id == report.task_id
     assert not retry.interruptible
     await delivery._handle_llm_messages_append(retry)
-    assert delivery._queue_speech.await_args.args[0] is retry
+    assert queue_speech.await_args.args[0] is retry
     assert await delivery.accept_speech(retry)
     assert not await delivery.accept_speech(retry)
     report.metadata["audio_playback"].mark_started()
@@ -212,7 +213,8 @@ async def test_invalidation_rejects_late_audio_and_results(stage, reason):
 
 @pytest.mark.asyncio
 async def test_foreground_restatement_rolls_back_only_unheard_instruction():
-    delivery = make_delivery()
+    queue_speech = AsyncMock()
+    delivery = make_delivery(queue_speech=queue_speech)
     report = conclusion()
     report.origin_turn = -1
     history = [dict(report.messages[0]), {"role": "user", "content": "之前的问题"}]
@@ -228,7 +230,7 @@ async def test_foreground_restatement_rolls_back_only_unheard_instruction():
     assert delivery._context.get_messages() == history
     assert retry.spoken_text == report.spoken_text
     await delivery._handle_llm_messages_append(retry)
-    delivery._queue_speech.assert_awaited_once_with(retry)
+    queue_speech.assert_awaited_once_with(retry)
 
 
 @pytest.mark.asyncio
@@ -321,11 +323,10 @@ async def test_empty_turn_must_reach_both_aggregators_before_retry():
     delivery = make_delivery()
     assert await delivery.accept_speech(conclusion())
     turn = delivery.start_user_input()
-    delivery._user_speaking = True
+    await output_frame(delivery, UserStartedSpeakingFrame())
     await delivery.finish_user_input(turn, has_reply=False)
     delivery.queue_frame.assert_not_awaited()
-    delivery._user_speaking = False
-    await delivery._queue_pending_result()
+    await output_frame(delivery, UserStoppedSpeakingFrame())
     delivery.queue_frame.assert_awaited_once()
 
 
@@ -343,15 +344,11 @@ async def test_empty_tts_does_not_spin_or_count_as_playback():
     assert (await interrupt_with_poem(delivery)).spoken_text == report.spoken_text
 
 
-async def output_frame(delivery, frame):
-    with patch.object(LLMAssistantAggregator, "process_frame", new_callable=AsyncMock):
-        await delivery.process_frame(frame, FrameDirection.DOWNSTREAM)
-
-
 @pytest.mark.asyncio
 @pytest.mark.parametrize("boundary", ["aggregator", "tts"])
 async def test_one_channel_even_when_a_second_record_is_injected(boundary):
-    delivery = make_delivery()
+    queue_speech = AsyncMock()
+    delivery = make_delivery(queue_speech=queue_speech)
     registry = delivery.registry
     first = registry.current
     # Inject directly to exercise the channel independently of single-task admission.
@@ -365,7 +362,7 @@ async def test_one_channel_even_when_a_second_record_is_injected(boundary):
             assert not await delivery.accept_speech(b)
         else:
             await delivery._handle_llm_messages_append(b)
-            delivery._queue_speech.assert_not_awaited()
+            queue_speech.assert_not_awaited()
         assert second.delivery.pending_result is b
         assert "audio_playback" not in b.metadata
 
@@ -380,9 +377,9 @@ async def test_one_channel_even_when_a_second_record_is_injected(boundary):
     stop_a = TTSStoppedFrame()
     stop_a.metadata.update(a.metadata)
     await output_frame(delivery, stop_a)
-    assert first.delivery.playback_state == "ended" and delivery._attempt is None
+    assert first.delivery.playback_state == "ended"
     delivery.discard_result(registry.invalidate(first.ref, "start"))
-    await delivery._queue_pending_result()
+    await output_frame(delivery, BotStoppedSpeakingFrame())
     delivery.queue_frame.assert_awaited_once_with(b)
     assert await delivery.accept_speech(b)
     await output_frame(delivery, stop_a)
