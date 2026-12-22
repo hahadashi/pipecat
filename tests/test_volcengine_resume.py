@@ -442,7 +442,7 @@ async def test_resumed_investigation_pins_lookup_order_for_later_replacement(mon
     assert call.worker.run.await_count == 2
 
 
-def dual_task_call(monkeypatch, mode="revise"):
+def dual_task_call(monkeypatch, mode="revise", *, max_concurrent=1):
     from examples.voice.volcengine_investigations import InvestigationManager
     from examples.voice.volcengine_web_research import BRAVE_RESEARCH
 
@@ -451,7 +451,10 @@ def dual_task_call(monkeypatch, mode="revise"):
     call = Call()
     call.web = SimpleNamespace(definition=BRAVE_RESEARCH, run=AsyncMock())
     call.manager = InvestigationManager(
-        call.frontend, call.out, {"web_research": call.web, "github_research": call.worker}
+        call.frontend,
+        call.out,
+        {"web_research": call.web, "github_research": call.worker},
+        max_concurrent=max_concurrent,
     )
     tracker = call.out.tracker
     tracker.attach_observer(

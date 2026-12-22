@@ -122,7 +122,9 @@ mkdir -p log
 
 ## 指标与排查
 
-[任务注册表](DESIGN.md#会话内轻量历史归档)在通话内保留最多 10 条已退出调查的只读快照。程序用 `manager.registry.current` 查询当前调查，用 `manager.registry.history` 查看历史。当前记录的 `delivery` 保存待播稿和重试状态。历史只复制退出当时的交付尝试号、播放状态和无音频次数等值。用户插话和调查执行结束都不会单独触发归档。历史不自动加入前台模型上下文，挂断后排查仍需查看本地日志。
+[任务注册表](DESIGN.md#会话内轻量历史归档)在通话内保留最多 10 条已退出调查的只读快照。默认单任务下用 `manager.registry.current` 查询当前调查，用 `manager.registry.history` 查看历史。当前记录的 `delivery` 保存待播稿和重试状态。历史只复制退出当时的交付尝试号、播放状态和无音频次数等值。用户插话和调查执行结束都不会单独触发归档。历史不自动加入前台模型上下文，挂断后排查仍需查看本地日志。
+
+[4.2.1 双任务受理](DESIGN.md#421-多任务受理与生命周期)仅供代码内验证。此时使用 `manager.registry.active_tasks()` 枚举记录，按 `entry.occupies_slot` 统计名额，用 `manager.registry.get(ref)` 查询指定调查。工作台没有对应的环境变量。两类工具同时注册时，默认服务仍只受理一项后台调查。
 
 浏览器断开、空闲超时结束管线或运行器异常退出，都会[清空这通电话的调查记录](DESIGN.md#通话如何结束调查)。排查时，活动调查的 `event=invalidated reason=disconnected` 表示该调查随通话结束而失效。要区分主动挂断和空闲退出，还需核对附近的 `Client disconnected`、`Idle timeout detected` 或异常日志。
 

@@ -114,6 +114,13 @@ class Investigation:
             self.report_state == "pending" and self.task is not None and self.task.cancelled()
         )
 
+    @property
+    def occupies_slot(self) -> bool:
+        """Reserve capacity through worker exit and the first frame of any owed report."""
+        return not self.execution_done or not (
+            self.delivery.delivered or self.failed_without_report
+        )
+
 
 @dataclass(frozen=True, slots=True)
 class InvestigationSnapshot:

@@ -14,7 +14,7 @@
 | --- | --- | --- |
 | 提示词、工具名单、服务组装、页面 | [examples/voice](../../examples/voice) 中的 `volcengine-*` 和 `volcengine_*` 文件 | 可选工具缺失时保留基本语音对话。GitHub 维持只读和前后台独立工具名单。 |
 | 任务身份、执行、交付记录与历史 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 回调联合校验 ID 和版本。历史只存值，不得参与占用判断、授权播放或进入前台提示词。挂断清空。 |
-| 调查受理、取消、改查、交付 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 一通电话一项当前调查。旧版本先失效再取消。按任务保存交付记录，通话内只保留一个汇报播放尝试。 |
+| 调查受理、取消、改查、交付 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 服务默认一项调查，[双任务模式](DESIGN.md#421-多任务受理与生命周期)按引用修改。旧版本先失效再取消。按任务保存交付记录，通话内只保留一个汇报播放尝试。 |
 | 取证、缓存、预算、Worker 回收 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 每次调查使用独立上下文和缓存。只复用同一调查里工具名和参数都相同的成功结果。 |
 | 云端协议、音频与中断 | [火山语音适配器](../../src/pipecat/services/volcengine) | 保留云端开口、临时转写、最终转写和话轮结束之间的区别。 |
 | 原生聚合器、MCP、WebRTC | [Pipecat 核心](../../src/pipecat) | 涉及通用行为时，同时验证未开启后台调查的路径和对应原生测试，避免把工作台的业务判断写入通用框架。 |
@@ -72,10 +72,13 @@
   tests/test_volcengine_output_guard.py tests/test_volcengine_routing.py tests/test_volcengine_targets.py \
   tests/test_volcengine_investigations.py tests/test_volcengine_playback.py tests/test_volcengine_tts.py \
   tests/test_volcengine_replay.py tests/test_volcengine_admission.py tests/test_volcengine_registry.py \
+  tests/test_volcengine_request_tracker.py tests/test_volcengine_intent_arbitration.py \
+  tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
 ```
 
+- [并发回归](../../tests/test_volcengine_concurrency.py)分别检查名额、任务引用、交付记录和播放通道。覆盖同类、跨类、反序完成、取消一项、无声重试与挂断。保留默认单任务的对照用例。
 - 调查交付回归重点看 [TestInvestigationForegroundHandoff 和 TestInvestigationEmptyTurnPipeline](../../tests/test_volcengine_investigations.py)。用 `run_test()` 构造先后顺序，断言写入内容、推理帧次数和失效版本行为。
 - 修改判停、MCP 或传输层时，按影响范围补跑 [test_user_turn_controller.py](../../tests/test_user_turn_controller.py)、[test_mcp_service.py](../../tests/test_mcp_service.py) 或 [test_smallwebrtc_transport.py](../../tests/test_smallwebrtc_transport.py)。记录跳过和失败的测试。
 - 调整回放时同步维护[场景定义](../../scripts/volcengine_replay/__init__.py)、[判定规则](../../scripts/volcengine_replay/checks.py)、[离线用例](../../tests/test_volcengine_replay.py)和[回放指南](README.md#自动录音回放)。至少覆盖命中、错过窗口、证据缺失及迟到事件。分别验证列表查询中的 `retarget` 和首帧前的 `replace`，前者应该只受理新目标，后者需要看到旧版本失效。真实录音和原始回放报告不进入仓库。

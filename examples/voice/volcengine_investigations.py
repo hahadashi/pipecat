@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""One versioned investigation at a time for a voice studio session."""
+"""Call-local investigation supervision and a shared voice report channel."""
 
 import asyncio
 from collections.abc import Awaitable, Callable
@@ -134,6 +134,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._track_confirms_playback = track_confirms_playback
         self._attempt: _ReportAttempt | None = None
         self._attempt_number = 0
+        self.on_playback_finished: Callable[[InvestigationRef], None] | None = None
         self.targets = {}
         self.tracker: RequestTracker | None = None
         self.inference_origin = ContextVar("investigation_origin", default=None)
@@ -378,19 +379,20 @@ class InvestigationAggregator(LLMAssistantAggregator):
         )
 
     async def _queue_pending_result(self) -> None:
-        # Single-task admission supplies the only eligible record for this call.
-        if self._attempt is not None or (entry := self.registry.current) is None:
+        if self._attempt is not None:
             return
-        state = entry.delivery
-        frame = state.pending_result
-        if (
-            frame is not None
-            and frame.ref == entry.ref
-            and state.can_release
-            and self._can_deliver_result(frame)
-        ):
-            state.pending_result = None
-            await self.queue_frame(frame)
+        for entry in self.registry.active_tasks():
+            state = entry.delivery
+            frame = state.pending_result
+            if (
+                frame is not None
+                and frame.ref == entry.ref
+                and state.can_release
+                and self._can_deliver_result(frame)
+            ):
+                state.pending_result = None
+                await self.queue_frame(frame)
+                return
 
     def _eligible_delivery(self, frame: InvestigationResultFrame) -> DeliveryState | None:
         """Validate again at each queue boundary, including the last hop into TTS."""
@@ -545,6 +547,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if state.delivered_attempt == attempt.number:
             state.playback_state = "ended"
             self._log_playback(attempt, "playout_ended")
+            if self.on_playback_finished:
+                self.on_playback_finished(entry.ref)
             return
 
         attempt.playback.cancelled = True
@@ -568,6 +572,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
             if entry:
                 entry.delivery.playback_state = "interrupted"
             self._log_playback(attempt, "interrupted")
+            if entry and self.on_playback_finished:
+                self.on_playback_finished(entry.ref)
             return
         if entry:
             entry.delivery.playback_state = "pending"
@@ -861,7 +867,20 @@ class InvestigationManager:
         frontend: LLMService,
         aggregator: InvestigationAggregator,
         harnesses: dict[str, investigation_harness.InvestigationHarness],
+        *,
+        max_concurrent: int = 1,
     ):
+        """Supervise independent investigations within one voice session.
+
+        Args:
+            frontend: Owner of the investigation and cancellation tasks.
+            aggregator: The call's shared output and registry.
+            harnesses: Registered task types, with a fresh worker per invocation.
+            max_concurrent: Number of open investigations. The studio uses one.
+        """
+        if type(max_concurrent) is not int or max_concurrent not in (1, 2):
+            raise ValueError("max_concurrent must be 1 or 2")
+        self._max_concurrent = max_concurrent
         self._frontend = frontend
         self._aggregator = aggregator
         self._harnesses = harnesses
@@ -873,23 +892,32 @@ class InvestigationManager:
         aggregator.targets = self.targets
         self._generation = 0
         aggregator.tracker = RequestTracker.for_harnesses(harnesses)
+        aggregator.on_playback_finished = self._retire_finished if max_concurrent > 1 else None
         self.registry = aggregator.registry
         self._stopping: set[asyncio.Task] = set()
 
     def _admission_blocker(self) -> str | None:
-        """Reserve the single slot until both execution and first-frame delivery are done."""
-        current = self.registry.current
-        if current is None:
+        """Count occupied slots independently of records retained for playback."""
+        occupied = [entry for entry in self.registry.active_tasks() if entry.occupies_slot]
+        if len(occupied) < self._max_concurrent:
             return None
-        if not current.execution_done:
-            return "investigation_in_progress"
-        if current.failed_without_report:
-            return None
-        # The frame may be between the worker, the aggregator and TTS. None of
-        # those queues can prove that this version reached the audio track.
-        if not current.delivery.delivered:
-            return "investigation_delivery_pending"
-        return None
+        if self._max_concurrent > 1:
+            return "investigation_limit_reached"
+        return (
+            "investigation_in_progress"
+            if not occupied[0].execution_done
+            else "investigation_delivery_pending"
+        )
+
+    def _retire_finished(self, ref: InvestigationRef) -> None:
+        """Worker exit and playback completion can arrive in either order."""
+        entry = self.registry.get(ref)
+        if not entry or entry.occupies_slot or entry.delivery.playback_state == "playing":
+            return
+        reason = "failed" if entry.failed_without_report else "completed"
+        self.registry.invalidate(ref, reason)
+        self._aggregator.discard_result(entry)
+        investigation_harness.log_benchmark_event(entry.task_id, "retired", reason=reason)
 
     def tool(self) -> FunctionSchema:
         """Build the frontend's structured investigation tool."""
@@ -930,6 +958,16 @@ class InvestigationManager:
     def routing_state(self) -> str:
         """Describe current execution without injecting user text into system instructions."""
         hint = "".join(target.hint() for target in self.targets.values())
+        if self._max_concurrent > 1:
+            entries = self.registry.active_tasks()
+            available = self._max_concurrent - sum(entry.occupies_slot for entry in entries)
+            states = "".join(
+                f"{entry.task_type} 调查（版本 {entry.version}）"
+                + ("已结束执行。" if entry.execution_done else "正在执行。")
+                + self._aggregator.playback_hint(entry.ref)
+                for entry in entries
+            )
+            return f"后台调查可用名额 {available}。" + states + hint
         active = self.registry.current
         if not active:
             return "当前没有后台调查。" + hint
@@ -946,17 +984,22 @@ class InvestigationManager:
             + hint
         )
 
-    def invalidate(self, reason: str) -> int | None:
-        """Retire the active task, or forget the entire session on disconnect."""
+    def invalidate(self, reason: str, *, ref: InvestigationRef | None = None) -> int | None:
+        """Revoke one exact admission. Only disconnect can revoke the whole session."""
         if self.registry.closed:
             return None
         if reason == "disconnected":
             entries = self.registry.close()
         else:
-            current = self.registry.current
-            entries = (current,) if current else ()
-            if current:
-                self.registry.invalidate(current.ref, reason)
+            if ref is None:
+                if self._max_concurrent > 1:
+                    return None
+                current = self.registry.current
+                ref = current.ref if current else None
+            retired = self.registry.invalidate(ref, reason) if ref else None
+            if ref and retired is None:
+                return None
+            entries = (retired,) if retired else ()
         self._reset_request_state(reason)
         for entry in entries:
             self._stop(entry, reason)
@@ -972,9 +1015,21 @@ class InvestigationManager:
         if self._aggregator.tracker and reason in ("cancel", "disconnected"):
             self._aggregator.tracker.reset(reason)
         self._generation += 1
-        for target in self.targets.values():
+        for name, target in self.targets.items():
             target.clear_pending()
             if reason in ("cancel", "disconnected"):
+                # Cancelling A must not erase a verified foreground selection still
+                # bound to B. Never guess a new focus from the remaining tasks.
+                if (
+                    self._max_concurrent > 1
+                    and target.selected
+                    and any(
+                        entry.task_type == name
+                        and (target.selected.source, target.selected.key) in entry.targets
+                        for entry in self.registry.active_tasks()
+                    )
+                ):
+                    continue
                 target.bind((), None)
 
     def _stop(self, previous: Investigation, reason: str):
@@ -992,30 +1047,46 @@ class InvestigationManager:
             self._stopping.add(stopping)
             stopping.add_done_callback(self._stopping.discard)
 
-    async def delegate(self, params: FunctionCallParams):
-        """Apply the requested operation before acknowledging it to the LLM."""
-        if self.registry.closed:
+    async def delegate(
+        self, params: FunctionCallParams, *, target_ref: InvestigationRef | None = None
+    ) -> None:
+        """Apply an operation using only a caller-resolved reference for concurrent mutations."""
+        operation = params.arguments.get("operation")
+        target_entry = self.registry.get(target_ref) if target_ref is not None else None
+        if self.registry.closed or (target_ref is not None and not target_entry):
             await params.result_callback(
                 {"status": "stale_request"}, properties=FunctionCallResultProperties(run_llm=False)
             )
             return
-        operation = params.arguments.get("operation")
+        if self._max_concurrent == 1:
+            target_entry = self.registry.current
+        elif operation in ("cancel", "replace", "retry_delivery") and target_entry is None:
+            status = (
+                "investigation_target_required"
+                if self.registry.active_tasks()
+                else "no_investigation"
+            )
+            await params.result_callback({"status": status})
+            return
+        if operation == "start" and target_ref is not None:
+            await params.result_callback({"status": "invalid_operation_or_request"})
+            return
         request = params.arguments.get("request")
         request = request.strip() if isinstance(request, str) else ""
         if operation == "cancel":
-            cancelled = self.invalidate("cancel")
+            cancelled = self.invalidate("cancel", ref=target_ref)
             await params.result_callback(
                 {"status": "no_investigation"}
                 if cancelled is None
                 else {"status": "cancelled", "version": cancelled}
             )
             return
-        current = self.registry.current
         if operation == "retry_delivery":
             if (
-                current
-                and params.arguments.get("task_type", current.task_type) == current.task_type
-                and self._aggregator.retry_delivery(current.ref)
+                target_entry
+                and params.arguments.get("task_type", target_entry.task_type)
+                == target_entry.task_type
+                and self._aggregator.retry_delivery(target_entry.ref)
             ):
                 self._generation += 1
                 await params.result_callback({"status": "delivery_retry_scheduled"})
@@ -1034,10 +1105,9 @@ class InvestigationManager:
             )
             return
         # A late inference from this aside cannot replace its own recovery.
-        if (
-            current
-            and current.resumed_from is not None
-            and current.origin_turn == self._aggregator.current_turn
+        if any(
+            entry.resumed_from is not None and entry.origin_turn == self._aggregator.current_turn
+            for entry in self.registry.active_tasks()
         ):
             await params.result_callback(
                 {"status": "investigation_in_progress"},
@@ -1045,14 +1115,23 @@ class InvestigationManager:
             )
             return
         target = self.targets.get(task_type)
-        if operation == "start" and (blocker := self._admission_blocker()):
+        # Replacing a playing report that already released its slot needs a free slot too.
+        needs_slot = operation == "start" or not target_entry or not target_entry.occupies_slot
+        if needs_slot and (blocker := self._admission_blocker()):
             # A rejected start must not open a new target clarification that
             # would also prevent the existing report from being released.
-            logger.info(
-                "investigation version={} event=start_blocked reason={}",
-                current.version,
-                blocker,
-            )
+            if self._max_concurrent == 1:
+                logger.info(
+                    "investigation version={} event=start_blocked reason={}",
+                    target_entry.version,
+                    blocker,
+                )
+            else:
+                logger.info(
+                    "investigation event=start_blocked reason={} capacity={}",
+                    blocker,
+                    self._max_concurrent,
+                )
             await params.result_callback({"status": blocker})
             return
         if target:
@@ -1068,6 +1147,7 @@ class InvestigationManager:
             task_type,
             request,
             operation,
+            replacing=target_entry.ref if target_entry else None,
             ids=params.arguments.get("target_ids", []),
         )
         result = {"status": "delegated", "version": investigation.version}
@@ -1103,7 +1183,9 @@ class InvestigationManager:
             or not self._aggregator.can_resume_turn(window.turn)
         ):
             return "stale"
-        if self._admission_blocker():
+        # Recovery has no admitted target reference. Do not infer a second task
+        # from a missed request while another investigation is registered.
+        if self._admission_blocker() or (self._max_concurrent > 1 and self.registry.active_tasks()):
             return "occupied"
         task_type = tracker.coordinator.task_type
         target = self.targets.get(task_type)
@@ -1120,8 +1202,15 @@ class InvestigationManager:
         )
         if not request:
             return "unverified"
+        previous = self.registry.current
         investigation = self._accept(
-            parent, task_type, request, operation, recovery=window, candidate=candidate
+            parent,
+            task_type,
+            request,
+            operation,
+            replacing=previous.ref if previous else None,
+            recovery=window,
+            candidate=candidate,
         )
         target.bind(intent.lookup if intent.lookup_id else intent.presented, candidate)
         intent.resumed_version = investigation.version
@@ -1134,12 +1223,12 @@ class InvestigationManager:
         request: str,
         operation: str,
         *,
+        replacing: InvestigationRef | None,
         ids=(),
         recovery: DecisionWindow | None = None,
         candidate: Candidate | None = None,
     ) -> Investigation:
         """Commit the version and schedule the worker in the same event-loop turn as validation."""
-        previous = self.registry.current
         investigation = self.registry.prepare(
             task_type,
             request,
@@ -1164,12 +1253,13 @@ class InvestigationManager:
             work.close()
             raise
         try:
-            self.registry.register(
-                investigation, replacing=previous.ref if previous else None, reason=operation
-            )
+            previous = self.registry.register(investigation, replacing=replacing, reason=operation)
         except Exception:
             investigation.task.cancel()
             raise
+        if self._max_concurrent > 1:
+            ref = investigation.ref
+            investigation.task.add_done_callback(lambda _: self._retire_finished(ref))
         registered.set()
         if candidate:
             investigation.targets = ((candidate.source, candidate.key),)
@@ -1248,6 +1338,10 @@ class InvestigationManager:
                 is_current=lambda: self.registry.is_active(ref),
                 emit=publish,
             )
+            # The harness must submit a final result before returning. Without one
+            # there will be no first-frame callback to release this slot.
+            if self._max_concurrent > 1 and self.registry.mark_failed(ref):
+                logger.warning("investigation version={} event=missing_report", version)
         except (Exception, asyncio.CancelledError):
             # Pipecat's task wrapper logs worker failures and can return normally.
             # A cleanup error must never retire a report already handed to delivery.
