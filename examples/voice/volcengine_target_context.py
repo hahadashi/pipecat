@@ -126,8 +126,9 @@ class TargetContext:
         """Opt in only when the original goal and one source-specific target can be verified."""
         return None
 
-    def accepted(self):
-        """Record the selection only after the manager accepts this request."""
+    def accepted(self) -> tuple[Candidate, ...]:
+        """Commit and return verified targets only after scheduling succeeds."""
+        return ()
 
     def validate(self, arguments: Mapping[str, Any]) -> tuple[str, dict | None]:
         """Return a scoped request or a refusal receipt before task replacement."""

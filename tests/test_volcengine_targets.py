@@ -58,7 +58,7 @@ class Call:
     def __init__(self):
         context = LLMContext()
         self.out = InvestigationAggregator(
-            context, lambda version: self.manager.is_current(version)
+            context, lambda ref: self.manager.registry.is_active(ref)
         )
         self.user = InvestigationUserAggregator(context, LLMUserAggregatorParams(), self.out)
         self.worker = SimpleNamespace(definition=GITHUB_RESEARCH, run=AsyncMock())
@@ -121,7 +121,7 @@ async def test_replay_unqualified_reference_never_accepts_guessed_sha():
     await call.say("帮我深入分析一下那一笔。")
     assert await call.delegate() == "clarification_required"
     call.worker.run.assert_not_called()
-    assert call.manager._current is None
+    assert call.manager.registry.current is None
 
 
 @pytest.mark.asyncio
@@ -171,11 +171,11 @@ async def test_clarify_then_confirm(utterance, sha):
 async def test_invalid_reference_preserves_current_task(utterance, request_text, extra):
     call = Call()
     assert await call.delegate() == "delegated"
-    original = call.manager._current
+    original = call.manager.registry.current
     await call.introduce()
     await call.say(utterance)
     assert await call.delegate(request=request_text, **extra) == "clarification_required"
-    assert call.manager._current is original
+    assert call.manager.registry.current is original
     call.worker.run.assert_awaited_once()
     call.frontend.cancel_task.assert_not_called()
 
@@ -312,7 +312,9 @@ async def test_preserve_result_until_disambiguation_or_dismissal():
     await call.introduce()
     await call.say("帮我分析那一笔")
     call.out._waiting_for_reply = False
-    frame = InvestigationResultFrame(version=1, messages=[], origin_turn=0)
+    frame = InvestigationResultFrame(
+        task_id=call.manager.registry.current.task_id, version=1, messages=[], origin_turn=0
+    )
     await call.out._handle_llm_messages_append(frame)
     assert call.out._pending_result is frame
     await call.say("上海几点了")
@@ -324,7 +326,7 @@ async def test_preserve_result_until_disambiguation_or_dismissal():
     with patch.object(call.out, "queue_frame", AsyncMock()) as queue:
         await call.out._queue_pending_result()
         queue.assert_awaited_once_with(frame)
-    assert call.manager.is_current(1)
+    assert call.manager.registry.current.version == 1
 
 
 @pytest.mark.asyncio
@@ -368,19 +370,19 @@ async def test_interrupted_worker_survives_guess_until_valid_replacement():
 
     call.worker.run.side_effect = block
     await call.delegate()
-    first = call.manager._current
+    first = call.manager.registry.current
     try:
         await call.introduce()
         await call.say("帮我分析那一笔")
         assert await call.delegate() == "clarification_required"
-        assert call.manager.is_current(1)
+        assert call.manager.registry.current.version == 1
         assert not first.task.done()
         call.frontend.cancel_task.assert_not_called()
         await call.say("第二笔")
         call.worker.run.side_effect = None
         assert await call.delegate(request="调查" + B) == "delegated"
         call.frontend.cancel_task.assert_awaited_once_with(first.task)
-        assert call.manager.is_current(2)
+        assert call.manager.registry.current.version == 2
     finally:
         wait.set()
         await first.task
@@ -421,7 +423,7 @@ async def test_reused_history_rebuilds_choices_without_another_list_call():
         await call.out._add_aggregation_to_context()
     await call.say("帮我深入分析一下那一笔。")
     assert await call.delegate() == "clarification_required"
-    assert call.manager.is_current(1)
+    assert call.manager.registry.current.version == 1
 
 
 @pytest.mark.asyncio
@@ -442,13 +444,15 @@ async def test_clarification_followed_by_replacement_discards_held_result():
     assert await call.delegate() == "delegated"
     await call.introduce()
     await call.say("深入分析那一笔")
-    frame = InvestigationResultFrame(version=1, messages=[], origin_turn=0)
+    frame = InvestigationResultFrame(
+        task_id=call.manager.registry.current.task_id, version=1, messages=[], origin_turn=0
+    )
     await call.out._handle_llm_messages_append(frame)
     assert call.out._pending_result is frame
     await call.say("第二笔")
     assert await call.delegate(request="核对" + B) == "delegated"
     assert call.out._pending_result is None
-    assert call.manager.is_current(2)
+    assert call.manager.registry.current.version == 2
 
 
 @pytest.mark.asyncio
@@ -576,7 +580,7 @@ async def test_delayed_cancel_and_missing_origin_cannot_cancel_new_worker():
         await handler(params)
     await handler(params)
     assert [item.args[0]["status"] for item in receipt.await_args_list] == ["stale_request"] * 2
-    assert call.manager.is_current(1)
+    assert call.manager.registry.current.version == 1
 
 
 @pytest.mark.asyncio
@@ -639,7 +643,7 @@ async def test_observation_preserves_aside_without_starting_worker(monkeypatch, 
             else:
                 assert tracker is None
     call.worker.run.assert_not_called()
-    assert call.manager._current is None
+    assert call.manager.registry.current is None
     call.manager.invalidate("disconnected")
     if tracker:
         assert tracker.pending is tracker.current is None
@@ -818,7 +822,7 @@ async def test_late_arbitration_compares_real_acceptance_without_executing(
         call.worker.run.assert_not_called()
     else:
         assert coordinator.last_plan.conflict == (decision == "CANCEL")
-        assert call.manager._current.version == 1
+        assert call.manager.registry.current.version == 1
         call.worker.run.assert_awaited_once()
     call.manager.invalidate("disconnected")
     await observer.close()
@@ -845,7 +849,7 @@ async def directly_investigate_second(call):
 async def test_replace_after_single_confirmation_checks_the_original_order(proposed):
     call = Call()
     await directly_investigate_second(call)
-    previous = call.manager._current
+    previous = call.manager.registry.current
     await call.say("等一下还是分析第一笔吧。")
     status = await call.delegate(
         request=f"深入分析提交 {proposed}",
@@ -855,12 +859,12 @@ async def test_replace_after_single_confirmation_checks_the_original_order(propo
     )
     if proposed == A:
         assert status == "delegated"
-        assert call.manager.is_current(2)
+        assert call.manager.registry.current.version == 2
         assert A in call.worker.run.await_args.args[1]
         assert call.worker.run.await_count == 2
     else:
         assert status == "clarification_required"
-        assert call.manager._current is previous
+        assert call.manager.registry.current is previous
         call.worker.run.assert_awaited_once()
 
 
@@ -979,7 +983,7 @@ async def test_contradictory_fresh_orders_cannot_authorize_an_ordinal():
     await call.lookup()
     await call.lookup(ROWS[::-1])
     assert await call.delegate(target_ids=[A]) == "clarification_required"
-    assert call.manager._current is None
+    assert call.manager.registry.current is None
 
 
 @pytest.mark.asyncio

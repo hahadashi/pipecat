@@ -109,7 +109,7 @@ async def test_invalid_replacement_does_not_cancel_or_reroute_live_task():
 
     assert await call(operation="start", request="查询") == "invalid_task_type"
     assert await call(operation="start", task_type="clock_test", request="测试") == "delegated"
-    current = manager._current
+    current = manager.registry.current
     assert "正在执行" in manager.routing_state()
     for invalid in ("unavailable", [], None):
         assert (
@@ -120,7 +120,7 @@ async def test_invalid_replacement_does_not_cancel_or_reroute_live_task():
         await call(operation="replace", task_type="github_research", request=" ")
         == "invalid_operation_or_request"
     )
-    assert manager._current is current
+    assert manager.registry.current is current
     aggregator.discard_result.assert_not_called()
     frontend.cancel_task.assert_not_awaited()
     await current.task
@@ -130,10 +130,10 @@ async def test_invalid_replacement_does_not_cancel_or_reroute_live_task():
         await call(operation="replace", task_type="github_research", request="改查提交")
         == "delegated"
     )
-    await manager._current.task
+    await manager.registry.current.task
     workers["github_research"].run.assert_awaited_once()
     assert await call(operation="cancel") == "cancelled"
-    assert manager._current is None
+    assert manager.registry.current is None
 
 
 @pytest.fixture

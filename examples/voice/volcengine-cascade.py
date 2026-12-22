@@ -45,6 +45,7 @@ from volcengine_investigation_harness import (
     InvestigationToolCache,
     ObservedToolResult,
 )
+from volcengine_investigation_registry import InvestigationRef
 from volcengine_investigations import (
     INVESTIGATION_REPORT_TEXT_TYPE,
     InvestigationAggregator,
@@ -407,8 +408,8 @@ async def run_bot(
     investigation = None
     if tasks:
 
-        def is_current(version: int) -> bool:
-            return investigation is not None and investigation.is_current(version)
+        def is_current(ref: InvestigationRef) -> bool:
+            return investigation is not None and investigation.registry.is_active(ref)
 
         async def queue_investigation_speech(frame: Frame):
             await tts.queue_frame(frame)

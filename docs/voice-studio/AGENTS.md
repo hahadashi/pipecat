@@ -13,6 +13,7 @@
 | 涉及的行为 | 首选修改位置 | 需要保持的约定 |
 | --- | --- | --- |
 | 提示词、工具名单、服务组装、页面 | [examples/voice](../../examples/voice) 中的 `volcengine-*` 和 `volcengine_*` 文件 | 可选工具缺失时保留基本语音对话。GitHub 维持只读和前后台独立工具名单。 |
+| 任务身份、执行与历史 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 回调联合校验 ID 和版本。历史只存值，不得参与占用判断、授权播放或进入前台提示词。挂断清空。 |
 | 调查受理、取消、改查、交付 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 一通电话一项当前调查。旧版本先失效再取消，迟到的结果不能触发旧汇报。 |
 | 取证、缓存、预算、Worker 回收 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 每次调查使用独立上下文和缓存。只复用同一调查里工具名和参数都相同的成功结果。 |
 | 云端协议、音频与中断 | [火山语音适配器](../../src/pipecat/services/volcengine) | 保留云端开口、临时转写、最终转写和话轮结束之间的区别。 |
@@ -68,7 +69,7 @@
   tests/test_volcengine_web_benchmark.py tests/test_volcengine_resume.py tests/test_volcengine_revise.py \
   tests/test_volcengine_output_guard.py tests/test_volcengine_routing.py tests/test_volcengine_targets.py \
   tests/test_volcengine_investigations.py tests/test_volcengine_playback.py tests/test_volcengine_tts.py \
-  tests/test_volcengine_replay.py tests/test_volcengine_admission.py \
+  tests/test_volcengine_replay.py tests/test_volcengine_admission.py tests/test_volcengine_registry.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
 ```

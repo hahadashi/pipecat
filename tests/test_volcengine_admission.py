@@ -39,7 +39,7 @@ class Session:
 
     def __init__(self, run):
         self.out = InvestigationAggregator(
-            LLMContext(), lambda version: self.manager.is_current(version), AsyncMock()
+            LLMContext(), lambda ref: self.manager.registry.is_active(ref), AsyncMock()
         )
         self.out.queue_frame = AsyncMock()
         self.run = AsyncMock(side_effect=run)
@@ -121,7 +121,7 @@ async def test_second_request_at_audio_boundaries(first, second, stage, operatio
     session = Session(run)
     manager, out = session.manager, session.out
     assert await session.submit(first) == "delegated"
-    original = manager._current
+    original = manager.registry.current
     try:
         await asyncio.wait_for(emitted.wait(), timeout=2)
         if stage not in ("running", "started_running"):
@@ -137,19 +137,27 @@ async def test_second_request_at_audio_boundaries(first, second, stage, operatio
         await session.interrupt()
         if stage == "held":
             await out._handle_llm_messages_append(frame)
+        assert not manager.registry.history
         assert await session.submit(second, operation) == expected
+        if expected in ("delegated", "cancelled"):
+            (snapshot,) = manager.registry.history
+            assert snapshot.ref == original.ref and snapshot.reason == operation
+            assert snapshot.result == "原调查" and snapshot.execution_done
+            assert not manager.registry.is_active(snapshot.ref)
+        else:
+            assert not manager.registry.history
         if stage == "in_transit":
             await out._handle_llm_messages_append(frame)
         if expected == "delegated":
-            assert manager.is_current(2)
-            await manager._current.task
+            assert manager.registry.current.version == 2
+            await manager.registry.current.task
             assert session.run.await_count == 2
             assert not out.has_pending_conclusion(1)
         elif expected == "cancelled":
-            assert manager._current is None
+            assert manager.registry.current is None
             assert not out.has_pending_conclusion(1)
         else:
-            assert manager._current is original
+            assert manager.registry.current is original
             session.run.assert_awaited_once()
             session.front.cancel_task.assert_not_called()
             if expected == "investigation_delivery_pending":
@@ -174,8 +182,11 @@ async def test_second_request_at_audio_boundaries(first, second, stage, operatio
                 await session.finish_reply()
                 out.queue_frame.assert_awaited_once()
                 session.run.assert_awaited_once()
+                assert not manager.registry.history
                 assert await session.submit(second) == "delegated"
-                await manager._current.task
+                await manager.registry.current.task
+                assert manager.registry.history[0].ref == original.ref
+                assert manager.registry.history[0].result == "原调查"
                 assert session.run.await_count == 2
                 assert await session.submit(first) == "investigation_delivery_pending"
     finally:
@@ -187,10 +198,126 @@ async def emit_report(*args, emit, **kwargs):
     await emit(InvestigationConclusion(result="原调查", spoken_text="原调查。"))
 
 
+@pytest.mark.skipif(not hasattr(asyncio, "eager_task_factory"), reason="Requires Python 3.12")
+async def test_eager_worker_observes_registration_before_its_first_callback():
+    async def run(*args, is_current, emit, **kwargs):
+        assert is_current()
+        await emit_report(emit=emit)
+
+    session = Session(run)
+    loop = asyncio.get_running_loop()
+    previous = loop.get_task_factory()
+    try:
+        loop.set_task_factory(asyncio.eager_task_factory)
+        assert await session.submit(WEB) == "delegated"
+        entry = session.manager.registry.current
+        await entry.task
+    finally:
+        loop.set_task_factory(previous)
+    assert entry.result == "原调查"
+    session.out.queue_frame.assert_awaited_once()
+
+
+@pytest.mark.parametrize("mismatch", ["id", "version"])
+async def test_mismatched_result_cannot_reach_context_tts_or_history(mismatch):
+    session = Session(emit_report)
+    assert await session.submit(WEB) == "delegated"
+    registry = session.manager.registry
+    await registry.current.task
+    report = session.out.queue_frame.await_args.args[0]
+    if mismatch == "id":
+        report.task_id = "unrelated"
+    else:
+        report.version += 1
+    await session.out._handle_llm_messages_append(report)
+    assert not await session.out.accept_speech(report)
+    await session.manager._deliver(report.ref, "错误的结论")
+    session.out.queue_frame.assert_awaited_once()
+    assert session.out.delivered_version is None
+    assert await session.submit(WEB, "cancel") == "cancelled"
+    assert registry.history[0].result == "原调查"
+    assert "原调查" not in session.manager.routing_state()
+
+
+async def test_failed_replacement_keeps_version_pending_report_and_history():
+    session = Session(emit_report)
+    assert await session.submit(WEB) == "delegated"
+    registry = session.manager.registry
+    original = registry.current
+    await original.task
+    report = session.out.queue_frame.await_args.args[0]
+    await session.interrupt()
+    await session.out._handle_llm_messages_append(report)
+    with patch.object(session.front, "create_task", side_effect=RuntimeError("closed")):
+        with pytest.raises(RuntimeError, match="closed"):
+            await session.submit(GITHUB, "replace")
+    assert registry.current is original and registry.version == 1
+    assert session.out.has_pending_conclusion(1) and not registry.history
+    session.front.cancel_task.assert_not_called()
+    assert await session.submit(GITHUB, "replace") == "delegated"
+    await registry.current.task
+    assert registry.current.version == 2 and registry.history[0].ref == original.ref
+
+
+@pytest.mark.parametrize("reason", ["cancel", "replace", "disconnected"])
+async def test_retired_stream_cannot_publish_a_late_final_result(reason):
+    ready, finish = asyncio.Event(), asyncio.Event()
+
+    async def run(*args, version, emit, is_current, **kwargs):
+        if version != 1:
+            await emit(InvestigationConclusion("新调查"))
+            return
+        draft = InvestigationSpeech(deque(["未定稿。"]))
+        await emit(draft)
+        frame = session.out.queue_frame.await_args.args[0]
+        assert await session.out.accept_speech(frame)
+        ready.set()
+        await finish.wait()
+        assert not is_current()
+        draft.finished = True
+        draft.final_text = "旧调查的迟到定稿"
+        await emit(draft)
+        await emit(InvestigationConclusion("旧调查的迟到结论"))
+
+    session = Session(run)
+    registry = session.manager.registry
+    assert await session.submit(WEB) == "delegated"
+    first = registry.current
+    try:
+        await asyncio.wait_for(ready.wait(), timeout=2)
+        frame = session.out.queue_frame.await_args.args[0]
+        if reason == "replace":
+            assert await session.submit(GITHUB, "replace") == "delegated"
+            await registry.current.task
+        else:
+            assert session.manager.invalidate(reason) == 1
+        finish.set()
+        await first.task
+        frame.metadata["audio_playback"].mark_started()
+        assert session.out.delivered_version is None
+        assert not registry.is_active(first.ref)
+        assert session.out.queue_frame.await_count == (2 if reason == "replace" else 1)
+        if reason == "disconnected":
+            assert not registry.history and not registry.active_tasks()
+            assert await session.submit(WEB) == "stale_request"
+        else:
+            (snapshot,) = registry.history
+            assert snapshot.reason == reason and snapshot.result is None
+            assert not snapshot.execution_done
+            if reason == "replace":
+                assert registry.current.result == "新调查"
+            else:
+                assert await session.submit(WEB, "cancel") == "no_investigation"
+                assert len(registry.history) == 1
+    finally:
+        finish.set()
+        await first.task
+
+
 async def test_blocked_start_cannot_open_a_clarification_that_holds_the_old_report():
     session = Session(emit_report)
     assert await session.submit(WEB) == "delegated"
-    await session.manager._current.task
+    await session.manager.registry.current.task
     frame = session.out.queue_frame.await_args.args[0]
     await session.interrupt()
     await session.out._handle_llm_messages_append(frame)
@@ -211,7 +338,7 @@ async def test_repeated_empty_audio_holds_until_explicit_action(operation):
     assert "retry_delivery" in manager.tool().properties["operation"]["enum"]
     assert await session.submit(WEB, "retry_delivery") == "no_paused_delivery"
     assert await session.submit(WEB) == "delegated"
-    await manager._current.task
+    await manager.registry.current.task
     for index in range(2):
         out.queue_frame.assert_awaited_once()
         report = out.queue_frame.await_args.args[0]
@@ -262,14 +389,14 @@ async def test_repeated_empty_audio_holds_until_explicit_action(operation):
         session.run.assert_awaited_once()
         await session.interrupt()
         assert await session.submit(GITHUB) == "delegated"
-        await manager._current.task
+        await manager.registry.current.task
     elif operation == "cancel":
         assert await session.submit(WEB, operation) == "cancelled"
-        assert manager._current is None
+        assert manager.registry.current is None
     else:
         assert await session.submit(GITHUB, operation) == "delegated"
-        await manager._current.task
-        assert manager.is_current(2)
+        await manager.registry.current.task
+        assert manager.registry.current.version == 2
     assert not out.has_pending_conclusion(1)
 
 
@@ -296,26 +423,40 @@ async def test_worker_exit_only_frees_slot_without_report(stage, error):
     session = Session(run)
     assert await session.submit(GITHUB) == "delegated"
     with pytest.raises(error):
-        await session.manager._current.task
+        await session.manager.registry.current.task
     await session.interrupt()
     if stage == "before_report":
         assert "异常结束" in session.manager.routing_state()
         assert await session.submit(WEB) == "delegated"
-        await session.manager._current.task
+        await session.manager.registry.current.task
+        (snapshot,) = session.manager.registry.history
+        assert snapshot.report_state == "failed" and snapshot.result is None
     else:
         assert await session.submit(WEB) == "investigation_delivery_pending"
-        assert session.manager.is_current(1)
+        assert session.manager.registry.current.version == 1
         session.run.assert_awaited_once()
+        assert not session.manager.registry.history
+        assert await session.submit(GITHUB, "cancel") == "cancelled"
+        (snapshot,) = session.manager.registry.history
+        assert snapshot.report_state == "submitted"
+        assert (
+            snapshot.result
+            == {
+                "queued": "原调查",
+                "stream": "首句。完整结论。",
+                "failure_message": "这次后台调查未能完成。",
+            }[stage]
+        )
 
 
 async def test_cancel_before_worker_start_does_not_lock_session():
     session = Session(emit_report)
     assert await session.submit(WEB) == "delegated"
-    task = session.manager._current.task
+    task = session.manager.registry.current.task
     task.cancel()
     with pytest.raises(asyncio.CancelledError):
         await task
     await session.interrupt()
     assert await session.submit(GITHUB) == "delegated"
-    await session.manager._current.task
+    await session.manager.registry.current.task
     session.run.assert_awaited_once()

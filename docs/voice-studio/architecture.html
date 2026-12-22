@@ -724,13 +724,13 @@
         </tr>
         <tr id="lifecycle">
           <th scope="row"><strong>任务生命周期</strong><small>执行状态管理</small></th>
-          <td>管理从受理、执行到收尾的过程。切换目标或挂断时，通知后台停止旧工作。</td>
+          <td>通话内的任务注册表管理执行记录。取消或成功切换任务时归档前项，挂断清空。</td>
           <td><a href="#manager">受理结果</a>、<a href="#harness">后台执行事件</a>、取消请求和通话连接状态。</td>
-          <td>把完成、超时或失败等结果交给<a href="#delivery">交付管理</a>。执行结束时，汇报可能还在等用户说完。</td>
+          <td>把结论交给<a href="#delivery">交付管理</a>。最近 10 项只读历史不占用执行名额，也不会自动播报。</td>
         </tr>
         <tr id="version">
           <th scope="row"><strong>任务版本管理</strong><small>新旧任务隔离</small></th>
-          <td>为新调查分配新版本。有效改查或取消会先让旧版本失效，即使旧查询后来成功也不能再汇报。</td>
+          <td>联合检查任务 ID 和版本。取消或改查后，即使旧查询成功，迟到的结果也不能再汇报。</td>
           <td><a href="#manager">当前调查</a>的任务标识、版本，以及结果携带的版本信息。</td>
           <td><a href="#harness">后台执行</a>与<a href="#delivery">交付管理</a>据此丢弃过期结果。插问时间只改变话轮，不自动改变任务版本。</td>
         </tr>

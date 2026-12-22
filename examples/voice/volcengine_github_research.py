@@ -699,6 +699,7 @@ class GitHubTargets(TargetContext):
             self.bind(choices, self._expected[0] if len(self._expected) == 1 else None)
         else:
             self.bind((), None)
+        return self._expected
 
     def validate(self, arguments):
         request = arguments["request"].strip()

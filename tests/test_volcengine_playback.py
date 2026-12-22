@@ -15,8 +15,8 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from examples.voice.volcengine_investigation_harness import InvestigationSpeech
+from examples.voice.volcengine_investigation_registry import Investigation, InvestigationRef
 from examples.voice.volcengine_investigations import (
-    Investigation,
     InvestigationAggregator,
     InvestigationManager,
     InvestigationResultFrame,
@@ -37,7 +37,7 @@ from pipecat.services.volcengine.tts import VolcengineTTSService
 
 
 def make_delivery():
-    delivery = InvestigationAggregator(LLMContext(), lambda v: v == 1, AsyncMock())
+    delivery = InvestigationAggregator(LLMContext(), lambda ref: ref.version == 1, AsyncMock())
     delivery.queue_frame = AsyncMock()
     return delivery
 
@@ -171,8 +171,8 @@ async def test_only_first_frame_of_live_attempt_commits_delivery(interruptions):
 async def test_invalidation_rejects_late_audio_and_results(stage, reason):
     delivery = make_delivery()
     manager = InvestigationManager(Mock(), delivery, {})
-    delivery._is_current = manager.is_current
-    manager._current = Investigation(1)
+    delivery._is_current = manager.registry.is_active
+    manager.registry.register(Investigation(InvestigationRef("one", 1), "github", "test"))
     report = conclusion()
     if stage == "awaiting_final":
         report.speech = InvestigationSpeech(deque(["首句。"]))
@@ -190,7 +190,7 @@ async def test_invalidation_rejects_late_audio_and_results(stage, reason):
     manager.invalidate(reason)
     assert token.cancelled
     if reason == "replace":
-        manager._current = Investigation(2)
+        manager.registry.register(Investigation(InvestigationRef("two", 2), "github", "test"))
     if report.speech:
         report.speech.finished = True
         report.speech.final_text = "旧结论"
@@ -228,7 +228,7 @@ async def test_foreground_restatement_rolls_back_only_unheard_instruction():
 async def test_progress_during_interjection_changes_only_when_final_report_is_available():
     delivery = make_delivery()
     manager = InvestigationManager(Mock(), delivery, {})
-    manager._current = Investigation(1)
+    manager.registry.register(Investigation(InvestigationRef("one", 1), "github", "test"))
     report = conclusion()
     report.speech = InvestigationSpeech(deque(["首句。"]))
     assert await delivery.accept_speech(report)
@@ -250,7 +250,9 @@ async def test_routing_distinguishes_execution_from_playback_and_ignores_old_sto
     delivery = make_delivery()
     manager = InvestigationManager(Mock(), delivery, {})
     task = asyncio.create_task(asyncio.sleep(0))
-    manager._current = Investigation(1, task=task)
+    manager.registry.register(
+        Investigation(InvestigationRef("one", 1), "github", "test", task=task)
+    )
     report = conclusion()
     assert await delivery.accept_speech(report)
     assert "正在执行" in manager.routing_state()

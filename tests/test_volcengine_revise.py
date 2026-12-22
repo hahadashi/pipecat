@@ -45,7 +45,7 @@ async def test_update_waits_for_all_signals_and_only_starts_once(monkeypatch, or
             await lookup(call)
         else:
             await answer(call)
-    task = call.manager._current
+    task = call.manager.registry.current
     assert task.version == w.intent.resumed_version == 1
     assert c.counts["update_accepted"] == 1 and w.intent.revision == 2
     assert task.origin_turn == 2 and task.resumed_from == 1
@@ -72,7 +72,7 @@ async def test_revise_passes_only_the_grounded_supplement_from_one_observer_requ
         await lookup(call)
         await answer(call)
         await asyncio.wait_for(observer.task, 1)
-        await call.manager._current.task
+        await call.manager.registry.current.task
         create.assert_awaited_once()
         call.worker.run.assert_awaited_once()
         request = call.worker.run.await_args.args[1]
@@ -97,7 +97,7 @@ async def test_existing_delegation_wins_even_if_supplement_missing(
         c.arbitration(1, 2, "decision", "AUGMENT", SUPPLEMENT)
     assert c.last_plan.action == ("KEEP" if included else "UPDATE")
     c.on_resume.assert_not_called()
-    assert call.manager._current.resumed_from is None
+    assert call.manager.registry.current.resumed_from is None
     call.worker.run.assert_awaited_once()
 
 
@@ -124,7 +124,7 @@ async def test_unsafe_or_unverified_supplement_cannot_launch(monkeypatch, incomi
     await lookup(call)
     await answer(call)
     c.arbitration(1, 2, "decision", "AUGMENT", quote)
-    assert call.manager._current is None
+    assert call.manager.registry.current is None
     await call.say(ASIDE)
     await answer(call)
     c.arbitration(1, 3, "decision", "CONTINUE")
@@ -149,7 +149,7 @@ async def test_revise_retains_resume_for_unrelated_aside(monkeypatch):
     await lookup(call)
     await answer(call)
     c.arbitration(1, 2, "decision", "CONTINUE")
-    await call.manager._current.task
+    await call.manager.registry.current.task
     assert c.counts["resume_accepted"] == 1
     assert ASIDE not in call.worker.run.await_args.args[1]
 
@@ -219,14 +219,14 @@ async def test_revision_never_displaces_running_or_undelivered_result(
         call.worker.run.side_effect = hold
     await call.say("先调查另外一个问题")
     await call.delegate()
-    prior = call.manager._current
+    prior = call.manager.registry.current
     try:
         await interrupt(call, incoming=incoming)
         await lookup(call)
         await answer(call)
         c.arbitration(2, 3, "decision", decision, incoming)
         assert c.counts[operation + "_occupied"] == 1
-        assert call.manager._current is prior
+        assert call.manager.registry.current is prior
         call.worker.run.assert_awaited_once()
     finally:
         done.set()
@@ -259,7 +259,7 @@ async def test_retarget_starts_only_the_new_investigation_and_preserves_original
             await lookup(call)
         else:
             await answer(call)
-    task = call.manager._current
+    task = call.manager.registry.current
     assert task.version == w.intent.resumed_version == 1
     assert c.counts["replace_accepted"] == 1 and w.intent.revision == 2
     await task.task
@@ -275,7 +275,7 @@ async def test_retarget_starts_only_the_new_investigation_and_preserves_original
     call.worker.run.assert_awaited_once()
     await call.say("还是改查第二笔")
     assert await call.delegate(request="调查 " + B, target_ids=[B]) == "delegated"
-    assert call.manager.is_current(2)
+    assert call.manager.registry.current.version == 2
 
 
 @pytest.mark.parametrize(
@@ -296,7 +296,7 @@ async def test_retarget_by_ordinal_or_sha_removes_old_commit_id(monkeypatch, inc
     await lookup(call)
     await answer(call)
     c.arbitration(1, 2, "decision", "REPLACE", quote)
-    await call.manager._current.task
+    await call.manager.registry.current.task
     request = call.worker.run.await_args.args[1]
     assert B[:8] not in request and A in request and "调查 org/project 该提交 的改动" in request
 
@@ -332,7 +332,7 @@ async def test_retarget_must_prove_both_targets_and_an_explicit_change(
     await lookup(call)
     await answer(call)
     c.arbitration(1, 2, "decision", "REPLACE", quote)
-    assert call.manager._current is None
+    assert call.manager.registry.current is None
     await call.say(ASIDE)
     await answer(call)
     c.arbitration(1, 3, "decision", "CONTINUE")
@@ -399,7 +399,7 @@ async def test_retarget_needs_investigation_evidence_from_the_actual_observer(mo
         await asyncio.wait_for(observer.task, 1)
         create.assert_awaited_once()
         if old == "INVESTIGATE":
-            await call.manager._current.task
+            await call.manager.registry.current.task
             call.worker.run.assert_awaited_once()
             assert A in call.worker.run.await_args.args[1]
         else:
@@ -433,6 +433,6 @@ async def test_retarget_after_scheduling_failure_does_not_retry_stale_goal(monke
     await call.say(ASIDE)
     await answer(call)
     c.arbitration(1, 3, "decision", "CONTINUE")
-    assert call.manager._current is None and call.manager._version == 0
+    assert call.manager.registry.current is None and call.manager.registry.version == 0
     c.on_resume.assert_called_once()
     call.worker.run.assert_not_called()

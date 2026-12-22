@@ -90,14 +90,14 @@ async def test_resume_admits_once_when_all_signals_arrive(monkeypatch, order):
     await interrupt(call)
     w = c.window
     for step in order:
-        assert call.manager._current is None
+        assert call.manager.registry.current is None
         if step == "lookup":
             await lookup(call)
         elif step == "answer":
             await answer(call)
         else:
             c.arbitration(1, 2, "decision", "CONTINUE")
-    task = call.manager._current
+    task = call.manager.registry.current
     assert task.version == w.intent.resumed_version == 1
     assert task.origin_turn == 2 and task.resumed_from == 1
     assert call.out.tracker.pending is None and c.counts["resume_accepted"] == 1
@@ -112,7 +112,7 @@ async def test_resume_admits_once_when_all_signals_arrive(monkeypatch, order):
     assert (
         await call.delegate(request="重复委派", operation="replace") == "investigation_in_progress"
     )
-    assert call.manager._current is task
+    assert call.manager.registry.current is task
     call.worker.run.assert_awaited_once()
 
 
@@ -144,7 +144,7 @@ async def test_other_plans_cannot_execute_or_reappear_on_later_aside(monkeypatch
     await answer(call)
     c.arbitration(1, 3, "decision", "CONTINUE")
     c.on_resume.assert_not_called()
-    assert call.manager._current is None
+    assert call.manager.registry.current is None
 
 
 @pytest.mark.parametrize(
@@ -170,7 +170,7 @@ async def test_mistaken_continue_is_insufficient(monkeypatch, original, incoming
     await lookup(call)
     await answer(call)
     c.arbitration(1, 2, "decision", "CONTINUE")
-    assert call.manager._current is None
+    assert call.manager.registry.current is None
     assert c.last_plan.action == "CLARIFY" or c.counts["resume_unverified"] == 1
 
 
@@ -214,7 +214,7 @@ async def test_newer_state_fences_late_authorization(monkeypatch, event):
     elif event == "superseded":
         call.out.tracker.clarify()
     c.arbitration(1, 2, "decision", "CONTINUE")
-    assert call.manager._current is None
+    assert call.manager.registry.current is None
     assert w.intent.resumed_version is None
     call.worker.run.assert_not_called()
 
@@ -230,7 +230,7 @@ async def test_normal_acceptance_wins_in_either_order(monkeypatch, accepted_firs
     if accepted_first:
         c.arbitration(1, 2, "decision", "CONTINUE")
     assert c.last_plan.action == "KEEP"
-    assert call.manager._current.resumed_from is None
+    assert call.manager.registry.current.resumed_from is None
     c.on_resume.assert_not_called()
     call.worker.run.assert_awaited_once()
 
@@ -247,7 +247,7 @@ async def test_protect_another_investigation_through_delivery(monkeypatch, stage
         call.worker.run.side_effect = hold
     await call.say("先调查另外一个问题")
     await call.delegate()
-    prior = call.manager._current
+    prior = call.manager.registry.current
     if stage in ("delivered", "started_running"):
         call.out.delivered_version = prior.version
     try:
@@ -256,11 +256,11 @@ async def test_protect_another_investigation_through_delivery(monkeypatch, stage
         await answer(call)
         c.arbitration(2, 3, "decision", "CONTINUE")
         if stage == "delivered":
-            assert call.manager.is_current(2)
-            await call.manager._current.task
+            assert call.manager.registry.current.version == 2
+            await call.manager.registry.current.task
             assert call.worker.run.await_count == 2
         else:
-            assert call.manager._current is prior
+            assert call.manager.registry.current is prior
             assert c.counts["resume_occupied"] == 1
             call.frontend.cancel_task.assert_not_called()
             call.worker.run.assert_awaited_once()
@@ -278,11 +278,11 @@ async def test_failure_to_schedule_does_not_mark_accepted_or_change_version(monk
     schedule = call.frontend.create_task
     call.frontend.create_task = Mock(side_effect=RuntimeError("closed"))
     c.arbitration(1, 2, "decision", "CONTINUE")
-    assert c.counts["resume_failed"] == 1 and call.manager._current is None
+    assert c.counts["resume_failed"] == 1 and call.manager.registry.current is None
     assert intent.resumed_version is intent.proposed is None
     call.frontend.create_task = schedule
     assert await call.delegate() == "delegated"
-    assert call.manager.is_current(1)
+    assert call.manager.registry.current.version == 1
 
 
 async def test_real_observer_after_foreground_and_held_speech(monkeypatch):
@@ -315,7 +315,7 @@ async def test_real_observer_after_foreground_and_held_speech(monkeypatch):
         call.out._bot_speaking = True
         gate.set()
         await asyncio.wait_for(observer.task, 1)
-        await call.manager._current.task
+        await call.manager.registry.current.task
         observer.client.chat.completions.create.assert_awaited_once()
         call.worker.run.assert_awaited_once()
         call.out.queue_frame.assert_awaited_once()
@@ -341,7 +341,7 @@ async def test_tool_result_requiring_followup_cannot_race_next_inference(monkeyp
     assert c.window.frontend == "followup"
     c.on_resume.assert_not_called()
     await answer(call)
-    await call.manager._current.task
+    await call.manager.registry.current.task
     call.worker.run.assert_awaited_once()
 
 
@@ -396,11 +396,12 @@ async def test_late_frontend_replacement_is_stale_and_next_turn_can_cancel(monke
     await late
     assert receipt.await_args.args[0]["status"] == "stale_request"
     call.worker.run.assert_awaited_once()
+    old = call.manager.registry.current.ref
     await call.say("取消调查")
     assert await call.delegate(operation="cancel") == "cancelled"
-    assert not call.manager.is_current(1)
+    assert not call.manager.registry.is_active(old)
     call.out.queue_frame = AsyncMock()
-    await call.manager._deliver(1, "已作废")
+    await call.manager._deliver(old, "已作废")
     call.out.queue_frame.assert_not_called()
 
 
@@ -410,13 +411,17 @@ async def test_resumed_investigation_pins_lookup_order_for_later_replacement(mon
     await lookup(call)
     await answer(call)
     coordinator.arbitration(1, 2, "decision", "CONTINUE")
-    await call.manager._current.task
+    await call.manager.registry.current.task
     target = call.manager.targets["github_research"]
     assert target.selected.key == B
     await call.reply("好，我来分析第二笔 78588c0。")
     await call.say("改为分析第一笔")
     assert await call.delegate(request=f"改查 org/project {A}", target_ids=[A]) == "delegated"
-    assert target.selected.key == A and call.manager.is_current(2)
+    assert target.selected.key == A and call.manager.registry.current.version == 2
+    (snapshot,) = call.manager.registry.history
+    assert snapshot.origin_turn == 2 and snapshot.resumed_from == 1
+    assert B in snapshot.request and snapshot.targets == (("org/project", B),)
+    assert call.manager.registry.current.targets == (("org/project", A),)
     assert call.worker.run.await_count == 2
 
 
@@ -448,11 +453,11 @@ async def test_github_recovery_with_web_research_enabled(monkeypatch, mode):
     await answer(call)
     t.observer.on_result(1, 2, "decision", "CONTINUE")
     if mode == "observe":
-        assert call.manager._current is None
+        assert call.manager.registry.current is None
     else:
-        await call.manager._current.task
-        assert call.manager._current.task_type == "github_research"
-        assert call.manager._current.resumed_from == 1
+        await call.manager.registry.current.task
+        assert call.manager.registry.current.task_type == "github_research"
+        assert call.manager.registry.current.resumed_from == 1
         call.worker.run.assert_awaited_once()
         assert B in call.worker.run.await_args.args[1]
     call.web.run.assert_not_awaited()
@@ -490,7 +495,7 @@ async def test_web_acceptance_blocks_late_github_recovery(monkeypatch):
         == "delegated"
     )
     call.out.tracker.observer.on_result(1, 2, "decision", "CONTINUE")
-    assert call.manager._current.task_type == "web_research"
+    assert call.manager.registry.current.task_type == "web_research"
     call.worker.run.assert_not_awaited()
     call.web.run.assert_awaited_once()
     call.manager.invalidate("disconnected")
@@ -517,12 +522,12 @@ async def test_web_only_no_arbiter_and_old_delegate_blocked_after_speech_start(m
         call.out.start_user_input()
         await call.manager.tool().handler(params)
     assert receipt.await_args.args[0]["status"] == "stale_request"
-    assert call.manager._current is None
+    assert call.manager.registry.current is None
     web.run.assert_not_called()
     await call.say("查一下开源部署要求")
     with call.manager.inference_scope():
         await call.manager.tool().handler(params)
     assert receipt.await_args.args[0]["status"] == "delegated"
-    await call.manager._current.task
+    await call.manager.registry.current.task
     web.run.assert_awaited_once()
     call.manager.invalidate("disconnected")

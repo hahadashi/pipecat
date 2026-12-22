@@ -28,9 +28,9 @@ from examples.voice.volcengine_investigation_harness import (
     InvestigationToolCache,
     _FinalReportText,
 )
+from examples.voice.volcengine_investigation_registry import Investigation, InvestigationRef
 from examples.voice.volcengine_investigations import (
     INVESTIGATION_REPORT_TEXT_TYPE,
-    Investigation,
     InvestigationAggregator,
     InvestigationManager,
     InvestigationResultFrame,
@@ -482,7 +482,7 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
                         pipeline_worker=None,
                     )
                 )
-                await manager._current.task
+                await manager.registry.current.task
                 if spoke:
                     callback.assert_awaited_once_with(
                         {"status": "delegated", "version": 1},
@@ -493,7 +493,7 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
 
     async def check_invalidation(self, operation):
         context = LLMContext()
-        aggregator = InvestigationAggregator(context, lambda version: manager.is_current(version))
+        aggregator = InvestigationAggregator(context, lambda ref: manager.registry.is_active(ref))
         aggregator.queue_frame = AsyncMock()
         aggregator._maybe_push_context = AsyncMock()
         frontend = SimpleNamespace(
@@ -517,7 +517,8 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
             return reply.await_args.args[0]
 
         self.assertEqual(await delegate("start", "fork"), {"status": "delegated", "version": 1})
-        await manager._deliver(1, "An old conclusion already waiting in the queue")
+        first = manager.registry.current.ref
+        await manager._deliver(first, "An old conclusion already waiting in the queue")
         queued = aggregator.queue_frame.await_args.args[0]
 
         if operation == "replace":
@@ -528,13 +529,13 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
             self.assertEqual(await delegate("cancel"), {"status": "cancelled", "version": 1})
 
         await aggregator._handle_llm_messages_append(queued)
-        await manager._deliver(1, "A late conclusion from the same invalidated run")
+        await manager._deliver(first, "A late conclusion from the same invalidated run")
         aggregator.queue_frame.assert_awaited_once()
         aggregator._maybe_push_context.assert_not_awaited()
         self.assertEqual(context.get_messages(), [])
 
         if operation == "replace":
-            await manager._deliver(2, "The upstream conclusion")
+            await manager._deliver(manager.registry.current.ref, "The upstream conclusion")
             await aggregator._handle_llm_messages_append(aggregator.queue_frame.await_args.args[0])
             (message,) = context.get_messages()
             self.assertIn("The upstream conclusion", message["content"])
@@ -547,7 +548,7 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
         self.current_version = 1
         self.queue_speech = AsyncMock()
         self.aggregator = InvestigationAggregator(
-            self.context, lambda version: version == self.current_version, self.queue_speech
+            self.context, lambda ref: ref.version == self.current_version, self.queue_speech
         )
         self.aggregator.queue_frame = AsyncMock()
         self.aggregator._maybe_push_context = AsyncMock()
@@ -751,7 +752,7 @@ class TestInvestigationForegroundHandoff(IsolatedAsyncioTestCase):
         self.context = LLMContext()
         self.current_version = 1
         self.aggregator = InvestigationAggregator(
-            self.context, lambda version: version == self.current_version
+            self.context, lambda ref: ref.version == self.current_version
         )
         self.aggregator.queue_frame = AsyncMock()
         self.aggregator.push_frame = AsyncMock()
@@ -893,7 +894,7 @@ class TestInvestigationEmptyTurnPipeline(IsolatedAsyncioTestCase):
                     await self.push_frame(frame, direction)
 
         context = LLMContext()
-        assistant = InvestigationAggregator(context, lambda version: version == 1)
+        assistant = InvestigationAggregator(context, lambda ref: ref.version == 1)
         user = InvestigationUserAggregator(
             context,
             LLMUserAggregatorParams(
@@ -974,9 +975,10 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
                 )
             },
         )
-        investigation = manager._current = Investigation(
-            1, task_type="github_research", task_id="test", origin_turn=2
+        investigation = manager.registry.prepare(
+            "github_research", "核实文件全文" if missing_body else "查提交", origin_turn=2
         )
+        manager.registry.register(investigation)
         commit = "29b8c7e" + "a" * 33
         first = f"改动来自 {'29b8c7e' if cited else 'deadbee'}，它清理了待播音频。"
         tail = "已核实完整源码。" if missing_body else "等待时间 < 1 秒，额外细节没有句号"
@@ -1017,7 +1019,6 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
             await manager._run(
                 SimpleNamespace(add_workers=AsyncMock()),
                 investigation,
-                "核实文件全文" if missing_body else "查提交",
             )
 
         self.assertIsInstance(create_backend.call_args.args[0], InvestigationToolCache)
@@ -1109,14 +1110,17 @@ class TestInvestigationHarnessLifecycle(IsolatedAsyncioTestCase):
         manager = InvestigationManager(
             frontend, aggregator, {"github_research": SimpleNamespace(run=run)}
         )
-        investigation = manager._current = Investigation(
-            1, task_type="github_research", task_id="old", origin_turn=1
+        investigation = Investigation(
+            InvestigationRef("old", 1), "github_research", "查旧仓库", origin_turn=1
         )
-        task = asyncio.create_task(manager._run(None, investigation, "查旧仓库"))
+        manager.registry.register(investigation)
+        task = asyncio.create_task(manager._run(None, investigation))
         try:
             await asyncio.wait_for(entered.wait(), timeout=2)
             self.assertEqual(manager.invalidate("replace"), 1)
-            manager._current = Investigation(2, task_id="new", origin_turn=2)
+            manager.registry.register(
+                manager.registry.prepare("github_research", "查新仓库", origin_turn=2)
+            )
         finally:
             released.set()
             await task

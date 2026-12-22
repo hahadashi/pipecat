@@ -1,0 +1,201 @@
+#
+# Copyright (c) 2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Call-local investigation identity, execution records and bounded read-only history."""
+
+import asyncio
+from collections import deque
+from dataclasses import dataclass, field
+from datetime import UTC, datetime
+from typing import Literal
+from uuid import uuid4
+
+HISTORY_LIMIT = 10
+ReportState = Literal["pending", "submitted", "failed"]
+TargetKeys = tuple[tuple[str, str], ...]
+
+
+@dataclass(frozen=True, slots=True)
+class InvestigationRef:
+    """Identify one admission across worker, delivery and playback callbacks."""
+
+    task_id: str
+    version: int
+
+
+@dataclass(slots=True)
+class Investigation:
+    """The supervised execution and confirmed output of a single investigation."""
+
+    ref: InvestigationRef
+    task_type: str
+    request: str = field(repr=False)
+    origin_turn: int | None = None
+    resumed_from: int | None = None
+    targets: TargetKeys = ()
+    created_at: datetime = field(default_factory=lambda: datetime.now(UTC))
+    task: asyncio.Task | None = field(default=None, repr=False)
+    report_state: ReportState = "pending"
+    result: str | None = field(default=None, repr=False)
+
+    @property
+    def task_id(self) -> str:
+        return self.ref.task_id
+
+    @property
+    def version(self) -> int:
+        return self.ref.version
+
+    @property
+    def failed_without_report(self) -> bool:
+        """A worker may be cancelled before its coroutine starts or during cleanup."""
+        return self.report_state == "failed" or (
+            self.report_state == "pending" and self.task is not None and self.task.cancelled()
+        )
+
+
+@dataclass(frozen=True, slots=True)
+class InvestigationSnapshot:
+    """Facts known at retirement. No handles, mutable targets, frames or playback rights."""
+
+    ref: InvestigationRef
+    task_type: str
+    request: str = field(repr=False)
+    origin_turn: int | None
+    resumed_from: int | None
+    targets: TargetKeys
+    created_at: datetime
+    retired_at: datetime
+    reason: str
+    execution_done: bool
+    report_state: ReportState
+    result: str | None = field(repr=False)
+
+
+class InvestigationRegistry:
+    """Own one call's records. Admission policy and worker supervision stay in the manager."""
+
+    def __init__(self):
+        self._tasks: dict[str, Investigation] = {}
+        self._history: deque[InvestigationSnapshot] = deque(maxlen=HISTORY_LIMIT)
+        self._version = 0
+        self._closed = False
+
+    @property
+    def version(self) -> int:
+        """The last committed version, including after cancellation."""
+        return self._version
+
+    @property
+    def closed(self) -> bool:
+        return self._closed
+
+    @property
+    def current(self) -> Investigation | None:
+        """Resolve the single-task policy without silently picking among several tasks."""
+        if len(self._tasks) > 1:
+            raise RuntimeError("Multiple active investigations require an explicit reference")
+        return next(iter(self._tasks.values()), None)
+
+    def active_tasks(self) -> tuple[Investigation, ...]:
+        return tuple(self._tasks.values())
+
+    @property
+    def history(self) -> tuple[InvestigationSnapshot, ...]:
+        """Return retired snapshots in retirement order, oldest first."""
+        return tuple(self._history)
+
+    def prepare(
+        self,
+        task_type: str,
+        request: str,
+        *,
+        origin_turn: int | None = None,
+        resumed_from: int | None = None,
+    ) -> Investigation:
+        """Reserve no state until the supervisor successfully schedules the coroutine."""
+        if self._closed:
+            raise RuntimeError("Investigation session closed")
+        return Investigation(
+            InvestigationRef(uuid4().hex, self._version + 1),
+            task_type,
+            request,
+            origin_turn,
+            resumed_from,
+        )
+
+    def register(
+        self,
+        entry: Investigation,
+        *,
+        replacing: InvestigationRef | None = None,
+        reason: str = "replace",
+    ) -> Investigation | None:
+        """Validate before synchronously retiring the previous record and committing the new one."""
+        if self._closed or entry.version != self._version + 1 or entry.task_id in self._tasks:
+            raise ValueError("Invalid or stale investigation registration")
+        previous = None
+        if replacing is not None:
+            previous = self.invalidate(replacing, reason)
+            if previous is None:
+                raise ValueError("Investigation to replace is no longer active")
+        self._tasks[entry.task_id] = entry
+        self._version = entry.version
+        return previous
+
+    def get(self, ref: InvestigationRef) -> Investigation | None:
+        """Look up live records only. History can never authorize an update."""
+        entry = self._tasks.get(ref.task_id)
+        return entry if entry and entry.ref == ref else None
+
+    def is_active(self, ref: InvestigationRef) -> bool:
+        return self.get(ref) is not None
+
+    def mark_submitted(self, ref: InvestigationRef, result: str) -> None:
+        """Keep the final output, including a possible failure explanation."""
+        if entry := self.get(ref):
+            entry.report_state = "submitted"
+            entry.result = result
+
+    def mark_failed(self, ref: InvestigationRef) -> bool:
+        """Only a failure before submission exempts a task from first-frame confirmation."""
+        entry = self.get(ref)
+        if not entry or entry.report_state != "pending":
+            return False
+        entry.report_state = "failed"
+        return True
+
+    def invalidate(self, ref: InvestigationRef, reason: str) -> Investigation | None:
+        """Revoke callbacks and archive once, before the supervisor requests cancellation."""
+        entry = self.get(ref)
+        if entry is None:
+            return None
+        del self._tasks[ref.task_id]
+        self._history.append(
+            InvestigationSnapshot(
+                ref=ref,
+                task_type=entry.task_type,
+                request=entry.request,
+                origin_turn=entry.origin_turn,
+                resumed_from=entry.resumed_from,
+                targets=entry.targets,
+                created_at=entry.created_at,
+                retired_at=datetime.now(UTC),
+                reason=reason,
+                execution_done=entry.task is not None and entry.task.done(),
+                report_state="failed" if entry.failed_without_report else entry.report_state,
+                result=entry.result,
+            )
+        )
+        return entry
+
+    def close(self) -> tuple[Investigation, ...]:
+        """Detach all workers for teardown and forget this call's history."""
+        self._closed = True
+        entries = self.active_tasks()
+        self._tasks.clear()
+        self._history.clear()
+        return entries

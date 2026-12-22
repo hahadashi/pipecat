@@ -12,7 +12,6 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from dataclasses import dataclass
 from time import monotonic
-from typing import Literal
 from uuid import uuid4
 
 from loguru import logger
@@ -58,12 +57,22 @@ from pipecat.workers.llm.backend_llm_worker import BackendToolCall
 if __package__:
     from . import volcengine_investigation_harness as investigation_harness
     from .volcengine_delegation_coordinator import DecisionWindow
+    from .volcengine_investigation_registry import (
+        Investigation,
+        InvestigationRef,
+        InvestigationRegistry,
+    )
     from .volcengine_request_tracker import RequestTracker
     from .volcengine_target_context import Candidate
     from .volcengine_task_definition import delegation_tool
 else:
     import volcengine_investigation_harness as investigation_harness
     from volcengine_delegation_coordinator import DecisionWindow
+    from volcengine_investigation_registry import (
+        Investigation,
+        InvestigationRef,
+        InvestigationRegistry,
+    )
     from volcengine_request_tracker import RequestTracker
     from volcengine_target_context import Candidate
     from volcengine_task_definition import delegation_tool
@@ -83,6 +92,11 @@ class InvestigationResultFrame(LLMMessagesAppendFrame):
     speech: investigation_harness.InvestigationSpeech | None = None
     retry: bool = False
     no_audio_attempts: int = 0
+
+    @property
+    def ref(self) -> InvestigationRef:
+        """Bind callbacks to both the originating task and the admission version."""
+        return InvestigationRef(self.task_id, self.version)
 
 
 @dataclass
@@ -108,7 +122,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
     def __init__(
         self,
         context: LLMContext,
-        is_current: Callable[[int], bool],
+        is_current: Callable[[InvestigationRef], bool],
         queue_speech: Callable[[Frame], Awaitable[None]] | None = None,
         *,
         track_confirms_playback: bool = True,
@@ -366,7 +380,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if isinstance(frame, InvestigationResultFrame):
             if self.delivered_version == frame.version or "audio_playback" in frame.metadata:
                 return
-            if not self._is_current(frame.version):
+            if not self._is_current(frame.ref):
                 investigation_harness.log_benchmark_event(frame.task_id, "dropped")
                 logger.info("investigation version={} event=result_dropped", frame.version)
                 return
@@ -390,7 +404,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
 
     async def accept_speech(self, frame: InvestigationResultFrame) -> bool:
         """Recheck eligibility at TTS ingress, after the report has left the delivery queue."""
-        if not self._is_current(frame.version):
+        if not self._is_current(frame.ref):
             investigation_harness.log_benchmark_event(frame.task_id, "dropped")
             return False
         if (
@@ -413,7 +427,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
 
     def is_speech_current(self, frame: InvestigationResultFrame) -> bool:
         """Check continuation after speech has been accepted for this user turn."""
-        return self._is_current(frame.version) and frame.origin_turn == self._turn
+        return self._is_current(frame.ref) and frame.origin_turn == self._turn
 
     async def update_speech(self, report: InvestigationResultFrame):
         """Send a wakeup to the TTS processor owning the reply."""
@@ -431,7 +445,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if self._awaiting_final is report:
             if report.speech.finished:
                 self._awaiting_final = None
-                if self._is_current(report.version) and report.speech.final_text:
+                if self._is_current(report.ref) and report.speech.final_text:
                     self._retain(report, report.speech.final_text)
                     await self._queue_pending_result()
             return
@@ -476,7 +490,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
 
     def _on_first_frame(self, playback: AudioPlayback):
         attempt = self._attempt
-        if attempt and playback is attempt.playback and self._is_current(attempt.report.version):
+        if attempt and playback is attempt.playback and self._is_current(attempt.report.ref):
             self.delivered_version = attempt.report.version
             self._playback_state = "playing"
             self._log_playback(attempt, "delivered")
@@ -500,7 +514,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
                     m for m in history if not any(m is item for item in report.messages)
                 ]
             )
-        if invalidated or not self._is_current(report.version):
+        if invalidated or not self._is_current(report.ref):
             self._log_playback(attempt, "dropped")
             return
         self._playback_state = "pending"
@@ -778,26 +792,6 @@ class InvestigationUserAggregator(LLMUserAggregator):
             await super()._handle_llm_messages_append(frame)
 
 
-@dataclass
-class Investigation:
-    """The version and supervised execution of an accepted request."""
-
-    version: int
-    task: asyncio.Task | None = None
-    task_type: str = ""
-    task_id: str = ""
-    origin_turn: int | None = None
-    resumed_from: int | None = None
-    report_state: Literal["pending", "submitted", "failed"] = "pending"
-
-    @property
-    def failed_without_report(self) -> bool:
-        """A worker can be cancelled before its coroutine starts, or during cleanup."""
-        return self.report_state == "failed" or (
-            self.report_state == "pending" and self.task is not None and self.task.cancelled()
-        )
-
-
 class InvestigationManager:
     """Manage task versions and adapt harness events to the foreground pipeline."""
 
@@ -823,16 +817,11 @@ class InvestigationManager:
             self._tracker = aggregator.tracker = RequestTracker.for_harnesses(harnesses)
         else:
             self._origin = ContextVar("investigation_origin", default=None)
-        self._version = 0
-        self._current: Investigation | None = None
-
-    def is_current(self, version: int) -> bool:
-        """Return whether this version may still deliver a result."""
-        return self._current is not None and self._current.version == version
+        self.registry = InvestigationRegistry()
 
     def _admission_blocker(self) -> str | None:
         """Reserve the single slot until both execution and first-frame delivery are done."""
-        current = self._current
+        current = self.registry.current
         if current is None:
             return None
         if current.task is None or not current.task.done():
@@ -901,7 +890,7 @@ class InvestigationManager:
     def routing_state(self) -> str:
         """Describe current execution without injecting user text into system instructions."""
         hint = "".join(target.hint() for target in self.targets.values())
-        active = self._current
+        active = self.registry.current
         if not active:
             return "当前没有后台调查。" + hint
         if active.failed_without_report:
@@ -920,7 +909,20 @@ class InvestigationManager:
         )
 
     def invalidate(self, reason: str) -> int | None:
-        """Invalidate the prior result before asking its execution to stop."""
+        """Retire the active task, or forget the entire session on disconnect."""
+        if reason == "disconnected":
+            entries = self.registry.close()
+        else:
+            current = self.registry.current
+            entries = (current,) if current else ()
+            if current:
+                self.registry.invalidate(current.ref, reason)
+        self._reset_request_state(reason)
+        for entry in entries:
+            self._stop(entry, reason)
+        return entries[0].version if entries else None
+
+    def _reset_request_state(self, reason: str):
         if self._tracker and reason in ("cancel", "disconnected"):
             self._tracker.reset(reason)
         self._generation += 1
@@ -928,9 +930,9 @@ class InvestigationManager:
             target.clear_pending()
             if reason in ("cancel", "disconnected"):
                 target.bind((), None)
-        previous, self._current = self._current, None
-        if previous is None:
-            return None
+
+    def _stop(self, previous: Investigation, reason: str):
+        """Revoke delivery before asynchronously cleaning up the detached worker."""
         logger.info(
             "investigation version={} event=invalidated reason={}", previous.version, reason
         )
@@ -940,10 +942,14 @@ class InvestigationManager:
             self._frontend.create_task(
                 self._frontend.cancel_task(previous.task), f"stop-investigation-{previous.version}"
             )
-        return previous.version
 
     async def delegate(self, params: FunctionCallParams):
         """Apply the requested operation before acknowledging it to the LLM."""
+        if self.registry.closed:
+            await params.result_callback(
+                {"status": "stale_request"}, properties=FunctionCallResultProperties(run_llm=False)
+            )
+            return
         operation = params.arguments.get("operation")
         request = params.arguments.get("request")
         request = request.strip() if isinstance(request, str) else ""
@@ -955,8 +961,8 @@ class InvestigationManager:
                 else {"status": "cancelled", "version": cancelled}
             )
             return
+        current = self.registry.current
         if operation == "retry_delivery":
-            current = self._current
             if (
                 current
                 and params.arguments.get("task_type", current.task_type) == current.task_type
@@ -980,9 +986,9 @@ class InvestigationManager:
             return
         # A late inference from this aside cannot replace its own recovery.
         if (
-            self._current
-            and self._current.resumed_from is not None
-            and self._current.origin_turn == self._aggregator.current_turn
+            current
+            and current.resumed_from is not None
+            and current.origin_turn == self._aggregator.current_turn
         ):
             await params.result_callback(
                 {"status": "investigation_in_progress"},
@@ -995,7 +1001,7 @@ class InvestigationManager:
             # would also prevent the existing report from being released.
             logger.info(
                 "investigation version={} event=start_blocked reason={}",
-                self._current.version,
+                current.version,
                 blocker,
             )
             await params.result_callback({"status": blocker})
@@ -1034,7 +1040,8 @@ class InvestigationManager:
             return "disabled"
         operation = tracker.coordinator.recovery_operation(window)
         if (
-            not tracker.can_resume(window)
+            self.registry.closed
+            or not tracker.can_resume(window)
             or not operation
             or window.lookup_cancelled
             or window.queries
@@ -1066,7 +1073,9 @@ class InvestigationManager:
         )
         if not request:
             return "unverified"
-        investigation = self._accept(parent, task_type, request, operation, recovery=window)
+        investigation = self._accept(
+            parent, task_type, request, operation, recovery=window, candidate=candidate
+        )
         target.bind(intent.lookup if intent.lookup_id else intent.presented, candidate)
         intent.resumed_version = investigation.version
         return "accepted"
@@ -1080,17 +1089,26 @@ class InvestigationManager:
         *,
         ids=(),
         recovery: DecisionWindow | None = None,
+        candidate: Candidate | None = None,
     ) -> Investigation:
         """Commit the version and schedule the worker in the same event-loop turn as validation."""
-        investigation = Investigation(
-            self._version + 1,
-            task_type=task_type,
-            task_id=uuid4().hex,
+        previous = self.registry.current
+        investigation = self.registry.prepare(
+            task_type,
+            request,
             origin_turn=self._aggregator.current_turn,
             resumed_from=recovery.intent.turn if recovery else None,
         )
-        # Scheduling may fail during shutdown. Keep the prior task and version intact on failure.
-        work = self._run(parent, investigation, request)
+        # An eager task factory can enter the coroutine inside create_task().
+        # Keep the old record valid until scheduling succeeds and the new one is committed.
+        registered = asyncio.Event()
+
+        async def run_registered():
+            await registered.wait()
+            if self.registry.is_active(investigation.ref):
+                await self._run(parent, investigation)
+
+        work = run_registered()
         try:
             investigation.task = self._frontend.create_task(
                 work, f"investigation-{investigation.version}"
@@ -1098,11 +1116,21 @@ class InvestigationManager:
         except Exception:
             work.close()
             raise
-        if not recovery and (target := self.targets.get(task_type)):
-            target.accepted()
-        self.invalidate(operation)
-        self._current = investigation
-        self._version = investigation.version
+        try:
+            self.registry.register(
+                investigation, replacing=previous.ref if previous else None, reason=operation
+            )
+        except Exception:
+            investigation.task.cancel()
+            raise
+        registered.set()
+        if candidate:
+            investigation.targets = ((candidate.source, candidate.key),)
+        elif target := self.targets.get(task_type):
+            investigation.targets = tuple((item.source, item.key) for item in target.accepted())
+        self._reset_request_state(operation)
+        if previous:
+            self._stop(previous, operation)
         if self._tracker:
             if not recovery and self._tracker.coordinator:
                 self._tracker.coordinator.accepted(
@@ -1127,29 +1155,32 @@ class InvestigationManager:
         )
         logger.info(
             "investigation version={} event=accepted operation={} task_type={}",
-            self._version,
+            investigation.version,
             operation,
             task_type,
         )
         return investigation
 
-    async def _run(self, parent: PipelineWorker, investigation: Investigation, request: str):
-        version = investigation.version
+    async def _run(self, parent: PipelineWorker, investigation: Investigation):
+        ref = investigation.ref
+        version = ref.version
         speech_frame: InvestigationResultFrame | None = None
 
         async def publish(event: investigation_harness.InvestigationEvent) -> None:
             nonlocal speech_frame
             if isinstance(event, BackendToolCall):
                 # Cancellation events clear tool rows even after a task was invalidated.
-                if self.is_current(version) or event.phase == "cancelled":
+                if self.registry.is_active(ref) or event.phase == "cancelled":
                     await self._frontend.push_frame(event.to_frame())
+            elif not self.registry.is_active(ref):
+                logger.info("investigation version={} event=result_dropped", version)
             elif isinstance(event, investigation_harness.InvestigationConclusion):
-                await self._deliver(version, event.result, spoken_text=event.spoken_text)
+                await self._deliver(ref, event.result, spoken_text=event.spoken_text)
             elif speech_frame is not None and speech_frame.speech is event:
                 if event.accepted and event.finished and event.final_text:
-                    investigation.report_state = "submitted"
+                    self.registry.mark_submitted(ref, event.final_text)
                 await self._aggregator.update_speech(speech_frame)
-            elif self.is_current(version) and not event.finished:
+            elif not event.finished:
                 speech_frame = InvestigationResultFrame(
                     messages=[],
                     version=version,
@@ -1164,24 +1195,23 @@ class InvestigationManager:
         try:
             await self._harnesses[investigation.task_type].run(
                 parent,
-                request,
-                task_id=investigation.task_id,
+                investigation.request,
+                task_id=ref.task_id,
                 version=version,
-                is_current=lambda: self.is_current(version),
+                is_current=lambda: self.registry.is_active(ref),
                 emit=publish,
             )
         except (Exception, asyncio.CancelledError):
             # Pipecat's task wrapper logs worker failures and can return normally.
             # A cleanup error must never retire a report already handed to delivery.
-            if self.is_current(version) and investigation.report_state == "pending":
-                investigation.report_state = "failed"
+            if self.registry.mark_failed(ref):
                 logger.warning("investigation version={} event=failed_without_report", version)
             raise
 
-    async def _deliver(self, version: int, result: str, *, spoken_text: str = ""):
-        current = self._current
-        if current is None or current.version != version:
-            logger.info("investigation version={} event=result_dropped", version)
+    async def _deliver(self, ref: InvestigationRef, result: str, *, spoken_text: str = ""):
+        current = self.registry.get(ref)
+        if current is None:
+            logger.info("investigation version={} event=result_dropped", ref.version)
             return
         frame = InvestigationResultFrame(
             messages=[
@@ -1191,12 +1221,12 @@ class InvestigationManager:
                 }
             ],
             run_llm=True,
-            version=version,
-            task_id=current.task_id,
+            version=ref.version,
+            task_id=ref.task_id,
             origin_turn=current.origin_turn,
             spoken_text=spoken_text,
         )
         # Preserve the result while moving it to the TTS gate. Playback itself is interruptible.
         frame.interruptible = False
         await self._aggregator.queue_frame(frame)
-        current.report_state = "submitted"
+        self.registry.mark_submitted(ref, result)

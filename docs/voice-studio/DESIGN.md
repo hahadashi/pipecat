@@ -23,12 +23,13 @@ flowchart TD
     User -.->|插话且有 GitHub 候选| Coordinator("独立仲裁与委派协调")
     LLM -.->|前台处理状态| Coordinator
     Coordinator -->|可选补派| Manager
+    Manager <-->|登记 · 校验 · 归档| Registry("通话内任务注册表")
     Manager --> Harness("InvestigationHarness")
     Harness <-->|工具事件与汇报| Worker("后台 Worker · 独立上下文")
     Worker <-->|代码调查| Git("GitHub 只读工具")
     Worker <-->|网页调查| Web("Brave MCP 或 HTTP API")
     Web -.->|仅后台新回包| Evidence("本次调查的证据统计")
-    Harness -->|管理器附加版本与话轮| Gate("助手聚合器检查交付条件")
+    Harness -->|管理器绑定任务 ID、版本与话轮| Gate("助手聚合器检查交付条件")
     Gate -->|同轮口语稿或首帧前保留的完整稿| TTS
     Gate -->|前台重述| History
     TTS --> Out("SmallWebRTC 输出")
@@ -40,7 +41,7 @@ flowchart TD
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class STT,LLM,TTS,History,Context front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class Manager,Harness,Worker,Evidence task
+    class Manager,Registry,Harness,Worker,Evidence task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
     class Gate decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
@@ -137,12 +138,13 @@ flowchart TD
     R("协调器建议补派") --> Z{"请求与目标有效且允许新建？"}
     Z -->|否| S("保留前台处理结果")
     Z -->|是| H
-    H --> W("Harness 启动后台调查")
+    H --> J("注册表提交新记录并归档前项")
+    J --> W("Harness 启动后台调查")
     classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class D,K,Q front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class H,W task
+    class H,J,W task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
     class M,V,P,Z decision
     classDef stop fill:#FFECEE,stroke:#DE8B96,color:#902D41,stroke-width:1.4px,rx:12,ry:12
@@ -168,6 +170,8 @@ flowchart TD
 两条路径共用 `InvestigationManager._admission_blocker()`。程序核对执行任务是否已结束，以及 `delivered_version` 是否等于 A 的版本。结果从暂存区移到合成队列时，暂存区可能为空。只有该版本汇报的服务端首帧能确认交付，受理确认语、合成首包、其他版本的音频都不算。首帧发出且执行结束后，无须等整段播完。
 
 被拦截的 B 不分配任务 ID 和版本，不排队。A 仍按原规则等待前台空闲。若 A 提交了失败说明后才在清理资源时异常退出，这段说明也受保护。明确取消或挂断会使 A 失效。
+
+阶段 4.1.1 已将执行记录迁入[任务注册表](#任务注册表与交付状态)，继续遵循上表。
 
 ### 插话发生在受理前还是受理后
 
@@ -272,7 +276,8 @@ flowchart TD
 | 组件 | 拥有的状态 | 决策与输出 |
 | --- | --- | --- |
 | 前台 LLM 和用户聚合器 | 通话上下文、当前用户话轮 | 选择直接回答、前台工具或 `delegate`。委派时写清任务类型、调查目标和用户要求。 |
-| `InvestigationManager` | 当前调查、`version`、`task_id`、`origin_turn` | 受理、失效、取消和替换。将工具事件发回工作台，将候选口语稿或结论交给助手聚合器。 |
+| `InvestigationManager` | 请求代次、目标上下文、委派策略 | 决定受理、取消和替换。调度 Worker，转发工具事件和汇报。 |
+| `InvestigationRegistry` | 有效调查、任务标识、版本、执行句柄和只读历史 | 管理一次通话的登记和退出，校验任务 ID 与版本。历史记录不参与受理和交付。 |
 | `InvestigationHarness` | 每次调查的预算、缓存、在途工具和候选汇报 | 管理 Worker 生命周期、限制取证、观察流式文本并在结束时回收资源。 |
 | `BackendLLMWorker` | 本次调查的独立 `LLMContext` | 根据调查请求及实际返回的工具结果决定下一步，生成可播报的结论。 |
 | `InvestigationAggregator` 和 `InvestigationTTS` | 当前话轮、前台回复、待交付结论、合成上下文 | 在前台空闲时重新校验版本，选择直接合成或交给前台模型重述。 |
@@ -397,6 +402,91 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 
 [自动录音回放](README.md#自动录音回放)位于通话链路之外。独立客户端持续发送麦克风音频，观察服务日志决定何时送入第二段录音。它以同机时间对齐 ASR 开口、服务端事件、RTVI 工具通知和接收音频。每通使用独立服务实例，按调查 ID 区分任务，按版本核对失效，按播放尝试编号核对放行、首帧和播完。连接关闭后的清理事件不参与判定。单独记录触发与实际开口的时差，使错过插话窗口的样本可以与交付错误分开排查。
 
+## 任务注册表与交付状态
+
+**4.1.1 已实施，4.1.2 和 4.1.3 待实施。** 单任务行为以 `974a96c1b` 为基线。执行记录与历史已迁入注册表，交付状态仍由聚合器持有。每通电话仍只受理一项有效调查，工作台、`delegate` 回执、前台提示词和部署配置保持不变。4.1 不排队、不开放并发，不新增模型推理和工具调用。
+
+### 状态归谁管理
+
+每通电话的调查管理器创建一个 `InvestigationRegistry`，交付聚合器通过回调查询有效性。注册表只同步管理记录，不启动 Worker、不操作 TTS，也不做语义判断。
+
+```mermaid
+%%{init: {"flowchart":{"curve":"basis","nodeSpacing":24,"rankSpacing":44,"padding":14}}}%%
+flowchart LR
+    F("前台委派") --> M("调查管理器")
+    C("协调器补派") --> M
+    M -->|登记与失效| R("通话内任务注册表")
+    M -->|每次受理独立运行| H("Harness")
+    H -->|管理器按原任务回传| G("交付聚合器")
+    R --> E("执行记录<br/>任务句柄 · 汇报提交状态")
+    G --> D("聚合器内交付状态<br/>待播稿 · 首帧 · 重试")
+    R -.->|退出当前调查时归档| S("本通电话只读历史<br/>最近 10 项")
+    G -.->|按 ID 和版本核验| R
+    G -->|前台空闲后放行| P("本通电话唯一播放尝试")
+    P -->|绑定本次标识| T("TTS 与输出音轨")
+    T -.->|首帧确认| G
+    classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
+    classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,rx:12,ry:12
+    classDef task fill:#FFF3D7,stroke:#DFA849,color:#774407,rx:12,ry:12
+    classDef voice fill:#E0F6EE,stroke:#59B399,color:#115344,rx:12,ry:12
+    class F,C front
+    class M,R,E,D task
+    class G,P,T voice
+    linkStyle default stroke:#8195AE,stroke-width:1.6px
+```
+
+| 范围 | 4.0 基线 | 4.1.1 现状与后续计划 |
+| --- | --- | --- |
+| 通话内有效调查 | 管理器的 `_current` | 注册表按 `task_id` 保存 `Investigation`。单任务策略只允许零项或一项有效记录。按任务类型查找会混淆两次 GitHub 调查。 |
+| 会话内历史 | 被移除的调查无法再通过管理器查询 | 注册表单独保存[只读快照](#会话内轻量历史归档)。占用、回调有效性和播报判断只查当前记录。 |
+| 执行记录 | `Investigation.task`、`report_state` | 继续使用原任务句柄判断是否仍在执行。单独记录汇报是否已提交，保留 `failed_without_report`。避免再维护一个可能与句柄不一致的完成标志。 |
+| 交付记录 | 聚合器的 `_pending_result`、`_awaiting_final`、`delivered_version`、`_playback_state` 和帧中的无音频次数 | 4.1.1 保留聚合器中的交付状态。4.1.2 计划为每个 `Investigation` 建立一份 `DeliveryState`，保存待交付帧、等待定稿的流式帧、已确认的播放尝试号、播放状态和无音频次数。确认首帧后，即使停播或播完，已交付事实也保留。 |
+| 通话与播放 | `_turn`、`_reply_id`、`_attempt`、`_attempt_number` | 继续由聚合器管理话轮、前台占用和唯一正在播放的尝试。一次尝试绑定一个任务和一个 `AudioPlayback` 对象。 |
+| 用户请求 | `_generation`、目标快照、`RequestTracker` | 保留会话级请求校验。开口可使旧推理过期，不能据此删除已经受理的调查。候选列表和澄清仍由各业务的目标上下文负责。 |
+
+### 如何确认回调属于哪项调查
+
+- **一次受理**生成一个新的 `task_id` 和一个通话内递增的 `version`，两者组成不可变的 `InvestigationRef`。明确替换也创建新 ID 和版本，沿用 4.0 日志与回放语义。按 ID 查找后必须核对版本。不同通话都可能从版本 1 开始。
+- **一次汇报尝试**沿用相同的任务标识，分配新的 `attempt` 和播放对象。延迟到达的首帧、合成结束和流式更新只能作用于仍有效的任务及匹配的尝试或原稿对象。旧尝试与新尝试即便属于同一任务也不能混用。
+- **一次前台推理**继续绑定话轮、请求代次和候选快照。工具调用 ID 只关联这次工具回执。任务标识由程序生成并传递，无需前台模型猜测或填写。
+
+### 受理、回传与释放
+
+1. **受理。** 保留普通新建和补派各自的来源、目标、时限检查，共用[占用判断](#阶段-40-单任务受理规则)。普通新建先判断占用，再进入目标澄清。`prepare` 生成候选记录，调度成功后 `register` 在同一事件循环内同步完成旧记录归档和版本切换。Worker 等待登记完成通知后再核验任务引用，避免启用立即调度时在登记前进入 Harness。调度失败则关闭未启动的协程，原记录、版本、目标和待播稿全部保留。被拒的 B 不进入注册表。
+2. **回传。** Worker 持有受理时的引用。收到结论、流式定稿、放行至 TTS、确认首帧前分别核对归属。帧可能正在队列间移动，待播字段为空不能证明交付。只有服务端输出该次汇报的首帧才写入交付记录。确认语和插问答复不计入。
+3. **插话。** 开口先撤销该次播放。首帧前保留有效文字稿，流式稿尚未定稿时等待同一稿件完成。首帧后清除剩余音频，不自动续播。若 A 的首句已播但后台仍在生成，独立 B 仍被拦截。若 B 正式委派前 A 已退出，按委派当时的状态重新判断。
+4. **异常。** 只有明确异常退出且未提交汇报才免除首帧等待。任务若已提交失败说明，仍保护该说明。两次合成结束都没有首帧时暂停，明确重播沿用原调查并只增加一次尝试。重复结束通知只计一次，单纯插话不计失败。
+5. **释放。** 执行已结束且已确认首帧后即可受理 B，无须等 A 播完。暂留 A 供进度询问和播放结束回调使用。下次成功受理或明确取消时，将 A 从当前记录转为只读快照。替换时先校验并保证新任务调度成功，再撤销 A 的交付资格、归档、清理旧稿并请求取消旧 Worker。挂断直接清空本通电话的当前记录和历史，迟到事件不能重新登记任务。
+
+### 会话内轻量历史归档
+
+**4.1.1 已实施。** 归档发生在一项调查退出当前记录时。执行结束、汇报首帧、整段播完都不单独触发归档。这样既能保留最后一次调查的进度信息，又能防止尚未开播的结论提前失去交付资格。
+
+| 事件 | 当前记录 | 历史记录 |
+| --- | --- | --- |
+| A 已结束，结论待播或暂停重试 | 保留 A，阻止独立新建 | 不变 |
+| A 已开播，执行仍在收尾 | 保留 A，阻止独立新建 | 不变 |
+| A 已结束且已开播，或异常退出且没有汇报 | 暂留 A，允许受理 B | B 成功受理时才归档 A |
+| 明确取消 A 或成功改查 B | 撤销 A，有新任务则登记 B | 归档 A 一次，记录退出原因 |
+| B 被拒、校验失败或调度失败 | A 不变 | 不新增 A 或 B 的快照 |
+| 通话断开 | 清空 | 清空，不跨通话恢复 |
+
+- **快照内容。** 保存任务 ID、版本、类型、受理轮次、补派来源轮次、交给 Harness 的调查要求、经校验的目标来源和 ID、创建与退出时间、退出时执行句柄是否结束、汇报提交状态及退出原因。普通委派可保存多个目标，补派保留已核验的候选，未确定目标时留空。普通结论取 `InvestigationConclusion.result`，流式汇报只取通过复核的 `final_text`。未定稿时留空。失败说明也可能已提交，缺少明确状态时不推断调查成功。4.1.2 再补充交付状态，首帧不能证明整段已播完。
+- **隔离和容量。** 通过 `registry.history` 读取本通电话最近 10 项只读快照，按退出先后排列，超限时淘汰最早一项。只复制必要数据，不持有 Worker、异步句柄、音频、帧对象、工具原始回包或完整模型上下文。历史查询和有效性校验使用不同接口。归档后同一引用的迟到事件不得改写快照、恢复任务或触发播报。
+- **使用范围。** 4.1.1 仅允许程序内部读取快照，不自动注入前台提示词，不增加模型调用，不写入数据库。可通过自然语言指定某次历史调查并追问的能力留待 4.4 设计。
+
+### 迁移与验收
+
+| 步骤 | 变更范围 | 通过条件 |
+| --- | --- | --- |
+| 4.1.1 执行与归档（离线通过） | 在[调查管理器](../../examples/voice/volcengine_investigations.py)引入引用、注册表和历史快照，迁移 `_accept`、`invalidate`、`resume`、`routing_state`。保留现有首帧判断。 | 同轮竞争最多受理一次。启动失败不消耗版本，改查失败不归档，补派不覆盖已受理任务。重复取消只归档一次。第 11 项归档时淘汰最早一项，迟到回调不污染快照，不同通话相互隔离。 |
+| 4.1.2 交付记录 | 在[通话组装入口](../../examples/voice/volcengine-cascade.py)注入同一注册表。聚合器按任务迁移待播、定稿、首帧及重试状态，播放出口仍然唯一。 | 即使人为交错 A 的迟到定稿、旧尝试首帧和 B 的结束事件，也不能错播、重复交付或误放行。暂停重试次数不能带入下一项。 |
+| 4.1.3 清理与回归 | 复核交付迁移后的状态归属，清理残余的私有交付字段依赖。保留日志、工具回执和[回放分析](../../scripts/volcengine_replay/checks.py)的字段含义。 | 两种业务的四种先后组合、普通新建与补派、开关关闭、取消、改查和挂断均与 4.0 一致。连续多次替换后，当前记录最多一项，历史最多 10 项，挂断后两者均为空。 |
+
+每步单独运行[注册表测试](../../tests/test_volcengine_registry.py)、[受理测试](../../tests/test_volcengine_admission.py)、[补派测试](../../tests/test_volcengine_resume.py)和[播放测试](../../tests/test_volcengine_playback.py)，最后执行[完整回归](AGENTS.md#离线回归)。用相同的模拟模型输出和工具回执对比任务数、推理次数、实际外发查询及交付事件。真人验收分别说“另外查一项”和“改查第一笔”，核对模型选择与最终播报。任一步偏离 4.0 就在该步修正或回退。
+
+**后续边界。** 4.2 再开放并发执行。开放前须能分别暂存两项结果并通过单一出口依次播报，防止两项同时完成时互相覆盖。4.3 再细化交付顺序与优先级。4.4 处理多任务指代和指定修改，4.5 评估总预算与资源限制。
+
 ## Harness 通用化方向
 
 **已实现。** 按来源绑定已发现的处理函数，工具齐全的任务独立注册。前台看到一个带类型的 `delegate`，每种类型对应一个 Harness，每次运行创建单独的 Worker、证据策略与缓存。切换目标前先验证类型和请求，校验失败时原任务继续。
@@ -454,6 +544,7 @@ flowchart TD
 | [volcengine_delegation_coordinator.py](../../examples/voice/volcengine_delegation_coordinator.py) | 汇合语义仲裁、前台处理和候选证据，按模式记录建议或提交恢复请求。 |
 | [volcengine_intent_arbitration.py](../../examples/voice/volcengine_intent_arbitration.py) | 独立请求、结构化分类、结果校验、超时和过期丢弃。 |
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
+| [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 通话内任务引用、执行记录、有效性校验和历史快照。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付。 |
 | [volcengine_output_guard.py](../../examples/voice/volcengine_output_guard.py) | 前台和后台的流式 DSML 拦截、澄清问句检查和兜底。 |
 | [volcengine_target_context.py](../../examples/voice/volcengine_target_context.py) | 展示顺序、已受理调查的候选快照、选中项、提及项、澄清状态与[请求快照](HARNESS.md#阶段-23-的请求隔离)。详见[委派前目标校验](HARNESS.md#阶段-21-的目标校验)。 |
