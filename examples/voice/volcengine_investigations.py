@@ -99,6 +99,14 @@ class InvestigationResultFrame(LLMMessagesAppendFrame):
         return InvestigationRef(self.task_id, self.version)
 
 
+@dataclass(slots=True)
+class _ReportReservation:
+    """A result selected for the aggregator or TTS queue, before a playback exists."""
+
+    report: InvestigationResultFrame
+    sent_to_tts: bool = False
+
+
 @dataclass(frozen=True, slots=True)
 class _ReportAttempt:
     """One delivery of a report, distinct from the underlying investigation."""
@@ -132,6 +140,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self.registry = registry
         self._queue_speech = queue_speech
         self._track_confirms_playback = track_confirms_playback
+        self._ready_sequence = 0
+        self._reservation: _ReportReservation | None = None
         self._attempt: _ReportAttempt | None = None
         self._attempt_number = 0
         self.on_playback_finished: Callable[[InvestigationRef], None] | None = None
@@ -144,6 +154,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._input_open = False
         self._waiting_for_reply = False
         self._reply_id = 0
+        self._reply_playback: AudioPlayback | None = None
         self._reply_turn = 0
         self._reply_has_tools = False
         self._reply_tool_ids: set[str] = set()
@@ -185,6 +196,9 @@ class InvestigationAggregator(LLMAssistantAggregator):
     def start_user_input(self) -> int:
         """Close delivery as soon as the user starts, before the transcript arrives."""
         self._turn += 1
+        # An in-transit report is still held on its entry. Recheck its route
+        # after this turn, even if the old queue has not drained yet.
+        self._reservation = None
         self._interrupt_report()
         # An empty synthesis can retry after a new turn, never on its own stop event.
         for entry in self.registry.active_tasks():
@@ -203,23 +217,32 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._input_open = False
         if not has_reply:
             self._waiting_for_reply = False
-        await self._queue_pending_result()
+        await self.recheck_delivery()
 
-    def discard_result(self, entry: Investigation) -> None:
-        """Revoke only the retired record, which is no longer in the registry."""
+    def discard_result(self, entry: Investigation) -> bool:
+        """Revoke this record and signal when another report needs a wakeup."""
+        freed = False
+        if self._reservation and self._reservation.report.ref == entry.ref:
+            self._reservation = None
+            freed = True
         if self._attempt and self._attempt.ref == entry.ref:
             self._interrupt_report(invalidated=True)
+            freed = True
         state = entry.delivery
         if state.awaiting_final or state.pending_result:
             investigation_harness.log_benchmark_event(entry.task_id, "dropped")
             logger.info("investigation version={} event=result_dropped", entry.version)
             state.awaiting_final = state.pending_result = None
+        return freed and any(
+            other.delivery.pending_result is not None for other in self.registry.active_tasks()
+        )
 
     async def observe_llm_output(self, _llm: LLMService, frame: Frame):
         """Tag response boundaries before TTS and the output transport buffer them."""
         if isinstance(frame, LLMFullResponseStartFrame):
             self._tracked_reply_turn = None
             self._reply_id = frame.id
+            self._reply_playback = frame.metadata.get("audio_playback")
             self._reply_turn = self._turn
             self._reply_has_tools = False
             self._reply_tool_ids.clear()
@@ -331,6 +354,17 @@ class InvestigationAggregator(LLMAssistantAggregator):
             ):
                 return
             self._reply_drained = True
+            # An empty restatement never starts synthesis. Only the matching
+            # reply's own drain can stand in for its missing TTS stop.
+            if (
+                not self._reply_has_spoken_text
+                and not self._reply_has_tools
+                and self._attempt
+                and self._attempt.mode == "foreground_llm"
+                and not self._attempt.playback.started
+            ):
+                self._finish_playback(self._reply_playback)
+            self._reply_playback = None
             if self.tracker and self._reply_has_spoken_text and not self._reply_has_tools:
                 self.tracker.answered(self._tracked_reply_turn)
         elif (
@@ -342,8 +376,12 @@ class InvestigationAggregator(LLMAssistantAggregator):
             and self.can_reuse_confirmation(frame.tool_call_id)
         ):
             self._delegate_receipt_completed = True
-        elif isinstance(frame, (BotStoppedSpeakingFrame, UserStoppedSpeakingFrame)):
-            await self._queue_pending_result()
+        elif isinstance(
+            frame, (BotStoppedSpeakingFrame, UserStoppedSpeakingFrame, TTSStoppedFrame)
+        ):
+            # TTS can stop without ever producing a bot-speaking event. Check
+            # again after the native aggregator has updated its speaking flags.
+            await self.recheck_delivery()
             return
         else:
             return
@@ -354,7 +392,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
             and (not self._reply_has_tools or self._delegate_receipt_completed)
         ):
             self._waiting_for_reply = False
-            await self._queue_pending_result()
+            await self.recheck_delivery()
 
     def _can_deliver(self) -> bool:
         return not (
@@ -378,21 +416,66 @@ class InvestigationAggregator(LLMAssistantAggregator):
             or (not frame.retry and self._prepared_speech_callback(frame) is not None)
         )
 
-    async def _queue_pending_result(self) -> None:
-        if self._attempt is not None:
-            return
+    def _expired_draft(self, frame: InvestigationResultFrame) -> bool:
+        """Only an unclaimed draft from the current turn can start streaming."""
+        return frame.speech is not None and (
+            frame.speech.finished or frame.speech.accepted or frame.origin_turn != self._turn
+        )
+
+    def _reserve_next(self) -> _ReportReservation | None:
+        """Choose one eligible result before yielding to either asynchronous queue."""
+        if self._attempt is not None or self.registry.closed:
+            return None
+        if self._reservation:
+            reserved = self._reservation.report
+            if self.registry.is_active(reserved.ref) and not self._expired_draft(reserved):
+                return None
+            self._reservation = None
+
+        candidates = []
         for entry in self.registry.active_tasks():
             state = entry.delivery
             frame = state.pending_result
+            if frame is None or frame.ref != entry.ref:
+                continue
+            if self._expired_draft(frame):
+                # A stream that never started is superseded by a separate
+                # reviewed conclusion. Never block another ready report on it.
+                state.pending_result = None
+                state.ready_sequence = None
+                continue
             if (
-                frame is not None
-                and frame.ref == entry.ref
+                state.ready_sequence is not None
                 and state.can_release
                 and self._can_deliver_result(frame)
             ):
-                state.pending_result = None
-                await self.queue_frame(frame)
-                return
+                candidates.append((state.ready_sequence, entry.version, frame))
+        if not candidates:
+            return None
+        sequence, version, frame = min(candidates)
+        self._reservation = _ReportReservation(frame)
+        logger.debug(
+            "investigation version={} event=result_reserved ready_sequence={}", version, sequence
+        )
+        return self._reservation
+
+    async def _enqueue_reserved(self, reservation: _ReportReservation) -> None:
+        """Retain the result on its owner until the selected route actually claims it."""
+        try:
+            if reservation.sent_to_tts:
+                assert self._queue_speech is not None
+                await self._queue_speech(reservation.report)
+            else:
+                await self.queue_frame(reservation.report)
+        except (Exception, asyncio.CancelledError):
+            if self._reservation is reservation:
+                self._reservation = None
+            raise
+
+    async def recheck_delivery(self) -> None:
+        """Wake one ready result when both the foreground and output channel permit it."""
+        if reservation := self._reserve_next():
+            await self._enqueue_reserved(reservation)
 
     def _eligible_delivery(self, frame: InvestigationResultFrame) -> DeliveryState | None:
         """Validate again at each queue boundary, including the last hop into TTS."""
@@ -410,43 +493,65 @@ class InvestigationAggregator(LLMAssistantAggregator):
             return None
         return state
 
+    async def _offer_report(
+        self, frame: InvestigationResultFrame, *, at_tts: bool = False
+    ) -> DeliveryState | None:
+        """Apply the same ordering and ownership checks to arrivals and queued retries."""
+        state = self._eligible_delivery(frame)
+        if state is None:
+            return None
+        if self._expired_draft(frame):
+            await self.recheck_delivery()
+            return None
+        reserved = self._reservation
+        if reserved and reserved.report is frame:
+            if reserved.sent_to_tts and not at_tts:
+                return None
+            if self._can_deliver_result(frame):
+                return state
+            self._reservation = None
+        # An unclaimed draft can expire while the foreground is still busy.
+        # A replacement must not jump ahead using that draft's arrival time.
+        if state.ready_sequence is None or (
+            state.pending_result is not None and self._expired_draft(state.pending_result)
+        ):
+            self._ready_sequence += 1
+            state.ready_sequence = self._ready_sequence
+        state.pending_result = frame
+        chosen = self._reserve_next()
+        if chosen and chosen.report is frame:
+            return state
+        investigation_harness.log_benchmark_event(frame.task_id, "held")
+        logger.info("investigation version={} event=result_held", frame.version)
+        if chosen:
+            await self._enqueue_reserved(chosen)
+        return None
+
     async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
         if isinstance(frame, InvestigationResultFrame):
-            state = self._eligible_delivery(frame)
+            state = await self._offer_report(frame)
             if state is None:
                 return
-            if frame.speech is not None and (
-                frame.speech.finished or frame.origin_turn != self._turn
-            ):
-                return
-            if self._attempt is not None or not self._can_deliver_result(frame):
-                investigation_harness.log_benchmark_event(frame.task_id, "held")
-                state.pending_result = frame
-                logger.info("investigation version={} event=result_held", frame.version)
-                return
-            queue_speech = self._prepared_speech_callback(frame)
-            if queue_speech is not None:
-                await queue_speech(frame)
+            if self._prepared_speech_callback(frame) is not None:
+                assert self._reservation is not None
+                self._reservation.sent_to_tts = True
+                await self._enqueue_reserved(self._reservation)
                 return
             self._release(frame, state, "foreground_llm")
         await super()._handle_llm_messages_append(frame)
 
     async def accept_speech(self, frame: InvestigationResultFrame) -> bool:
         """Claim the single playback channel synchronously before starting synthesis."""
-        state = self._eligible_delivery(frame)
+        if not frame.retry and frame.origin_turn != self._turn:
+            if frame.speech is None and self._eligible_delivery(frame):
+                await self.queue_frame(frame)
+            else:
+                await self.recheck_delivery()
+            return False
+        state = await self._offer_report(frame, at_tts=True)
         if state is None:
             return False
-        if self._attempt is not None:
-            state.pending_result = frame
-            return False
-        if (not frame.retry and frame.origin_turn != self._turn) or not self._can_deliver_result(
-            frame
-        ):
-            await self.queue_frame(frame)
-            return False
         if frame.speech is not None:
-            if frame.speech.finished or frame.speech.accepted:
-                return False
             frame.speech.accepted = True
         self._release(frame, state, "prepared_stream" if frame.speech else "prepared_text")
         return True
@@ -474,18 +579,22 @@ class InvestigationAggregator(LLMAssistantAggregator):
                 state.awaiting_final = None
                 if speech.final_text:
                     self._retain(state, report, speech.final_text)
-                    await self._queue_pending_result()
                 else:
                     # The rejected draft's stop must not block a new reviewed report.
                     state.playback_state = "pending"
+                    state.ready_sequence = None
+                await self.recheck_delivery()
             return
         if not self.is_speech_current(report):
             return
         if speech.finished and not speech.final_text and not state.delivered:
             # A new tool superseded the draft. Close its TTS context without retrying it.
+            state.ready_sequence = None
             self._interrupt_report(invalidated=True)
         if self._queue_speech:
             await self._queue_speech(InvestigationSpeechUpdate(report))
+        if not self._attempt:
+            await self.recheck_delivery()
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         """Bind only the upstream request containing the report to its playback."""
@@ -515,6 +624,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         )
 
     def _release(self, frame: InvestigationResultFrame, state: DeliveryState, mode: str) -> None:
+        self._reservation = None
         self._attempt_number += 1
         playback = AudioPlayback(self._on_first_frame)
         self._attempt = _ReportAttempt(frame.ref, frame, playback, mode, self._attempt_number)
@@ -591,6 +701,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         speech = report.speech
         if state is not None and speech and speech.finished and not speech.final_text:
             state.playback_state = "pending"
+            state.ready_sequence = None
             state = None
         if state is None:
             self._log_playback(attempt, "dropped")
@@ -894,7 +1005,7 @@ class InvestigationManager:
         aggregator.tracker = RequestTracker.for_harnesses(harnesses)
         aggregator.on_playback_finished = self._retire_finished if max_concurrent > 1 else None
         self.registry = aggregator.registry
-        self._stopping: set[asyncio.Task] = set()
+        self._cleanup: set[asyncio.Task] = set()
 
     def _admission_blocker(self) -> str | None:
         """Count occupied slots independently of records retained for playback."""
@@ -916,7 +1027,7 @@ class InvestigationManager:
             return
         reason = "failed" if entry.failed_without_report else "completed"
         self.registry.invalidate(ref, reason)
-        self._aggregator.discard_result(entry)
+        self._discard(entry)
         investigation_harness.log_benchmark_event(entry.task_id, "retired", reason=reason)
 
     def tool(self) -> FunctionSchema:
@@ -1008,8 +1119,8 @@ class InvestigationManager:
     async def close(self) -> None:
         """Revoke the call and drain cancellations from both retirement and disconnect."""
         self.invalidate("disconnected")
-        if self._stopping:
-            await asyncio.gather(*self._stopping)
+        if self._cleanup:
+            await asyncio.gather(*self._cleanup)
 
     def _reset_request_state(self, reason: str):
         if self._aggregator.tracker and reason in ("cancel", "disconnected"):
@@ -1032,20 +1143,30 @@ class InvestigationManager:
                     continue
                 target.bind((), None)
 
+    def _discard(self, entry: Investigation) -> None:
+        """A revoked reservation or synthesis may never produce a matching stop frame."""
+        freed = self._aggregator.discard_result(entry)
+        if self._max_concurrent > 1 and freed:
+            wake = self._frontend.create_task(
+                self._aggregator.recheck_delivery(), f"recheck-after-{entry.version}"
+            )
+            self._cleanup.add(wake)
+            wake.add_done_callback(self._cleanup.discard)
+
     def _stop(self, previous: Investigation, reason: str):
         """Revoke delivery before asynchronously cleaning up the detached worker."""
         logger.info(
             "investigation version={} event=invalidated reason={}", previous.version, reason
         )
         investigation_harness.log_benchmark_event(previous.task_id, "invalidated", reason=reason)
-        self._aggregator.discard_result(previous)
+        self._discard(previous)
         if previous.task is not None and not previous.execution_done:
             # Keep normal turn processing non-blocking. Only call teardown waits for cleanup.
             stopping = self._frontend.create_task(
                 self._frontend.cancel_task(previous.task), f"stop-investigation-{previous.version}"
             )
-            self._stopping.add(stopping)
-            stopping.add_done_callback(self._stopping.discard)
+            self._cleanup.add(stopping)
+            stopping.add_done_callback(self._cleanup.discard)
 
     async def delegate(
         self, params: FunctionCallParams, *, target_ref: InvestigationRef | None = None

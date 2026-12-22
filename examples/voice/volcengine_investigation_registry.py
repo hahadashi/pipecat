@@ -42,6 +42,7 @@ class DeliveryState:
         playback_state: Last observed state of this report.
         no_audio_attempts: Number of attempts that ended without a first frame.
         retry_requested: Explicit permission for another try after automatic retries stop.
+        ready_sequence: Call-local order of the first eligible report, retained across retries.
     """
 
     pending_result: "InvestigationResultFrame | None" = field(default=None, repr=False)
@@ -50,6 +51,7 @@ class DeliveryState:
     playback_state: PlaybackState = "pending"
     no_audio_attempts: int = 0
     retry_requested: bool = False
+    ready_sequence: int | None = None
 
     @property
     def delivered(self) -> bool:

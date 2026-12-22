@@ -41,8 +41,10 @@ WEB = BRAVE_RESEARCH.name
 class Session:
     """Use real admission and delivery with a controlled worker and output track."""
 
-    def __init__(self, run, *, max_concurrent=1):
-        self.out = InvestigationAggregator(LLMContext(), InvestigationRegistry(), AsyncMock())
+    def __init__(self, run, *, max_concurrent=1, queue_speech=None):
+        self.out = InvestigationAggregator(
+            LLMContext(), InvestigationRegistry(), queue_speech or AsyncMock()
+        )
         self.out.queue_frame = AsyncMock()
         self.run = AsyncMock(side_effect=run)
         self.front = SimpleNamespace(

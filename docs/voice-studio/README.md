@@ -126,6 +126,8 @@ mkdir -p log
 
 [4.2.1 双任务受理](DESIGN.md#421-多任务受理与生命周期)仅供代码内验证。此时使用 `manager.registry.active_tasks()` 枚举记录，按 `entry.occupies_slot` 统计名额，用 `manager.registry.get(ref)` 查询指定调查。工作台没有对应的环境变量。两类工具同时注册时，默认服务仍只受理一项后台调查。
 
+[4.2.2 交付调度](DESIGN.md#422-多结果交付调度)已完成[单任务语音回归](PROGRESS.md#422-单任务语音回归)，双任务接续仅在离线测试中验证。开启调试日志时，`event=result_reserved` 中的 `version` 表示受理顺序，`ready_sequence` 表示汇报就绪顺序。预留通道后还需核对 `result_released`、`result_delivered` 和 `result_playout_ended`。首帧仅确认服务端开始交付。遇到 `result_no_audio` 时，另一份可播结果可以先播，无声的那份等新话轮再复查。
+
 浏览器断开、空闲超时结束管线或运行器异常退出，都会[清空这通电话的调查记录](DESIGN.md#通话如何结束调查)。排查时，活动调查的 `event=invalidated reason=disconnected` 表示该调查随通话结束而失效。要区分主动挂断和空闲退出，还需核对附近的 `Client disconnected`、`Idle timeout detected` 或异常日志。
 
 | 指标或事件 | 口径 |

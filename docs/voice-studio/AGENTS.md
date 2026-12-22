@@ -73,11 +73,12 @@
   tests/test_volcengine_investigations.py tests/test_volcengine_playback.py tests/test_volcengine_tts.py \
   tests/test_volcengine_replay.py tests/test_volcengine_admission.py tests/test_volcengine_registry.py \
   tests/test_volcengine_request_tracker.py tests/test_volcengine_intent_arbitration.py \
-  tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py \
+  tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
 ```
 
+- [交付调度回归](../../tests/test_volcengine_delivery.py)分别在入队前后、首帧前后、TTS 结束和助手停说两种先后顺序下检查唯一通道。覆盖空重述、无声合成、作废草稿、撤销与迟到帧。用原生帧队列验证第二份结论能自动接续。
 - [并发回归](../../tests/test_volcengine_concurrency.py)分别检查名额、任务引用、交付记录和播放通道。覆盖同类、跨类、反序完成、取消一项、无声重试与挂断。保留默认单任务的对照用例。
 - 调查交付回归重点看 [TestInvestigationForegroundHandoff 和 TestInvestigationEmptyTurnPipeline](../../tests/test_volcengine_investigations.py)。用 `run_test()` 构造先后顺序，断言写入内容、推理帧次数和失效版本行为。
 - 修改判停、MCP 或传输层时，按影响范围补跑 [test_user_turn_controller.py](../../tests/test_user_turn_controller.py)、[test_mcp_service.py](../../tests/test_mcp_service.py) 或 [test_smallwebrtc_transport.py](../../tests/test_smallwebrtc_transport.py)。记录跳过和失败的测试。
