@@ -20,6 +20,7 @@ from examples.voice.volcengine_github_research import (
     coordination_target,
 )
 from examples.voice.volcengine_intent_arbitration import ArbitrationObserver, ArbitrationSettings
+from examples.voice.volcengine_investigation_registry import InvestigationRegistry
 from examples.voice.volcengine_investigations import (
     InvestigationAggregator,
     InvestigationManager,
@@ -57,9 +58,7 @@ ROWS = [
 class Call:
     def __init__(self):
         context = LLMContext()
-        self.out = InvestigationAggregator(
-            context, lambda ref: self.manager.registry.is_active(ref)
-        )
+        self.out = InvestigationAggregator(context, InvestigationRegistry())
         self.user = InvestigationUserAggregator(context, LLMUserAggregatorParams(), self.out)
         self.worker = SimpleNamespace(definition=GITHUB_RESEARCH, run=AsyncMock())
         self.frontend = SimpleNamespace(
@@ -316,11 +315,11 @@ async def test_preserve_result_until_disambiguation_or_dismissal():
         task_id=call.manager.registry.current.task_id, version=1, messages=[], origin_turn=0
     )
     await call.out._handle_llm_messages_append(frame)
-    assert call.out._pending_result is frame
+    assert call.manager.registry.current.delivery.pending_result is frame
     await call.say("上海几点了")
     call.out._waiting_for_reply = False
     await call.out._queue_pending_result()
-    assert call.out._pending_result is frame
+    assert call.manager.registry.current.delivery.pending_result is frame
     await call.say("算了")
     call.out._waiting_for_reply = False
     with patch.object(call.out, "queue_frame", AsyncMock()) as queue:
@@ -448,10 +447,10 @@ async def test_clarification_followed_by_replacement_discards_held_result():
         task_id=call.manager.registry.current.task_id, version=1, messages=[], origin_turn=0
     )
     await call.out._handle_llm_messages_append(frame)
-    assert call.out._pending_result is frame
+    assert call.manager.registry.current.delivery.pending_result is frame
     await call.say("第二笔")
     assert await call.delegate(request="核对" + B) == "delegated"
-    assert call.out._pending_result is None
+    assert call.manager.registry.current.delivery.pending_result is None
     assert call.manager.registry.current.version == 2
 
 

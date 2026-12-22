@@ -249,7 +249,7 @@ async def test_protect_another_investigation_through_delivery(monkeypatch, stage
     await call.delegate()
     prior = call.manager.registry.current
     if stage in ("delivered", "started_running"):
-        call.out.delivered_version = prior.version
+        prior.delivery.delivered_attempt = 1
     try:
         await interrupt(call)
         await lookup(call)
@@ -322,7 +322,7 @@ async def test_real_observer_after_foreground_and_held_speech(monkeypatch):
         frame = call.out.queue_frame.await_args.args[0]
         await call.out._handle_llm_messages_append(frame)
         call.out._queue_speech.assert_not_called()
-        assert call.out._pending_result is frame
+        assert call.manager.registry.current.delivery.pending_result is frame
         call.out._bot_speaking = call.out._waiting_for_reply = False
         await call.out._queue_pending_result()
         await call.out._handle_llm_messages_append(call.out.queue_frame.await_args.args[0])

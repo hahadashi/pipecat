@@ -58,6 +58,7 @@ if __package__:
     from . import volcengine_investigation_harness as investigation_harness
     from .volcengine_delegation_coordinator import DecisionWindow
     from .volcengine_investigation_registry import (
+        DeliveryState,
         Investigation,
         InvestigationRef,
         InvestigationRegistry,
@@ -69,6 +70,7 @@ else:
     import volcengine_investigation_harness as investigation_harness
     from volcengine_delegation_coordinator import DecisionWindow
     from volcengine_investigation_registry import (
+        DeliveryState,
         Investigation,
         InvestigationRef,
         InvestigationRegistry,
@@ -78,7 +80,6 @@ else:
     from volcengine_task_definition import delegation_tool
 
 INVESTIGATION_REPORT_TEXT_TYPE = "investigation-report"
-MAX_NO_AUDIO_ATTEMPTS = 2
 
 
 @dataclass
@@ -91,7 +92,6 @@ class InvestigationResultFrame(LLMMessagesAppendFrame):
     spoken_text: str = ""
     speech: investigation_harness.InvestigationSpeech | None = None
     retry: bool = False
-    no_audio_attempts: int = 0
 
     @property
     def ref(self) -> InvestigationRef:
@@ -99,10 +99,11 @@ class InvestigationResultFrame(LLMMessagesAppendFrame):
         return InvestigationRef(self.task_id, self.version)
 
 
-@dataclass
+@dataclass(frozen=True, slots=True)
 class _ReportAttempt:
     """One delivery of a report, distinct from the underlying investigation."""
 
+    ref: InvestigationRef
     report: InvestigationResultFrame
     playback: AudioPlayback
     mode: str
@@ -122,21 +123,17 @@ class InvestigationAggregator(LLMAssistantAggregator):
     def __init__(
         self,
         context: LLMContext,
-        is_current: Callable[[InvestigationRef], bool],
+        registry: InvestigationRegistry,
         queue_speech: Callable[[Frame], Awaitable[None]] | None = None,
         *,
         track_confirms_playback: bool = True,
     ):
         super().__init__(context, _realtime_service_mode=False)
-        self._is_current = is_current
+        self.registry = registry
         self._queue_speech = queue_speech
         self._track_confirms_playback = track_confirms_playback
-        self._pending_result: InvestigationResultFrame | None = None
-        self.delivered_version: int | None = None
         self._attempt: _ReportAttempt | None = None
         self._attempt_number = 0
-        self._awaiting_final: InvestigationResultFrame | None = None
-        self._playback_state = "pending"
         self.targets = {}
         self.tracker: RequestTracker | None = None
         self.inference_origin = ContextVar("investigation_origin", default=None)
@@ -164,6 +161,10 @@ class InvestigationAggregator(LLMAssistantAggregator):
         """Close delivery as soon as the user starts, before the transcript arrives."""
         self._turn += 1
         self._interrupt_report()
+        # An empty synthesis can retry after a new turn, never on its own stop event.
+        for entry in self.registry.active_tasks():
+            if entry.delivery.playback_state == "unplayed":
+                entry.delivery.playback_state = "pending"
         if self.tracker:
             self.tracker.open_turn(self._turn)
         self._input_open = True
@@ -179,17 +180,15 @@ class InvestigationAggregator(LLMAssistantAggregator):
             self._waiting_for_reply = False
         await self._queue_pending_result()
 
-    def discard_result(self, version: int):
-        """Remove a staged conclusion once its investigation is invalidated."""
-        if self._attempt and self._attempt.report.version == version:
+    def discard_result(self, entry: Investigation) -> None:
+        """Revoke only the retired record, which is no longer in the registry."""
+        if self._attempt and self._attempt.ref == entry.ref:
             self._interrupt_report(invalidated=True)
-        if self._awaiting_final and self._awaiting_final.version == version:
-            investigation_harness.log_benchmark_event(self._awaiting_final.task_id, "dropped")
-            self._awaiting_final = None
-        if self._pending_result is not None and self._pending_result.version == version:
-            investigation_harness.log_benchmark_event(self._pending_result.task_id, "dropped")
-            self._pending_result = None
-            logger.info("investigation version={} event=result_dropped", version)
+        state = entry.delivery
+        if state.awaiting_final or state.pending_result:
+            investigation_harness.log_benchmark_event(entry.task_id, "dropped")
+            logger.info("investigation version={} event=result_dropped", entry.version)
+            state.awaiting_final = state.pending_result = None
 
     async def observe_llm_output(self, _llm: LLMService, frame: Frame):
         """Tag response boundaries before TTS and the output transport buffer them."""
@@ -291,23 +290,11 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if isinstance(frame, TTSAudioRawFrame) and not self._track_confirms_playback:
             # Other transports can acknowledge a successful write only. SmallWebRTC
             # commits synchronously in recv(), never from a queued frame here.
-            if playback := frame.metadata.get("audio_playback"):
-                playback.mark_started()
-        if isinstance(frame, TTSStoppedFrame):
             attempt = self._attempt
             if attempt and frame.metadata.get("audio_playback") is attempt.playback:
-                if attempt.playback.started:
-                    self._playback_state = "ended"
-                    self._log_playback(attempt, "playout_ended")
-                    self._attempt = None
-                elif self._playback_state != "unplayed":
-                    # No audio arrived. Keep the result for the next user turn,
-                    # without spinning on an unavailable synthesis service.
-                    self._playback_state = "unplayed"
-                    attempt.report.no_audio_attempts += 1
-                    self._log_playback(attempt, "no_audio")
-                    if attempt.report.no_audio_attempts >= MAX_NO_AUDIO_ATTEMPTS:
-                        self._log_playback(attempt, "retry_paused")
+                attempt.playback.mark_started()
+        if isinstance(frame, TTSStoppedFrame):
+            self._finish_playback(frame.metadata.get("audio_playback"))
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMFullResponseEndFrame):
             # The output transport forwards this marker in order, behind the reply's audio.
@@ -366,52 +353,70 @@ class InvestigationAggregator(LLMAssistantAggregator):
             or (not frame.retry and self._prepared_speech_callback(frame) is not None)
         )
 
-    async def _queue_pending_result(self):
-        frame = self._pending_result
+    async def _queue_pending_result(self) -> None:
+        # Single-task admission supplies the only eligible record for this call.
+        if self._attempt is not None or (entry := self.registry.current) is None:
+            return
+        state = entry.delivery
+        frame = state.pending_result
         if (
             frame is not None
-            and frame.no_audio_attempts < MAX_NO_AUDIO_ATTEMPTS
+            and frame.ref == entry.ref
+            and not state.delivered
+            and not state.paused
+            and state.playback_state != "unplayed"
             and self._can_deliver_result(frame)
         ):
-            self._pending_result = None
+            state.pending_result = None
             await self.queue_frame(frame)
+
+    def _eligible_delivery(self, frame: InvestigationResultFrame) -> DeliveryState | None:
+        """Validate again at each queue boundary, including the last hop into TTS."""
+        entry = self.registry.get(frame.ref)
+        if entry is None:
+            investigation_harness.log_benchmark_event(frame.task_id, "dropped")
+            logger.info("investigation version={} event=result_dropped", frame.version)
+            return None
+        state = entry.delivery
+        if (
+            state.delivered
+            or state.paused
+            or state.playback_state == "unplayed"
+            or state.awaiting_final is not None
+            or "audio_playback" in frame.metadata
+            or (self._attempt and self._attempt.ref == entry.ref)
+        ):
+            return None
+        return state
 
     async def _handle_llm_messages_append(self, frame: LLMMessagesAppendFrame):
         if isinstance(frame, InvestigationResultFrame):
-            if self.delivered_version == frame.version or "audio_playback" in frame.metadata:
-                return
-            if not self._is_current(frame.ref):
-                investigation_harness.log_benchmark_event(frame.task_id, "dropped")
-                logger.info("investigation version={} event=result_dropped", frame.version)
+            state = self._eligible_delivery(frame)
+            if state is None:
                 return
             if frame.speech is not None and (
                 frame.speech.finished or frame.origin_turn != self._turn
             ):
                 return
-            if not self._can_deliver_result(frame):
+            if self._attempt is not None or not self._can_deliver_result(frame):
                 investigation_harness.log_benchmark_event(frame.task_id, "held")
-                self._pending_result = frame
+                state.pending_result = frame
                 logger.info("investigation version={} event=result_held", frame.version)
                 return
             queue_speech = self._prepared_speech_callback(frame)
             if queue_speech is not None:
                 await queue_speech(frame)
                 return
-            if self._attempt is not None:
-                return
-            self._release(frame, "foreground_llm")
+            self._release(frame, state, "foreground_llm")
         await super()._handle_llm_messages_append(frame)
 
     async def accept_speech(self, frame: InvestigationResultFrame) -> bool:
-        """Recheck eligibility at TTS ingress, after the report has left the delivery queue."""
-        if not self._is_current(frame.ref):
-            investigation_harness.log_benchmark_event(frame.task_id, "dropped")
+        """Claim the single playback channel synchronously before starting synthesis."""
+        state = self._eligible_delivery(frame)
+        if state is None:
             return False
-        if (
-            self.delivered_version == frame.version
-            or self._attempt is not None
-            or "audio_playback" in frame.metadata
-        ):
+        if self._attempt is not None:
+            state.pending_result = frame
             return False
         if (not frame.retry and frame.origin_turn != self._turn) or not self._can_deliver_result(
             frame
@@ -422,34 +427,43 @@ class InvestigationAggregator(LLMAssistantAggregator):
             if frame.speech.finished or frame.speech.accepted:
                 return False
             frame.speech.accepted = True
-        self._release(frame, "prepared_stream" if frame.speech else "prepared_text")
+        self._release(frame, state, "prepared_stream" if frame.speech else "prepared_text")
         return True
 
     def is_speech_current(self, frame: InvestigationResultFrame) -> bool:
-        """Check continuation after speech has been accepted for this user turn."""
-        return self._is_current(frame.ref) and frame.origin_turn == self._turn
+        """Only the original accepted stream can append to this playback attempt."""
+        attempt = self._attempt
+        return (
+            attempt is not None
+            and attempt.report is frame
+            and attempt.ref == frame.ref
+            and self.registry.is_active(attempt.ref)
+            and frame.origin_turn == self._turn
+        )
 
-    async def update_speech(self, report: InvestigationResultFrame):
-        """Send a wakeup to the TTS processor owning the reply."""
-        if report.speech.finished and not report.speech.final_text:
-            # A later tool call superseded a provisional stream. Let the
-            # reviewed conclusion take its place if no audio has gone out.
-            if self._awaiting_final is report:
-                self._awaiting_final = None
-            if (
-                self._attempt
-                and self._attempt.report is report
-                and not self._attempt.playback.started
-            ):
-                self._interrupt_report(invalidated=True)
-        if self._awaiting_final is report:
-            if report.speech.finished:
-                self._awaiting_final = None
-                if self._is_current(report.ref) and report.speech.final_text:
-                    self._retain(report, report.speech.final_text)
-                    await self._queue_pending_result()
+    async def update_speech(self, report: InvestigationResultFrame) -> None:
+        """Route an update to its interrupted draft or its current synthesis context."""
+        entry = self.registry.get(report.ref)
+        speech = report.speech
+        if entry is None or speech is None:
             return
-        if self._queue_speech and self.is_speech_current(report):
+        state = entry.delivery
+        if state.awaiting_final is report:
+            if speech.finished:
+                state.awaiting_final = None
+                if speech.final_text:
+                    self._retain(state, report, speech.final_text)
+                    await self._queue_pending_result()
+                else:
+                    # The rejected draft's stop must not block a new reviewed report.
+                    state.playback_state = "pending"
+            return
+        if not self.is_speech_current(report):
+            return
+        if speech.finished and not speech.final_text and not state.delivered:
+            # A new tool superseded the draft. Close its TTS context without retrying it.
+            self._interrupt_report(invalidated=True)
+        if self._queue_speech:
             await self._queue_speech(InvestigationSpeechUpdate(report))
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
@@ -468,45 +482,80 @@ class InvestigationAggregator(LLMAssistantAggregator):
         await super().push_frame(frame, direction)
 
     def _log_playback(self, attempt: _ReportAttempt, event: str) -> None:
-        report = attempt.report
         logger.info(
             "investigation version={} event=result_{} mode={} attempt={}",
-            report.version,
+            attempt.ref.version,
             event,
             attempt.mode,
             attempt.number,
         )
         investigation_harness.log_benchmark_event(
-            report.task_id, event, mode=attempt.mode, attempt=attempt.number
+            attempt.ref.task_id, event, mode=attempt.mode, attempt=attempt.number
         )
 
-    def _release(self, frame: InvestigationResultFrame, mode: str):
+    def _release(self, frame: InvestigationResultFrame, state: DeliveryState, mode: str) -> None:
         self._attempt_number += 1
         playback = AudioPlayback(self._on_first_frame)
-        self._attempt = _ReportAttempt(frame, playback, mode, self._attempt_number)
+        self._attempt = _ReportAttempt(frame.ref, frame, playback, mode, self._attempt_number)
         frame.metadata["audio_playback"] = playback
-        self._playback_state = "released"
+        state.pending_result = None
+        state.playback_state = "released"
         self._log_playback(self._attempt, "released")
 
-    def _on_first_frame(self, playback: AudioPlayback):
+    def _on_first_frame(self, playback: AudioPlayback) -> None:
         attempt = self._attempt
-        if attempt and playback is attempt.playback and self._is_current(attempt.report.ref):
-            self.delivered_version = attempt.report.version
-            self._playback_state = "playing"
+        if not attempt or playback is not attempt.playback:
+            return
+        entry = self.registry.get(attempt.ref)
+        if entry and not entry.delivery.delivered:
+            entry.delivery.delivered_attempt = attempt.number
+            entry.delivery.playback_state = "playing"
+            entry.delivery.retry_requested = False
             self._log_playback(attempt, "delivered")
 
-    def _interrupt_report(self, *, invalidated: bool = False):
+    def _finish_playback(self, playback: AudioPlayback | None) -> None:
+        """Release only the attempt whose stop reached the output side of the pipeline."""
+        attempt = self._attempt
+        if not attempt or playback is not attempt.playback:
+            return
+        self._attempt = None
+        entry = self.registry.get(attempt.ref)
+        if entry is None:
+            return
+        state = entry.delivery
+        if state.delivered_attempt == attempt.number:
+            state.playback_state = "ended"
+            self._log_playback(attempt, "playout_ended")
+            return
+
+        attempt.playback.cancelled = True
+        state.no_audio_attempts += 1
+        state.retry_requested = False
+        state.playback_state = "unplayed"
+        self._log_playback(attempt, "no_audio")
+        if state.paused:
+            self._log_playback(attempt, "retry_paused")
+        self._defer_unheard(attempt, state)
+
+    def _interrupt_report(self, *, invalidated: bool = False) -> None:
         # The audio track consumes and confirms synchronously on this same loop.
         # Revoke the attempt before yielding, including writes still in flight.
         attempt, self._attempt = self._attempt, None
         if not attempt:
             return
         attempt.playback.cancelled = True
-        report = attempt.report
+        entry = self.registry.get(attempt.ref)
         if attempt.playback.started:
-            self._playback_state = "interrupted"
+            if entry:
+                entry.delivery.playback_state = "interrupted"
             self._log_playback(attempt, "interrupted")
             return
+        if entry:
+            entry.delivery.playback_state = "pending"
+        self._defer_unheard(attempt, entry.delivery if entry and not invalidated else None)
+
+    def _defer_unheard(self, attempt: _ReportAttempt, state: DeliveryState | None) -> None:
+        report = attempt.report
         if attempt.mode == "foreground_llm":
             # Remove just the transient instruction for the unspoken answer.
             self._context.transform_messages(
@@ -514,17 +563,20 @@ class InvestigationAggregator(LLMAssistantAggregator):
                     m for m in history if not any(m is item for item in report.messages)
                 ]
             )
-        if invalidated or not self._is_current(report.ref):
+        speech = report.speech
+        if state is not None and speech and speech.finished and not speech.final_text:
+            state.playback_state = "pending"
+            state = None
+        if state is None:
             self._log_playback(attempt, "dropped")
             return
-        self._playback_state = "pending"
         self._log_playback(attempt, "deferred")
-        if report.speech and not report.speech.finished:
-            self._awaiting_final = report
+        if speech and not speech.finished:
+            state.awaiting_final = report
         else:
-            self._retain(report, report.speech.final_text if report.speech else report.spoken_text)
+            self._retain(state, report, speech.final_text if speech else report.spoken_text)
 
-    def _retain(self, report: InvestigationResultFrame, text: str):
+    def _retain(self, state: DeliveryState, report: InvestigationResultFrame, text: str) -> None:
         # A retry is a new utterance. Never reuse buffered PCM, a consumed
         # sentence queue, a stale TTS context or an old first-frame callback.
         retry = InvestigationResultFrame(
@@ -535,56 +587,46 @@ class InvestigationAggregator(LLMAssistantAggregator):
             origin_turn=report.origin_turn,
             spoken_text=text,
             retry=True,
-            no_audio_attempts=report.no_audio_attempts,
         )
         retry.interruptible = False
-        self._pending_result = retry
+        state.pending_result = retry
 
-    def has_pending_conclusion(self, version: int) -> bool:
-        """Distinguish a completed report from an unfinished sentence stream."""
-        report = self._pending_result
-        return report is not None and report.version == version and report.speech is None
-
-    def delivery_paused(self, version: int) -> bool:
-        """Check for an unheard conclusion that exhausted its automatic retry."""
-        report = self._pending_result
-        return (
-            report is not None
-            and report.version == version
-            and report.no_audio_attempts >= MAX_NO_AUDIO_ATTEMPTS
-        )
-
-    def retry_delivery(self, version: int) -> bool:
-        """Permit one more delivery once the foreground reply drains."""
-        report = self._pending_result
-        if report is None or not self.delivery_paused(version):
+    def retry_delivery(self, ref: InvestigationRef) -> bool:
+        """Grant one more attempt while preserving the number of silent failures."""
+        entry = self.registry.get(ref)
+        if not entry or not entry.delivery.paused or not entry.delivery.has_pending_conclusion:
             return False
-        report.no_audio_attempts = MAX_NO_AUDIO_ATTEMPTS - 1
-        logger.info("investigation version={} event=result_retry_requested", version)
+        entry.delivery.retry_requested = True
+        entry.delivery.playback_state = "pending"
+        logger.info("investigation version={} event=result_retry_requested", ref.version)
         return True
 
-    def playback_hint(self, version: int) -> str:
+    def playback_hint(self, ref: InvestigationRef) -> str:
         """Give the model the known delivery state without inferring client audibility."""
-        if self.delivered_version == version:
-            if self._playback_state == "interrupted":
+        entry = self.registry.get(ref)
+        if entry is None:
+            return ""
+        state = entry.delivery
+        if state.delivered:
+            if state.playback_state == "interrupted":
                 return "汇报已开播后被打断，不会自动续播。"
-            if self._playback_state == "ended":
+            if state.playback_state == "ended":
                 return "汇报已开播，服务端播放已结束。"
             return "汇报已经开播。"
-        if self.delivery_paused(version):
+        if state.paused:
             return (
                 "上次汇报连续未能开播，已保留结论并暂停自动重试。用户询问进度或要求新调查时，"
                 "说明情况并询问要重播还是放弃。只有用户明确要求重播才用 retry_delivery。"
             )
-        if self.has_pending_conclusion(version):
+        if state.playback_state == "unplayed":
+            return "汇报合成未产生音频，尚未开播。"
+        if state.has_pending_conclusion:
             return (
                 "调查已完成，结果尚未开播，当前回复结束后由程序安排汇报。"
                 "插问无关问题时只答插问，不提调查。问进度时说明已完成、待汇报，"
                 "勿说仍在查询，勿重复委派。明确取消或改查时照常调用工具。"
             )
-        if self._attempt and self._playback_state == "unplayed":
-            return "汇报合成未产生音频，尚未开播。"
-        if self._attempt and self._attempt.mode == "foreground_llm":
+        if self._attempt and self._attempt.ref == ref and self._attempt.mode == "foreground_llm":
             return "本次正在转述调查结论，请直接汇报。"
         return "汇报尚未开播。若用户询问进度，请如实说明执行状态，保留待播结论，勿重复调查或汇报。"
 
@@ -817,7 +859,7 @@ class InvestigationManager:
             self._tracker = aggregator.tracker = RequestTracker.for_harnesses(harnesses)
         else:
             self._origin = ContextVar("investigation_origin", default=None)
-        self.registry = InvestigationRegistry()
+        self.registry = aggregator.registry
 
     def _admission_blocker(self) -> str | None:
         """Reserve the single slot until both execution and first-frame delivery are done."""
@@ -830,7 +872,7 @@ class InvestigationManager:
             return None
         # The frame may be between the worker, the aggregator and TTS. None of
         # those queues can prove that this version reached the audio track.
-        if self._aggregator.delivered_version != current.version:
+        if not current.delivery.delivered:
             return "investigation_delivery_pending"
         return None
 
@@ -899,9 +941,9 @@ class InvestigationManager:
         state = "已结束执行" if finished else "正在执行"
         playback = "执行结束不代表已经播报。"
         if isinstance(self._aggregator, InvestigationAggregator):
-            if not finished and self._aggregator.has_pending_conclusion(active.version):
+            if not finished and active.delivery.has_pending_conclusion:
                 state = "结论已就绪，后台仍在收尾"
-            playback = self._aggregator.playback_hint(active.version)
+            playback = self._aggregator.playback_hint(active.ref)
         return (
             f"最近受理的 {active.task_type} 调查（版本 {active.version}）{state}。"
             + playback
@@ -937,7 +979,7 @@ class InvestigationManager:
             "investigation version={} event=invalidated reason={}", previous.version, reason
         )
         investigation_harness.log_benchmark_event(previous.task_id, "invalidated", reason=reason)
-        self._aggregator.discard_result(previous.version)
+        self._aggregator.discard_result(previous)
         if previous.task is not None and not previous.task.done():
             self._frontend.create_task(
                 self._frontend.cancel_task(previous.task), f"stop-investigation-{previous.version}"
@@ -966,7 +1008,7 @@ class InvestigationManager:
             if (
                 current
                 and params.arguments.get("task_type", current.task_type) == current.task_type
-                and self._aggregator.retry_delivery(current.version)
+                and self._aggregator.retry_delivery(current.ref)
             ):
                 self._generation += 1
                 await params.result_callback({"status": "delivery_retry_scheduled"})

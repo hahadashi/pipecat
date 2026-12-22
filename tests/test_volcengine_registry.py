@@ -58,6 +58,7 @@ def test_multiple_records_are_independent_even_for_the_same_type():
     second = registry.prepare("github", "two")
     registry.register(second)
     assert registry.active_tasks() == (first, second)
+    assert first.delivery is not second.delivery
     with pytest.raises(RuntimeError):
         _ = registry.current
     registry.mark_submitted(first.ref, "final")
@@ -68,6 +69,30 @@ def test_multiple_records_are_independent_even_for_the_same_type():
     registry.mark_submitted(first.ref, "late")
     assert registry.current.result is None
     assert len(registry.history) == 1 and registry.history[0].result == "final"
+
+
+def test_delivery_archive_keeps_values_without_retaining_frames():
+    class Draft:
+        pass
+
+    registry = InvestigationRegistry()
+    entry = registry.prepare("web", "report")
+    registry.register(entry)
+    state = entry.delivery
+    state.awaiting_final = Draft()
+    draft = weakref.ref(state.awaiting_final)
+    state.no_audio_attempts = 1
+    registry.invalidate(entry.ref, "cancel")
+    state.awaiting_final = None
+    state.no_audio_attempts = 2
+    state.playback_state = "playing"
+    state.delivered_attempt = 3
+    gc.collect()
+    assert draft() is None
+    (snapshot,) = registry.history
+    assert snapshot.no_audio_attempts == 1
+    assert snapshot.playback_state == "pending" and snapshot.delivered_attempt is None
+    assert not hasattr(snapshot, "delivery")
 
 
 def test_history_is_a_snapshot_and_cannot_grant_delivery():

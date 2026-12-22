@@ -23,6 +23,7 @@ from examples.voice.volcengine_investigation_harness import (
     InvestigationBudgetSettings,
     InvestigationToolCache,
 )
+from examples.voice.volcengine_investigation_registry import InvestigationRegistry
 from examples.voice.volcengine_investigations import InvestigationManager
 from examples.voice.volcengine_task_definition import (
     TaskDefinition,
@@ -91,7 +92,10 @@ async def test_invalid_replacement_does_not_cancel_or_reroute_live_task():
         create_task=lambda coro, name: asyncio.create_task(coro), cancel_task=AsyncMock()
     )
     aggregator = SimpleNamespace(
-        current_turn=1, discard_result=Mock(), can_reuse_confirmation=lambda _: False
+        registry=InvestigationRegistry(),
+        current_turn=1,
+        discard_result=Mock(),
+        can_reuse_confirmation=lambda _: False,
     )
     manager = InvestigationManager(frontend, aggregator, workers)
 
@@ -339,7 +343,9 @@ async def test_routing_inference_binds_native_parallel_delegate(app, interrupt):
     llm.broadcast_frame = AsyncMock()
     llm._call_event_handler = AsyncMock()
     llm.create_task = asyncio.create_task
-    aggregator = SimpleNamespace(current_turn=1, transcript_turn=1)
+    aggregator = SimpleNamespace(
+        registry=InvestigationRegistry(), current_turn=1, transcript_turn=1
+    )
     manager = InvestigationManager(
         llm, aggregator, {"github_research": SimpleNamespace(definition=GITHUB_RESEARCH)}
     )

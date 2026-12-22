@@ -724,7 +724,7 @@
         </tr>
         <tr id="lifecycle">
           <th scope="row"><strong>任务生命周期</strong><small>执行状态管理</small></th>
-          <td>通话内的任务注册表管理执行记录。取消或成功切换任务时归档前项，挂断清空。</td>
+          <td>通话内的任务注册表按调查保存执行和交付记录。取消或成功切换时归档前项，挂断清空。</td>
           <td><a href="#manager">受理结果</a>、<a href="#harness">后台执行事件</a>、取消请求和通话连接状态。</td>
           <td>把结论交给<a href="#delivery">交付管理</a>。最近 10 项只读历史不占用执行名额，也不会自动播报。</td>
         </tr>
@@ -736,8 +736,8 @@
         </tr>
         <tr id="delivery">
           <th scope="row"><strong>结果交付管理</strong><small>播报时机控制</small></th>
-          <td>用户正在说话或前台仍在回复时暂存结论。前台空闲后再检查。以服务端送出汇报首帧为交付标记。</td>
-          <td><a href="#version">有效版本</a>、<a href="#turn">话轮</a>、前台占用状态、后台结论及<a href="#playback">音轨首帧通知</a>。</td>
+          <td>按任务暂存结论，前台空闲后再放行。每通电话只有一个汇报播放通道。首帧确认交付，播放结束或撤销时释放通道。</td>
+          <td><a href="#version">有效版本</a>、<a href="#turn">话轮</a>、前台占用状态、后台结论及<a href="#playback">本次播放的首帧与结束通知</a>。</td>
           <td>同轮可直送 <a href="#tts">TTS</a>，跨轮通常由<a href="#agent">前台</a>重述。首帧前被打断可保留有效文字稿、稍后重新合成。首帧后停播不自动续讲。</td>
         </tr>
       </tbody>

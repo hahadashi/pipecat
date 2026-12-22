@@ -15,7 +15,11 @@ from unittest.mock import AsyncMock, Mock, patch
 import pytest
 
 from examples.voice.volcengine_investigation_harness import InvestigationSpeech
-from examples.voice.volcengine_investigation_registry import Investigation, InvestigationRef
+from examples.voice.volcengine_investigation_registry import (
+    Investigation,
+    InvestigationRef,
+    InvestigationRegistry,
+)
 from examples.voice.volcengine_investigations import (
     InvestigationAggregator,
     InvestigationManager,
@@ -36,8 +40,12 @@ from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.volcengine.tts import VolcengineTTSService
 
 
-def make_delivery():
-    delivery = InvestigationAggregator(LLMContext(), lambda ref: ref.version == 1, AsyncMock())
+def make_delivery(*, using_track=True):
+    registry = InvestigationRegistry()
+    registry.register(Investigation(InvestigationRef("one", 1), "github", "test"))
+    delivery = InvestigationAggregator(
+        LLMContext(), registry, AsyncMock(), track_confirms_playback=using_track
+    )
     delivery.queue_frame = AsyncMock()
     return delivery
 
@@ -81,7 +89,7 @@ async def test_interruption_before_first_frame_keeps_unheard_conclusion():
     assert await delivery.accept_speech(report)
     retry = await interrupt_with_poem(delivery)
     assert retry.spoken_text == report.spoken_text
-    assert delivery.delivered_version is None
+    assert not delivery.registry.current.delivery.delivered
 
 
 @pytest.mark.asyncio
@@ -91,7 +99,7 @@ async def test_stream_acceptance_is_not_playout():
     report.speech = InvestigationSpeech(deque(["首句。"]))
     assert await delivery.accept_speech(report)
     assert report.speech.accepted
-    assert delivery.delivered_version is None
+    assert not delivery.registry.current.delivery.delivered
 
 
 @pytest.mark.asyncio
@@ -132,9 +140,9 @@ async def test_stream_retains_only_reviewed_final_text(finish):
     assert await delivery.accept_speech(retry)
     assert not await delivery.accept_speech(retry)
     report.metadata["audio_playback"].mark_started()
-    assert delivery.delivered_version is None
+    assert not delivery.registry.current.delivery.delivered
     retry.metadata["audio_playback"].mark_started()
-    assert delivery.delivered_version == 1
+    assert delivery.registry.current.delivery.delivered
 
 
 @pytest.mark.asyncio
@@ -152,15 +160,15 @@ async def test_only_first_frame_of_live_attempt_commits_delivery(interruptions):
     for stale in tokens:
         assert stale.cancelled
         stale.mark_started()
-    assert delivery.delivered_version is None
+    assert not delivery.registry.current.delivery.delivered
     token = report.metadata["audio_playback"]
     token.mark_started()
     token.mark_started()
-    assert delivery.delivered_version == 1
+    assert delivery.registry.current.delivery.delivered
     turn = delivery.start_user_input()
     assert token.cancelled
     await delivery.finish_user_input(turn, has_reply=False)
-    assert "打断" in delivery.playback_hint(1)
+    assert "打断" in delivery.playback_hint(delivery.registry.current.ref)
     delivery.queue_frame.assert_not_awaited()
     assert not await delivery.accept_speech(report)
 
@@ -171,8 +179,7 @@ async def test_only_first_frame_of_live_attempt_commits_delivery(interruptions):
 async def test_invalidation_rejects_late_audio_and_results(stage, reason):
     delivery = make_delivery()
     manager = InvestigationManager(Mock(), delivery, {})
-    delivery._is_current = manager.registry.is_active
-    manager.registry.register(Investigation(InvestigationRef("one", 1), "github", "test"))
+    entry = manager.registry.current
     report = conclusion()
     if stage == "awaiting_final":
         report.speech = InvestigationSpeech(deque(["首句。"]))
@@ -197,10 +204,10 @@ async def test_invalidation_rejects_late_audio_and_results(stage, reason):
         await delivery.update_speech(report)
     token.mark_started()
     await delivery.finish_user_input(delivery.current_turn, has_reply=False)
-    assert delivery.delivered_version == (1 if stage == "playing" else None)
+    assert entry.delivery.delivered == (stage == "playing")
     delivery.queue_frame.assert_not_awaited()
     assert not await delivery.accept_speech(report)
-    assert delivery._awaiting_final is delivery._pending_result is None
+    assert entry.delivery.awaiting_final is entry.delivery.pending_result is None
 
 
 @pytest.mark.asyncio
@@ -228,7 +235,7 @@ async def test_foreground_restatement_rolls_back_only_unheard_instruction():
 async def test_progress_during_interjection_changes_only_when_final_report_is_available():
     delivery = make_delivery()
     manager = InvestigationManager(Mock(), delivery, {})
-    manager.registry.register(Investigation(InvestigationRef("one", 1), "github", "test"))
+    entry = manager.registry.current
     report = conclusion()
     report.speech = InvestigationSpeech(deque(["首句。"]))
     assert await delivery.accept_speech(report)
@@ -240,8 +247,8 @@ async def test_progress_during_interjection_changes_only_when_final_report_is_av
     state = manager.routing_state()
     assert "调查已完成" in state and "只答插问" in state and "正在执行" not in state
     assert "完整结论" not in state
-    assert "调查已完成" not in delivery.playback_hint(2)
-    delivery.discard_result(1)
+    assert "调查已完成" not in delivery.playback_hint(InvestigationRef(entry.task_id, 2))
+    manager.invalidate("cancel")
     assert "调查已完成" not in manager.routing_state()
 
 
@@ -250,9 +257,7 @@ async def test_routing_distinguishes_execution_from_playback_and_ignores_old_sto
     delivery = make_delivery()
     manager = InvestigationManager(Mock(), delivery, {})
     task = asyncio.create_task(asyncio.sleep(0))
-    manager.registry.register(
-        Investigation(InvestigationRef("one", 1), "github", "test", task=task)
-    )
+    manager.registry.current.task = task
     report = conclusion()
     assert await delivery.accept_speech(report)
     assert "正在执行" in manager.routing_state()
@@ -307,7 +312,7 @@ async def test_report_audio_is_identified_by_context_not_the_next_speaker(mode):
         stop = TTSStoppedFrame(context_id=context_id)
         await tts.push_frame(stop)
         assert stop.metadata["audio_playback"] is token
-        assert delivery.delivered_version is None
+        assert not delivery.registry.current.delivery.delivered
         assert context_id not in tts._playbacks
 
 
@@ -333,9 +338,143 @@ async def test_empty_tts_does_not_spin_or_count_as_playback():
     stop.metadata.update(report.metadata)
     with patch.object(LLMAssistantAggregator, "process_frame", new_callable=AsyncMock):
         await delivery.process_frame(stop, FrameDirection.DOWNSTREAM)
-    assert delivery.delivered_version is None
-    assert "尚未开播" in delivery.playback_hint(1)
+    assert not delivery.registry.current.delivery.delivered
+    assert "尚未开播" in delivery.playback_hint(delivery.registry.current.ref)
     assert (await interrupt_with_poem(delivery)).spoken_text == report.spoken_text
+
+
+async def output_frame(delivery, frame):
+    with patch.object(LLMAssistantAggregator, "process_frame", new_callable=AsyncMock):
+        await delivery.process_frame(frame, FrameDirection.DOWNSTREAM)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("boundary", ["aggregator", "tts"])
+async def test_one_channel_even_when_a_second_record_is_injected(boundary):
+    delivery = make_delivery()
+    registry = delivery.registry
+    first = registry.current
+    # Inject directly to exercise the channel independently of single-task admission.
+    second = registry.prepare("github", "second")
+    registry.register(second)
+    a, b = conclusion(), conclusion()
+    b.task_id, b.version = second.task_id, second.version
+
+    async def try_b():
+        if boundary == "tts":
+            assert not await delivery.accept_speech(b)
+        else:
+            await delivery._handle_llm_messages_append(b)
+            delivery._queue_speech.assert_not_awaited()
+        assert second.delivery.pending_result is b
+        assert "audio_playback" not in b.metadata
+
+    assert await delivery.accept_speech(a)
+    await try_b()
+    token = a.metadata["audio_playback"]
+    token.mark_started()
+    await try_b()
+    assert first.delivery.delivered_attempt == 1 and first.delivery.playback_state == "playing"
+    assert first.delivery.pending_result is None
+    assert not second.delivery.delivered
+    stop_a = TTSStoppedFrame()
+    stop_a.metadata.update(a.metadata)
+    await output_frame(delivery, stop_a)
+    assert first.delivery.playback_state == "ended" and delivery._attempt is None
+    delivery.discard_result(registry.invalidate(first.ref, "start"))
+    await delivery._queue_pending_result()
+    delivery.queue_frame.assert_awaited_once_with(b)
+    assert await delivery.accept_speech(b)
+    await output_frame(delivery, stop_a)
+    assert second.delivery.playback_state == "released"
+    b.metadata["audio_playback"].mark_started()
+    await output_frame(delivery, stop_a)
+    assert second.delivery.delivered_attempt == 2
+    assert second.delivery.playback_state == "playing"
+    assert second.delivery.no_audio_attempts == 0
+    assert registry.history[0].delivered_attempt == 1
+    assert registry.history[0].playback_state == "ended"
+
+
+@pytest.mark.asyncio
+async def test_retired_draft_and_audio_cannot_take_over_replacement_waiting_for_final():
+    delivery = make_delivery()
+    registry = delivery.registry
+    first = registry.current
+    a = conclusion()
+    a.speech = InvestigationSpeech(deque(["甲。"]))
+    assert await delivery.accept_speech(a)
+    turn = delivery.start_user_input()
+    assert first.delivery.awaiting_final is a
+    second = registry.prepare("web", "second")
+    delivery.discard_result(registry.register(second, replacing=first.ref))
+    await delivery.finish_user_input(turn, has_reply=False)
+    b = conclusion()
+    b.task_id, b.version, b.origin_turn = second.task_id, second.version, turn
+    b.speech = InvestigationSpeech(deque(["乙。"]))
+    assert await delivery.accept_speech(b)
+    turn = delivery.start_user_input()
+    assert second.delivery.awaiting_final is b
+    a.speech.finished = True
+    a.speech.final_text = "甲的定稿。"
+    await delivery.update_speech(a)
+    assert second.delivery.awaiting_final is b
+    b.speech.finished = True
+    b.speech.final_text = "乙的定稿。"
+    await delivery.update_speech(b)
+    await delivery.finish_user_input(turn, has_reply=False)
+    delivery.queue_frame.assert_awaited_once()
+    retry = delivery.queue_frame.await_args.args[0]
+    assert retry.ref == second.ref and retry.spoken_text == "乙的定稿。"
+    assert await delivery.accept_speech(retry)
+    for stale in (a, b):
+        await delivery.update_speech(stale)
+        stop = TTSStoppedFrame()
+        stop.metadata.update(stale.metadata)
+        await output_frame(delivery, stop)
+        stale.metadata["audio_playback"].mark_started()
+        assert not second.delivery.delivered and second.delivery.no_audio_attempts == 0
+    retry.metadata["audio_playback"].mark_started()
+    assert second.delivery.delivered_attempt == 3
+    assert registry.history[0].delivered_attempt is None
+    delivery.queue_frame.assert_awaited_once()
+
+
+@pytest.mark.asyncio
+async def test_fallback_write_cannot_confirm_another_calls_playback():
+    left, right = make_delivery(using_track=False), make_delivery(using_track=False)
+    a, b = conclusion(), conclusion()
+    assert await left.accept_speech(a) and await right.accept_speech(b)
+    audio = TTSAudioRawFrame(bytes(640), 16000, 1)
+    audio.metadata.update(a.metadata)
+    await output_frame(right, audio)
+    assert not left.registry.current.delivery.delivered
+    assert not right.registry.current.delivery.delivered
+    await output_frame(left, audio)
+    assert left.registry.current.delivery.delivered_attempt == 1
+    assert not right.registry.current.delivery.delivered
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("rejected_before_stop", [True, False])
+async def test_rejected_silent_stream_allows_the_reviewed_conclusion(rejected_before_stop):
+    delivery = make_delivery()
+    draft = conclusion()
+    draft.speech = InvestigationSpeech(deque(["待核实。"]))
+    assert await delivery.accept_speech(draft)
+    draft.speech.finished = rejected_before_stop
+    stop = TTSStoppedFrame()
+    stop.metadata.update(draft.metadata)
+    await output_frame(delivery, stop)
+    state = delivery.registry.current.delivery
+    assert state.awaiting_final is (None if rejected_before_stop else draft)
+    draft.speech.finished = True
+    await delivery.update_speech(draft)
+    assert state.awaiting_final is state.pending_result is None
+    final = conclusion()
+    assert await delivery.accept_speech(final)
+    final.metadata["audio_playback"].mark_started()
+    assert state.delivered_attempt == 2
 
 
 @pytest.mark.asyncio
@@ -347,7 +486,7 @@ async def test_new_tool_after_provisional_stream_does_not_replay_rejected_draft(
     report.speech.finished = True
     await delivery.update_speech(report)
     assert report.metadata["audio_playback"].cancelled
-    assert delivery._pending_result is None
+    assert delivery.registry.current.delivery.pending_result is None
     assert not await delivery.accept_speech(report)
     assert await delivery.accept_speech(conclusion())
 
@@ -355,16 +494,14 @@ async def test_new_tool_after_provisional_stream_does_not_replay_rejected_draft(
 @pytest.mark.asyncio
 @pytest.mark.parametrize("using_track", [True, False])
 async def test_only_non_webrtc_transports_use_successful_write_as_fallback(using_track):
-    delivery = InvestigationAggregator(
-        LLMContext(), lambda _: True, AsyncMock(), track_confirms_playback=using_track
-    )
+    delivery = make_delivery(using_track=using_track)
     report = conclusion()
     assert await delivery.accept_speech(report)
     audio = TTSAudioRawFrame(bytes(640), 16000, 1)
     audio.metadata.update(report.metadata)
     with patch.object(LLMAssistantAggregator, "process_frame", new_callable=AsyncMock):
         await delivery.process_frame(audio, FrameDirection.DOWNSTREAM)
-    assert delivery.delivered_version == (None if using_track else 1)
+    assert delivery.registry.current.delivery.delivered == (not using_track)
 
 
 @pytest.mark.parametrize("tracked", [True, False])

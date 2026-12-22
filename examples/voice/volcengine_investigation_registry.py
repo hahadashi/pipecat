@@ -4,17 +4,22 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Call-local investigation identity, execution records and bounded read-only history."""
+"""Call-local execution, report delivery and bounded read-only investigation history."""
 
 import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
-from typing import Literal
+from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
+if TYPE_CHECKING:
+    from .volcengine_investigations import InvestigationResultFrame
+
 HISTORY_LIMIT = 10
+MAX_NO_AUDIO_ATTEMPTS = 2
 ReportState = Literal["pending", "submitted", "failed"]
+PlaybackState = Literal["pending", "released", "playing", "ended", "interrupted", "unplayed"]
 TargetKeys = tuple[tuple[str, str], ...]
 
 
@@ -24,6 +29,43 @@ class InvestigationRef:
 
     task_id: str
     version: int
+
+
+@dataclass(slots=True)
+class DeliveryState:
+    """Report state owned by one investigation, independent of the call's audio channel.
+
+    Parameters:
+        pending_result: Held report eligible for a later delivery check.
+        awaiting_final: Interrupted stream awaiting its own reviewed final text.
+        delivered_attempt: Attempt that reached the output track, retained after playback.
+        playback_state: Last observed state of this report.
+        no_audio_attempts: Number of attempts that ended without a first frame.
+        retry_requested: Explicit permission for another try after automatic retries stop.
+    """
+
+    pending_result: "InvestigationResultFrame | None" = field(default=None, repr=False)
+    awaiting_final: "InvestigationResultFrame | None" = field(default=None, repr=False)
+    delivered_attempt: int | None = None
+    playback_state: PlaybackState = "pending"
+    no_audio_attempts: int = 0
+    retry_requested: bool = False
+
+    @property
+    def delivered(self) -> bool:
+        return self.delivered_attempt is not None
+
+    @property
+    def has_pending_conclusion(self) -> bool:
+        return self.pending_result is not None and self.pending_result.speech is None
+
+    @property
+    def paused(self) -> bool:
+        return (
+            not self.delivered
+            and self.no_audio_attempts >= MAX_NO_AUDIO_ATTEMPTS
+            and not self.retry_requested
+        )
 
 
 @dataclass(slots=True)
@@ -40,6 +82,7 @@ class Investigation:
     task: asyncio.Task | None = field(default=None, repr=False)
     report_state: ReportState = "pending"
     result: str | None = field(default=None, repr=False)
+    delivery: DeliveryState = field(default_factory=DeliveryState)
 
     @property
     def task_id(self) -> str:
@@ -73,6 +116,9 @@ class InvestigationSnapshot:
     execution_done: bool
     report_state: ReportState
     result: str | None = field(repr=False)
+    delivered_attempt: int | None
+    playback_state: PlaybackState
+    no_audio_attempts: int
 
 
 class InvestigationRegistry:
@@ -188,6 +234,9 @@ class InvestigationRegistry:
                 execution_done=entry.task is not None and entry.task.done(),
                 report_state="failed" if entry.failed_without_report else entry.report_state,
                 result=entry.result,
+                delivered_attempt=entry.delivery.delivered_attempt,
+                playback_state=entry.delivery.playback_state,
+                no_audio_attempts=entry.delivery.no_audio_attempts,
             )
         )
         return entry

@@ -18,6 +18,7 @@ from examples.voice.volcengine_investigation_harness import (
     InvestigationConclusion,
     InvestigationSpeech,
 )
+from examples.voice.volcengine_investigation_registry import InvestigationRegistry
 from examples.voice.volcengine_investigations import InvestigationAggregator, InvestigationManager
 from examples.voice.volcengine_web_research import BRAVE_RESEARCH
 from pipecat.frames.frames import (
@@ -38,9 +39,7 @@ class Session:
     """Use real admission and delivery with a controlled worker and output track."""
 
     def __init__(self, run):
-        self.out = InvestigationAggregator(
-            LLMContext(), lambda ref: self.manager.registry.is_active(ref), AsyncMock()
-        )
+        self.out = InvestigationAggregator(LLMContext(), InvestigationRegistry(), AsyncMock())
         self.out.queue_frame = AsyncMock()
         self.run = AsyncMock(side_effect=run)
         self.front = SimpleNamespace(
@@ -143,6 +142,8 @@ async def test_second_request_at_audio_boundaries(first, second, stage, operatio
             (snapshot,) = manager.registry.history
             assert snapshot.ref == original.ref and snapshot.reason == operation
             assert snapshot.result == "原调查" and snapshot.execution_done
+            assert snapshot.delivered_attempt == (1 if stage == "started" else None)
+            assert snapshot.playback_state == ("interrupted" if stage == "started" else "pending")
             assert not manager.registry.is_active(snapshot.ref)
         else:
             assert not manager.registry.history
@@ -152,16 +153,16 @@ async def test_second_request_at_audio_boundaries(first, second, stage, operatio
             assert manager.registry.current.version == 2
             await manager.registry.current.task
             assert session.run.await_count == 2
-            assert not out.has_pending_conclusion(1)
+            assert not original.delivery.has_pending_conclusion
         elif expected == "cancelled":
             assert manager.registry.current is None
-            assert not out.has_pending_conclusion(1)
+            assert not original.delivery.has_pending_conclusion
         else:
             assert manager.registry.current is original
             session.run.assert_awaited_once()
             session.front.cancel_task.assert_not_called()
             if expected == "investigation_delivery_pending":
-                assert out.has_pending_conclusion(1)
+                assert original.delivery.has_pending_conclusion
                 assert "尚未开播" in manager.routing_state()
                 out.queue_frame.reset_mock()
                 await session.finish_reply()
@@ -177,7 +178,7 @@ async def test_second_request_at_audio_boundaries(first, second, stage, operatio
                     ):
                         await out._handle_llm_messages_append(retained)
                 retained.metadata["audio_playback"].mark_started()
-                assert out.delivered_version == 1
+                assert original.delivery.delivered
                 await session.interrupt()
                 await session.finish_reply()
                 out.queue_frame.assert_awaited_once()
@@ -233,7 +234,7 @@ async def test_mismatched_result_cannot_reach_context_tts_or_history(mismatch):
     assert not await session.out.accept_speech(report)
     await session.manager._deliver(report.ref, "错误的结论")
     session.out.queue_frame.assert_awaited_once()
-    assert session.out.delivered_version is None
+    assert not registry.current.delivery.delivered
     assert await session.submit(WEB, "cancel") == "cancelled"
     assert registry.history[0].result == "原调查"
     assert "原调查" not in session.manager.routing_state()
@@ -252,7 +253,7 @@ async def test_failed_replacement_keeps_version_pending_report_and_history():
         with pytest.raises(RuntimeError, match="closed"):
             await session.submit(GITHUB, "replace")
     assert registry.current is original and registry.version == 1
-    assert session.out.has_pending_conclusion(1) and not registry.history
+    assert original.delivery.has_pending_conclusion and not registry.history
     session.front.cancel_task.assert_not_called()
     assert await session.submit(GITHUB, "replace") == "delegated"
     await registry.current.task
@@ -294,7 +295,7 @@ async def test_retired_stream_cannot_publish_a_late_final_result(reason):
         finish.set()
         await first.task
         frame.metadata["audio_playback"].mark_started()
-        assert session.out.delivered_version is None
+        assert not first.delivery.delivered
         assert not registry.is_active(first.ref)
         assert session.out.queue_frame.await_count == (2 if reason == "replace" else 1)
         if reason == "disconnected":
@@ -338,7 +339,8 @@ async def test_repeated_empty_audio_holds_until_explicit_action(operation):
     assert "retry_delivery" in manager.tool().properties["operation"]["enum"]
     assert await session.submit(WEB, "retry_delivery") == "no_paused_delivery"
     assert await session.submit(WEB) == "delegated"
-    await manager.registry.current.task
+    first = manager.registry.current
+    await first.task
     for index in range(2):
         out.queue_frame.assert_awaited_once()
         report = out.queue_frame.await_args.args[0]
@@ -346,13 +348,20 @@ async def test_repeated_empty_audio_holds_until_explicit_action(operation):
         assert await out.accept_speech(report)
         await session.no_audio(report)
         await session.no_audio(report)  # duplicate stop for the same attempt
+        assert first.delivery.no_audio_attempts == index + 1
+        assert first.delivery.playback_state == "unplayed"
+        assert out._attempt is None
+        await out._queue_pending_result()
+        out.queue_frame.assert_not_called()
+        report.metadata["audio_playback"].mark_started()
+        assert not first.delivery.delivered
         await session.interrupt()
         report.metadata["audio_playback"].mark_started()
-        assert out.delivered_version is None
+        assert not first.delivery.delivered
         assert await session.submit(GITHUB) == "investigation_delivery_pending"
         out.queue_frame.assert_not_called()
         await session.finish_reply()
-        assert out.delivery_paused(1) == (index == 1)
+        assert first.delivery.paused == (index == 1)
 
     await session.interrupt()
     await session.finish_reply()
@@ -378,14 +387,15 @@ async def test_repeated_empty_audio_holds_until_explicit_action(operation):
         assert await out.accept_speech(retry)
         if operation == "retry_silent":
             await session.no_audio(retry)
+            assert first.delivery.no_audio_attempts == 3
             await session.interrupt()
             await session.finish_reply()
-            assert out.delivery_paused(1)
+            assert first.delivery.paused
             out.queue_frame.assert_awaited_once()
             session.run.assert_awaited_once()
             return
         retry.metadata["audio_playback"].mark_started()
-        assert out.delivered_version == 1
+        assert first.delivery.delivered
         session.run.assert_awaited_once()
         await session.interrupt()
         assert await session.submit(GITHUB) == "delegated"
@@ -397,7 +407,13 @@ async def test_repeated_empty_audio_holds_until_explicit_action(operation):
         assert await session.submit(GITHUB, operation) == "delegated"
         await manager.registry.current.task
         assert manager.registry.current.version == 2
-    assert not out.has_pending_conclusion(1)
+    assert not first.delivery.has_pending_conclusion
+    (snapshot,) = manager.registry.history
+    assert snapshot.no_audio_attempts == 2
+    assert snapshot.delivered_attempt == (3 if operation == "retry_delivery" else None)
+    if current := manager.registry.current:
+        assert not current.delivery.paused and current.delivery.no_audio_attempts == 0
+        assert not current.delivery.delivered and not current.delivery.retry_requested
 
 
 @pytest.mark.parametrize("error", [RuntimeError, asyncio.CancelledError])

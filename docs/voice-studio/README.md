@@ -122,7 +122,7 @@ mkdir -p log
 
 ## 指标与排查
 
-[任务注册表](DESIGN.md#会话内轻量历史归档)在通话内保留最多 10 条已退出调查的只读快照。程序用 `manager.registry.current` 查询当前调查，用 `manager.registry.history` 查看历史。用户插话和调查执行结束都不会单独触发归档。历史不自动加入前台模型上下文，挂断后排查仍需查看本地日志。
+[任务注册表](DESIGN.md#会话内轻量历史归档)在通话内保留最多 10 条已退出调查的只读快照。程序用 `manager.registry.current` 查询当前调查，用 `manager.registry.history` 查看历史。当前记录的 `delivery` 保存待播稿和重试状态。历史只复制退出当时的交付尝试号、播放状态和无音频次数等值。用户插话和调查执行结束都不会单独触发归档。历史不自动加入前台模型上下文，挂断后排查仍需查看本地日志。
 
 | 指标或事件 | 口径 |
 | --- | --- |
@@ -140,9 +140,9 @@ mkdir -p log
 | `failed_without_report` | 当前调查在提交汇报前异常退出。执行结束后可新建。若已有失败说明等待播报，按正常汇报保护。 |
 | `target_rejected` | `target_mismatch` 检查候选顺序与提交 ID，`repository_mismatch` 检查是否夹带其他仓库，`unverified_order` 检查分页、过滤条件、重复或缺失的 SHA 及同轮列表冲突。 |
 | `result_held`、`result_dropped` | 前台忙时暂存，版本失效时丢弃。 |
-| `result_released`、`result_deferred` | 前者允许重述或合成，后者表示首帧前被打断并保留结论。同一版本重新放行时 `attempt` 递增。 |
-| `result_delivered`、`result_playout_ended` | 服务端音轨送出该汇报的首帧、该次播放结束。不能据此推断用户实际听到的时刻。 |
-| `result_interrupted`、`result_no_audio` | 前者表示首帧后打断，不自动续播。后者表示合成结束时未确认首帧，保留结论，下一话轮可再试。 |
+| `result_released`、`result_deferred` | 前者允许重述或合成，后者表示首帧前保留稿件或等待定稿。结合同次尝试的开口事件或 `result_no_audio` 区分插话和无音频结束。同一版本重新放行时 `attempt` 递增。 |
+| `result_delivered`、`result_playout_ended` | 前者确认音轨送出首帧，汇报仍占用播放通道。后者表示该次服务端播放结束。不能据此推断用户实际听到的时刻。 |
+| `result_interrupted`、`result_no_audio` | 前者表示首帧后打断，不自动续播。后者表示合成结束时未确认首帧，释放播放通道并保留有效结论，下一话轮可再试。 |
 | `result_retry_paused`、`result_retry_requested` | 两次尝试均无首帧则暂停自动重试。用户明确要求重播时，`retry_delivery` 返回 `delivery_retry_scheduled`，前台空闲后再试一次。没有匹配的暂停汇报时返回 `no_paused_delivery`。 |
 
 ```sh

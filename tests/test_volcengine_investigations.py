@@ -28,7 +28,11 @@ from examples.voice.volcengine_investigation_harness import (
     InvestigationToolCache,
     _FinalReportText,
 )
-from examples.voice.volcengine_investigation_registry import Investigation, InvestigationRef
+from examples.voice.volcengine_investigation_registry import (
+    Investigation,
+    InvestigationRef,
+    InvestigationRegistry,
+)
 from examples.voice.volcengine_investigations import (
     INVESTIGATION_REPORT_TEXT_TYPE,
     InvestigationAggregator,
@@ -457,7 +461,7 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
         for spoke in (True, False):
             with self.subTest(spoke=spoke):
                 context = LLMContext()
-                aggregator = InvestigationAggregator(context, lambda _: True)
+                aggregator = InvestigationAggregator(context, InvestigationRegistry())
                 frontend = SimpleNamespace(
                     create_task=lambda coroutine, name: asyncio.create_task(coroutine, name=name)
                 )
@@ -493,7 +497,7 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
 
     async def check_invalidation(self, operation):
         context = LLMContext()
-        aggregator = InvestigationAggregator(context, lambda ref: manager.registry.is_active(ref))
+        aggregator = InvestigationAggregator(context, InvestigationRegistry())
         aggregator.queue_frame = AsyncMock()
         aggregator._maybe_push_context = AsyncMock()
         frontend = SimpleNamespace(
@@ -545,17 +549,17 @@ class TestInvestigationDelivery(IsolatedAsyncioTestCase):
 class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
     def setUp(self):
         self.context = LLMContext()
-        self.current_version = 1
+        self.registry = InvestigationRegistry()
+        self.registry.register(Investigation(InvestigationRef("one", 1), "github", "test"))
         self.queue_speech = AsyncMock()
-        self.aggregator = InvestigationAggregator(
-            self.context, lambda ref: ref.version == self.current_version, self.queue_speech
-        )
+        self.aggregator = InvestigationAggregator(self.context, self.registry, self.queue_speech)
         self.aggregator.queue_frame = AsyncMock()
         self.aggregator._maybe_push_context = AsyncMock()
         self.result = InvestigationResultFrame(
             messages=[{"role": "developer", "content": "Investigation conclusion"}],
             run_llm=True,
             version=1,
+            task_id="one",
         )
 
     async def output(self, frame):
@@ -635,8 +639,7 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
         turn = self.aggregator.start_user_input()
         await self.aggregator.finish_user_input(turn, has_reply=True)
         await self.aggregator._handle_llm_messages_append(self.result)
-        self.current_version = None
-        self.aggregator.discard_result(1)
+        self.aggregator.discard_result(self.registry.invalidate(self.result.ref, "cancel"))
         await self.output(await self.llm_reply_end())
         self.aggregator.queue_frame.assert_not_awaited()
         self.assertEqual(self.context.get_messages(), [])
@@ -646,12 +649,13 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
         await self.aggregator.finish_user_input(turn, has_reply=True)
         await self.aggregator._handle_llm_messages_append(self.result)
 
-        self.current_version = 2
-        self.aggregator.discard_result(1)
+        self.aggregator.discard_result(self.registry.invalidate(self.result.ref, "replace"))
+        self.registry.register(Investigation(InvestigationRef("two", 2), "github", "test"))
         replacement = InvestigationResultFrame(
             messages=[{"role": "developer", "content": "Replacement conclusion"}],
             run_llm=True,
             version=2,
+            task_id="two",
         )
         await self.aggregator._handle_llm_messages_append(replacement)
         self.aggregator.queue_frame.assert_not_awaited()
@@ -727,7 +731,7 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
         await self.aggregator._handle_llm_messages_append(self.result)
         self.queue_speech.assert_awaited_once_with(self.result)
 
-        self.current_version = 2
+        self.registry.register(self.registry.prepare("github", "test"), replacing=self.result.ref)
         self.assertFalse(await self.aggregator.accept_speech(self.result))
         self.aggregator.queue_frame.assert_not_awaited()
         self.aggregator._maybe_push_context.assert_not_awaited()
@@ -750,16 +754,16 @@ class TestInvestigationDeliveryTiming(IsolatedAsyncioTestCase):
 class TestInvestigationForegroundHandoff(IsolatedAsyncioTestCase):
     def setUp(self):
         self.context = LLMContext()
-        self.current_version = 1
-        self.aggregator = InvestigationAggregator(
-            self.context, lambda ref: ref.version == self.current_version
-        )
+        self.registry = InvestigationRegistry()
+        self.registry.register(Investigation(InvestigationRef("one", 1), "github", "test"))
+        self.aggregator = InvestigationAggregator(self.context, self.registry)
         self.aggregator.queue_frame = AsyncMock()
         self.aggregator.push_frame = AsyncMock()
         self.result = InvestigationResultFrame(
             messages=[{"role": "developer", "content": "Investigation conclusion"}],
             run_llm=True,
             version=1,
+            task_id="one",
             origin_turn=0,
         )
 
@@ -822,8 +826,7 @@ class TestInvestigationForegroundHandoff(IsolatedAsyncioTestCase):
     async def test_cancel_while_waiting_for_stop_discards_result(self):
         turn = await self.start_with_held_result()
         await self.aggregator.finish_user_input(turn, has_reply=False)
-        self.current_version = None
-        self.aggregator.discard_result(self.result.version)
+        self.aggregator.discard_result(self.registry.invalidate(self.result.ref, "cancel"))
         await self.process(UserStoppedSpeakingFrame())
         self.aggregator.queue_frame.assert_not_awaited()
         self.assertEqual(self.context.get_messages(), [])
@@ -832,12 +835,13 @@ class TestInvestigationForegroundHandoff(IsolatedAsyncioTestCase):
     async def test_replacement_while_waiting_for_stop_delivers_only_current_result(self):
         turn = await self.start_with_held_result()
         await self.aggregator.finish_user_input(turn, has_reply=False)
-        self.current_version = 2
-        self.aggregator.discard_result(self.result.version)
+        self.aggregator.discard_result(self.registry.invalidate(self.result.ref, "replace"))
+        self.registry.register(Investigation(InvestigationRef("two", 2), "github", "test"))
         replacement = InvestigationResultFrame(
             messages=[{"role": "developer", "content": "Replacement conclusion"}],
             run_llm=True,
             version=2,
+            task_id="two",
             origin_turn=turn,
         )
         await self.process(replacement)
@@ -894,7 +898,9 @@ class TestInvestigationEmptyTurnPipeline(IsolatedAsyncioTestCase):
                     await self.push_frame(frame, direction)
 
         context = LLMContext()
-        assistant = InvestigationAggregator(context, lambda ref: ref.version == 1)
+        registry = InvestigationRegistry()
+        registry.register(Investigation(InvestigationRef("one", 1), "github", "test"))
+        assistant = InvestigationAggregator(context, registry)
         user = InvestigationUserAggregator(
             context,
             LLMUserAggregatorParams(
@@ -908,6 +914,7 @@ class TestInvestigationEmptyTurnPipeline(IsolatedAsyncioTestCase):
             messages=[{"role": "developer", "content": "Investigation conclusion"}],
             run_llm=True,
             version=1,
+            task_id="one",
             origin_turn=0,
         )
         stopped_turns = []
@@ -964,7 +971,9 @@ class TestInvestigationStreaming(IsolatedAsyncioTestCase):
         backend = SimpleNamespace(
             llm=SimpleNamespace(add_event_handler=Mock()), name="test", cancel=AsyncMock()
         )
-        aggregator = SimpleNamespace(queue_frame=AsyncMock(), update_speech=AsyncMock())
+        aggregator = SimpleNamespace(
+            registry=InvestigationRegistry(), queue_frame=AsyncMock(), update_speech=AsyncMock()
+        )
         create_backend = Mock(return_value=backend)
         manager = InvestigationManager(
             SimpleNamespace(push_frame=AsyncMock()),
@@ -1094,7 +1103,9 @@ class TestInvestigationHarnessLifecycle(IsolatedAsyncioTestCase):
     async def test_invalidated_harness_callback_cannot_queue_late_speech_or_result(self):
         entered = asyncio.Event()
         released = asyncio.Event()
-        aggregator = SimpleNamespace(queue_frame=AsyncMock(), discard_result=Mock())
+        aggregator = SimpleNamespace(
+            registry=InvestigationRegistry(), queue_frame=AsyncMock(), discard_result=Mock()
+        )
         frontend = SimpleNamespace(push_frame=AsyncMock())
 
         async def run(_parent, _request, *, task_id, version, is_current, emit):
@@ -1125,7 +1136,7 @@ class TestInvestigationHarnessLifecycle(IsolatedAsyncioTestCase):
             released.set()
             await task
 
-        aggregator.discard_result.assert_called_once_with(1)
+        aggregator.discard_result.assert_called_once_with(investigation)
         aggregator.queue_frame.assert_not_awaited()
         frontend.push_frame.assert_awaited_once()
         self.assertEqual(frontend.push_frame.await_args.args[0].tool_call_id, "call-1")
@@ -1182,7 +1193,9 @@ class TestTaskDefinition(IsolatedAsyncioTestCase):
         answer = "上海晴天。"
         create = Mock()
         harness = InvestigationHarness(create, definition)
-        manager = InvestigationManager(Mock(), Mock(), {"weather": harness})
+        manager = InvestigationManager(
+            Mock(), Mock(registry=InvestigationRegistry()), {"weather": harness}
+        )
         tool = manager.tool()
         self.assertEqual(tool.description, definition.description)
         self.assertEqual(tool.properties["request"]["description"], definition.request_description)

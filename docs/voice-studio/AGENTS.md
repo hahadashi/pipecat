@@ -13,8 +13,8 @@
 | 涉及的行为 | 首选修改位置 | 需要保持的约定 |
 | --- | --- | --- |
 | 提示词、工具名单、服务组装、页面 | [examples/voice](../../examples/voice) 中的 `volcengine-*` 和 `volcengine_*` 文件 | 可选工具缺失时保留基本语音对话。GitHub 维持只读和前后台独立工具名单。 |
-| 任务身份、执行与历史 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 回调联合校验 ID 和版本。历史只存值，不得参与占用判断、授权播放或进入前台提示词。挂断清空。 |
-| 调查受理、取消、改查、交付 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 一通电话一项当前调查。旧版本先失效再取消，迟到的结果不能触发旧汇报。 |
+| 任务身份、执行、交付记录与历史 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 回调联合校验 ID 和版本。历史只存值，不得参与占用判断、授权播放或进入前台提示词。挂断清空。 |
+| 调查受理、取消、改查、交付 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 一通电话一项当前调查。旧版本先失效再取消。按任务保存交付记录，通话内只保留一个汇报播放尝试。 |
 | 取证、缓存、预算、Worker 回收 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 每次调查使用独立上下文和缓存。只复用同一调查里工具名和参数都相同的成功结果。 |
 | 云端协议、音频与中断 | [火山语音适配器](../../src/pipecat/services/volcengine) | 保留云端开口、临时转写、最终转写和话轮结束之间的区别。 |
 | 原生聚合器、MCP、WebRTC | [Pipecat 核心](../../src/pipecat) | 涉及通用行为时，同时验证未开启后台调查的路径和对应原生测试，避免把工作台的业务判断写入通用框架。 |
@@ -41,6 +41,7 @@
 - **区分停播和取消。** 云端开口触发话轮和打断。调查汇报首帧前撤销本次播放并保留有效结论，前台空闲后复核。送出首帧后清空该段剩余音频，不自动续播。插问时间可以保留仍在执行的调查。取消和改查要求作废旧版本。
 - **区分调查和原生工具。** `delegate` 与前台异步 `list_commits` 各有回传路径。改动停说或推理触发逻辑时，两条路径分别测试，检查遗漏及重复汇报。
 - **保护待交付结果。** 新建和自动补派共用[单任务受理规则](DESIGN.md#阶段-40-单任务受理规则)。分别核对后台执行和同版本汇报的服务端首帧。测试同类与跨类请求，保留显式改查、取消和无结果异常退出路径。
+- **隔离交付状态。** 流式定稿匹配原稿，首帧与结束通知匹配同一个播放对象。首帧确认不释放通道。覆盖旧任务与重试事件交错、无音频结束、重复通知、通话隔离、历史快照和挂断清理。任务重试不得重新运行 Harness。
 - **保留证据边界。** 区分下载回执、文件正文、提交补丁和实际测试结果。工具返回成功或 SHA 命中只能说明部分事实。报告缺失项目，避免把未核实内容写成结论。
 - **分开记录状态。** 结论就绪、交付放行、收到合成首包、服务端发送首帧、正常播完分别取证。离线测试记录帧或事件，真实通话补充听感和页面表现。
 
