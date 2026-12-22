@@ -24,7 +24,7 @@
 | 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
 | 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 30 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 31 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
 
 若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
 
@@ -43,6 +43,7 @@
 | `BRAVE_MCP_STARTUP_TIMEOUT_SECS` | 默认 10 秒，包含握手和获取工具列表。超时后释放搜索客户端，继续启动。 |
 | `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，同时限制 MCP 和 HTTP API 单次搜索。超时后向模型返回失败提示。 |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
+| `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT` | 每通电话默认 `1`，设置 `2` 并重启后启用[双任务委派](DESIGN.md#423-前台委派与任务引用)。空值按 `1` 处理，开启后台时其他值会阻止启动。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
 | `VOLCENGINE_WEB_EVIDENCE_MODE` | 默认 `observe`，在任务内记录[来源类型和日期线索](HARNESS.md#来源与日期观察)。`off` 仅保留基础统计。`enhance` 在观察基础上向后台网页调查模型提供[筛选过的特征](HARNESS.md#网页证据增强输入)。 |
@@ -56,6 +57,7 @@ macOS 和 Windows 共用同一份模板。已有 `.env` 的电脑升级时，对
 
 ```dotenv
 VOLCENGINE_BACKEND_AGENT=1
+VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=1
 VOLCENGINE_WEB_SEARCH_PROVIDER=api
 VOLCENGINE_WEB_EVIDENCE_MODE=enhance
 VOLCENGINE_WEB_PROMPT_MODE=parallel
@@ -124,7 +126,9 @@ mkdir -p log
 
 [任务注册表](DESIGN.md#会话内轻量历史归档)在通话内保留最多 10 条已退出调查的只读快照。默认单任务下用 `manager.registry.current` 查询当前调查，用 `manager.registry.history` 查看历史。当前记录的 `delivery` 保存待播稿和重试状态。历史只复制退出当时的交付尝试号、播放状态和无音频次数等值。用户插话和调查执行结束都不会单独触发归档。历史不自动加入前台模型上下文，挂断后排查仍需查看本地日志。
 
-[4.2.1 双任务受理](DESIGN.md#421-多任务受理与生命周期)仅供代码内验证。此时使用 `manager.registry.active_tasks()` 枚举记录，按 `entry.occupies_slot` 统计名额，用 `manager.registry.get(ref)` 查询指定调查。工作台没有对应的环境变量。两类工具同时注册时，默认服务仍只受理一项后台调查。
+[双任务受理](DESIGN.md#421-多任务受理与生命周期)需要显式配置 `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2`。服务启动日志 `Voice studio investigation_capacity=2` 表示已启用。按[双任务对白](../../Voice%20Studio%20二次开发体验指南.md#体验双任务)分轮委派。工作台回执 `T2` 对应本通电话 `version=2`，`T2 → T3` 表示成功改查。排查时用 `manager.registry.active_tasks()` 枚举记录，按 `entry.occupies_slot` 统计名额，用 `manager.registry.get(ref)` 查询指定调查。满额时模型可能直接说明未启动，只有实际尝试新建才有 `event=start_blocked`。发现 `event=target_required` 时，核对原话、候选任务和工具编号。
+
+[任务编号](DESIGN.md#通话内固定编号)按整通电话累计，和话轮、播放先后、当前列表位置无关。T1 退出后，“第一项”仍指 T1。若助手直接说明已结束，可没有工具事件。若模型仍尝试操作，核对 `stale_request` 等拒绝回执和 T2 的后续状态，确认它未被取消、替换或重播。
 
 [4.2.2 交付调度](DESIGN.md#422-多结果交付调度)已完成[单任务语音回归](PROGRESS.md#422-单任务语音回归)，双任务接续仅在离线测试中验证。开启调试日志时，`event=result_reserved` 中的 `version` 表示受理顺序，`ready_sequence` 表示汇报就绪顺序。预留通道后还需核对 `result_released`、`result_delivered` 和 `result_playout_ended`。首帧仅确认服务端开始交付。遇到 `result_no_audio` 时，另一份可播结果可以先播，无声的那份等新话轮再复查。
 

@@ -157,6 +157,7 @@ _REPORT = (
 BRAVE_RESEARCH = TaskDefinition(
     name="web_research",
     source="brave",
+    reference_terms=("网页", "Brave", "网上", "网络", "联网", "互联网", "搜索"),
     tool_names=(TOOL,),
     create_evidence_policy=BraveEvidencePolicy,
     description="后台调研公开网页，比较多方资料或综合多次搜索结果。单次查询直接搜索。",

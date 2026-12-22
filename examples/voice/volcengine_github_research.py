@@ -13,10 +13,12 @@ from typing import Any
 
 if __package__:
     from .volcengine_delegation_coordinator import DelegationCoordinator
+    from .volcengine_investigation_routing import without_task_ordinals
     from .volcengine_target_context import Candidate, TargetContext
     from .volcengine_task_definition import EvidencePolicy, TaskDefinition
 else:
     from volcengine_delegation_coordinator import DelegationCoordinator
+    from volcengine_investigation_routing import without_task_ordinals
     from volcengine_target_context import Candidate, TargetContext
     from volcengine_task_definition import EvidencePolicy, TaskDefinition
 
@@ -225,6 +227,11 @@ _DISMISS = re.compile(
 )
 
 
+def _commit_index(text: str) -> re.Match[str] | None:
+    """Find a commit selection independently of the investigation being addressed."""
+    return _INDEX.search(without_task_ordinals(text))
+
+
 def _references_other_repository(text: str, source: str, *, allow_file_paths=False) -> bool:
     """Check repository references against the verified source of a selection."""
     source = source.lower()
@@ -293,7 +300,7 @@ def coordination_target(text, choices, *, selected=None, target_ids=()) -> Candi
         if len(matches) != 1:
             return None
         keys.add(matches[0])
-    for match in _INDEX.finditer(text):
+    for match in _INDEX.finditer(without_task_ordinals(text)):
         index = _ordinal(match, len(choices))
         if not 1 <= index <= len(choices):
             return None
@@ -461,7 +468,7 @@ class GitHubTargets(TargetContext):
                 self.present(self.mentioned)
             elif not (
                 self.selected
-                or _INDEX.search(self.user_text)
+                or _commit_index(self.user_text)
                 or _LIST_ITEM.search(text)
                 or _LIST_LEAD.search(text)
                 or _CANDIDATE_LEAD.search(text)
@@ -476,7 +483,7 @@ class GitHubTargets(TargetContext):
                 return ()
             return choices
         selected = []
-        for token in _INDEX.finditer(text):
+        for token in _INDEX.finditer(without_task_ordinals(text)):
             n = _ordinal(token, len(choices))
             if not 1 <= n <= len(choices):
                 self.clarify("invalid_index")
@@ -565,7 +572,7 @@ class GitHubTargets(TargetContext):
         if not self.candidates:
             # An incomplete list cannot establish order but a verified SHA can
             # resolve a clarification without an ordinal or another lookup.
-            if self.pending and not _INDEX.search(text) and _SHA.search(text):
+            if self.pending and not _commit_index(text) and _SHA.search(text):
                 self._expected = self._resolve(text, self._known)
             return
         # Preserve intent before inference can be interrupted. A passive snapshot
@@ -573,7 +580,7 @@ class GitHubTargets(TargetContext):
         if (
             self.pending
             or _ACTION.search(text)
-            or _INDEX.search(text)
+            or _commit_index(text)
             or _POINTER.search(text)
             or _ALL.search(text)
             or _SHA.search(text)
@@ -600,7 +607,7 @@ class GitHubTargets(TargetContext):
         if not self.candidates:
             if self.ask_now:
                 return "当前无法核实提交顺序，请用一句话询问用户要查的提交号或主题。"
-            if self._lookup and _INDEX.search(self.user_text):
+            if self._lookup and _commit_index(self.user_text):
                 target = coordination_target(self.user_text, self._lookup)
                 if target:
                     return (
@@ -649,7 +656,7 @@ class GitHubTargets(TargetContext):
                 original, incoming, target, choices, selected, self.candidates, quote
             )
         if (
-            _INDEX.search(incoming)
+            _commit_index(incoming)
             or _SHA.search(incoming)
             or _ALL.search(incoming)
             or _references_other_repository(incoming, target.source)
@@ -704,7 +711,7 @@ class GitHubTargets(TargetContext):
     def validate(self, arguments):
         request = arguments["request"].strip()
         choices = self.candidates
-        ordinal = _INDEX.search(self.user_text)
+        ordinal = _commit_index(self.user_text)
         if not choices and self.pending and self._expected:
             choices = self._known
         if not choices and ordinal and self._lookup == ():
@@ -802,6 +809,7 @@ def github_coordinator(session: str, task_type: str) -> DelegationCoordinator | 
 GITHUB_RESEARCH = TaskDefinition(
     name="github_research",
     source="github",
+    reference_terms=("GitHub", "代码", "仓库", "提交"),
     create_target_context=GitHubTargets,
     create_coordinator=github_coordinator,
     routing_instruction=GITHUB_DELEGATION_INSTRUCTION,

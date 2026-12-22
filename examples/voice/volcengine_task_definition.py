@@ -84,6 +84,7 @@ class TaskDefinition:
     # Pre-admission recovery is opt-in. Sharing an MCP tool with a worker
     # does not by itself make foreground calls candidates for arbitration.
     create_coordinator: Callable[[str, str], DelegationCoordinator | None] | None = None
+    reference_terms: tuple[str, ...] = ()
 
     def prompt_for_run(self) -> str:
         """Resolve dynamic instructions once at worker creation, never at tool registration."""
@@ -129,8 +130,8 @@ def register_tasks(
     return tasks
 
 
-def delegation_tool(tasks, handler) -> FunctionSchema:
-    """Expose only registered tasks. Cancelling the sole active task needs no type."""
+def delegation_tool(tasks, handler, *, max_concurrent: int = 1) -> FunctionSchema:
+    """Expose registered tasks and explicit investigation references in dual mode."""
     definitions = [task.definition for task in tasks.values()]
     if not definitions:
         raise ValueError("No available investigation tasks")
@@ -151,6 +152,15 @@ def delegation_tool(tasks, handler) -> FunctionSchema:
                 "type": "string",
                 "description": "逐字引用本轮用户选择目标的原话，不要改写或猜测。新查询省略。",
             },
+        }
+    if max_concurrent > 1:
+        selection["investigation_ref"] = {
+            "type": "string",
+            "description": (
+                "操作已有调查时必填当前任务表中的编号。第 N 项固定指 TN，第一项为 T1，旧编号不重排。"
+                "replace 填被替换的旧编号。"
+                "start 必须省略。不是提交 SHA 或任务类型，不确定时先问用户。"
+            ),
         }
     return FunctionSchema(
         name="delegate",

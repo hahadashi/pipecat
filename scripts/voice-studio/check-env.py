@@ -265,6 +265,14 @@ def main():
     # Editable installs add src/ through a .pth file read on the next interpreter start.
     check_dependencies()
     env = read_environment()
+    if env.get("VOLCENGINE_BACKEND_AGENT") == "1":
+        from volcengine_investigation_routing import investigation_capacity
+
+        try:
+            capacity = investigation_capacity(env)
+        except ValueError as exc:
+            sys.exit(str(exc))
+        print(f"每通电话的后台调查名额上限为 {capacity}。")
     if env.get("BRAVE_API_KEY", "").strip():
         try:
             node_entrypoint()

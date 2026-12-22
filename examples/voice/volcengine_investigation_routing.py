@@ -1,0 +1,176 @@
+#
+# Copyright (c) 2026, Daily
+#
+# SPDX-License-Identifier: BSD 2-Clause License
+#
+
+"""Voice Studio configuration and checks on references to in-call investigations."""
+
+import re
+import unicodedata
+from collections.abc import Mapping
+from dataclasses import dataclass
+from typing import TYPE_CHECKING
+
+if TYPE_CHECKING:
+    from .volcengine_investigation_registry import InvestigationRef
+
+
+def investigation_capacity(env: Mapping[str, str]) -> int:
+    """Validate the per-call limit shared by the launcher and the voice pipeline."""
+    key = "VOLCENGINE_INVESTIGATION_MAX_CONCURRENT"
+    raw = env.get(key, "").strip() or "1"
+    if raw not in ("1", "2"):
+        raise ValueError(f"{key} 仅支持 1 或 2")
+    return int(raw)
+
+
+DUAL_TASK_INSTRUCTIONS = (
+    "本通电话最多同时受理两项调查，可以同类。每次推理以当前任务表的可用名额、编号和状态为准。"
+    "用户分轮提出独立调查（如保留原调查、另外再查）且有空位时，立即调用 delegate 的 start，"
+    "省略 investigation_ref，不要询问是否替换，不要等待前一项汇报。"
+    "第二项调查也直接委派，定位最新提交、搜集资料均交给新调查完成，不先在前台查询。"
+    "每轮最多发起一个委派操作。"
+    "同一句提出两项独立调查时先问先查哪项。普通插问不影响调查。"
+    "start 和 replace 的 task_type 指新调查类型，request 写清目标和篇幅要求。"
+    "操作已有调查必须传 investigation_ref，使用当前任务表中的 T 编号，不能用提交序号或 SHA 代替。"
+    "整通电话按受理顺序固定编号，第一项或第一个调查永远指 T1，第二项指 T2，依此类推。"
+    "只有当前任务表中的编号可操作。旧任务结束、取消或被替换后不重排，不把剩下的一项改称第一项。"
+    "用户点名已退出的编号时说明它已不在进行中，不调用工具，也不改动其他任务。"
+    "介绍或澄清时直接报表中的实际 T 编号和主题，历史受理回执不能证明任务仍在执行。"
+    "明确改查用 replace，取消或不用汇报用 cancel，明确要求重播暂停的结论才用 retry_delivery。"
+    "仅当目标仍在当前任务表且明确要求取消时，调用 delegate，只有收到 cancelled 回执才能说已取消。"
+    "只有一项且未点名时，听到算了不用汇报了，应对该项调用 delegate 的 cancel。"
+    "多项时只操作用户明确点名的编号或唯一业务。若两项同为代码调查或同为网页调查，"
+    "仅说业务名无法定位，先问用户要操作哪个编号，禁止猜选。"
+    "多项时用户只说算了、全部取消或对象不清时不调工具，"
+    "简短列出编号和主题，让用户明确说出操作和编号。不可自行选择最新任务。"
+    "满额时说明未启动也未排队，不能擅自替换。先调用再确认，只按实际回执回答。"
+    "仅 delegated 表示已受理，简短确认一次并说出编号和主题。"
+    "investigation_limit_reached 表示满额，investigation_target_required 表示未执行，需询问具体编号，"
+    "stale_request 或 no_investigation 表示原目标已失效。失败时不要重试或改动其他任务。"
+    "delivery_retry_scheduled 后由程序重播。转述后台结论时仅汇报本次指定的结果，不重复其他任务。"
+)
+
+
+@dataclass(frozen=True, slots=True)
+class TaskChoice:
+    """One task visible when the user made a request, without retaining its worker."""
+
+    ref: "InvestigationRef"
+    task_type: str
+
+
+_DIGITS = str.maketrans("零〇一二两三四五六七八九", "001223456789")
+_NUMBER = r"[\d零〇一二两三四五六七八九十百千万]+"
+_LABEL = re.compile(rf"(?<![a-z0-9])t\s*({_NUMBER})(?![a-z0-9])", re.I)
+_NUMBERED_TASK = re.compile(
+    rf"(?:任务(?:编号)?|调查编号)\s*({_NUMBER})(?!{_NUMBER}|\s*[笔个项起直])"
+    rf"|({_NUMBER})\s*号\s*(?:任务|调查)"
+)
+_ORDINAL = re.compile(
+    rf"第\s*({_NUMBER})\s*[项个](?!\s*(?:代码)?(?:提交|改动|变更(?!为)|修改(?!为|成)|版本|文件))"
+)
+_ORDINAL_RANGE = re.compile(rf"第\s*{_NUMBER}\s*[、和及或到至]\s*第?\s*{_NUMBER}\s*[项个]")
+_NAMED_TASK = re.compile(rf"第\s*{_NUMBER}\s*[项个]\s*(?:后台)?(?:调查|任务)")
+_ACTIONS = {
+    "cancel": r"取消|算了|停掉|停止|终止|撤销|放弃|别查|不查|不用(?:再)?(?:查|调查|汇报|报告|了)|不需要(?:查|调查|汇报|了)|不要再查",
+    "replace": r"改查|改为|改成|换成|换为|替换|改一下|改调查|改到|还是(?:查|分析|调查|看)",
+    "retry_delivery": r"重播|重新播|再播|再放|再讲|重新汇报|再汇报|再说一遍",
+}
+
+
+def _task_label(number: str) -> str:
+    """Keep invalid numbers distinct from an utterance with no number at all."""
+    digits = number.translate(_DIGITS)
+    if tens := re.fullmatch(r"([1-9]?)十([1-9]?)", digits):
+        digits = (tens[1] or "1") + (tens[2] or "0")
+    return f"T{digits}" if re.fullmatch(r"[1-9][0-9]*", digits) else "?"
+
+
+def _uses_task_ordinals(text: str) -> bool:
+    """Leave an unqualified selection such as '深入分析第一项' to the business context."""
+    text = re.sub(r"\s+", "", text)
+    return bool(_NAMED_TASK.search(text)) or any(
+        re.search(pattern, text) for pattern in _ACTIONS.values()
+    )
+
+
+def task_labels(text: str, *, require_context: bool = False) -> set[str]:
+    """Read absolute admission numbers without consulting the remaining task order."""
+    text = unicodedata.normalize("NFKC", text)
+    labels = {_task_label(n) for n in _LABEL.findall(text)}
+    labels.update(_task_label(a or b) for a, b in _NUMBERED_TASK.findall(text))
+    # Before the model chooses an operation, an ordinal could also refer to commits.
+    # Once a control call is proposed, always check the number even for an unfamiliar verb.
+    if not require_context or _uses_task_ordinals(text):
+        labels.update(_task_label(n) for n in _ORDINAL.findall(text))
+        if _ORDINAL_RANGE.search(text):
+            labels.add("?")
+    return labels
+
+
+def without_task_ordinals(text: str) -> str:
+    """Exclude the task in '把第二项改查第一笔提交' from commit selection."""
+    return _ORDINAL.sub("", text) if _uses_task_ordinals(text) else text
+
+
+def _cancel_clause(text: str, selected: TaskChoice, choices: tuple[TaskChoice, ...]) -> str:
+    """Narrow 'keep T1, cancel T2' only when both clauses explicitly name different tasks."""
+    clauses = [part.strip() for part in re.split(r"[,。;!?]", text) if part.strip()]
+    if len(clauses) != 2:
+        return ""
+    keep, cancel = clauses
+    if re.search(r"保留|继续", cancel):
+        keep, cancel = cancel, keep
+    if not re.search(_ACTIONS["cancel"], cancel) or re.search(r"保留|继续", cancel):
+        return ""
+    if not task_labels(cancel) or re.search(_ACTIONS["cancel"], keep):
+        return ""
+    kept = task_labels(keep)
+    others = {c.ref.label for c in choices if c != selected}
+    return cancel if len(kept) == 1 and kept <= others else ""
+
+
+def matches_request(
+    text: str,
+    operation: str,
+    selected: TaskChoice,
+    choices: tuple[TaskChoice, ...],
+    terms: Mapping[str, tuple[str, ...]],
+) -> bool:
+    """Require independent evidence in this utterance before acting on a model-selected ID."""
+    normalized = unicodedata.normalize("NFKC", text).lower()
+    text = re.sub(r"\s+", "", normalized)
+    if not re.search(_ACTIONS[operation], text):
+        return False
+    if re.search(
+        r"全部|所有|都(?:别|不|停|取消)|两[个项](?:任务|调查)?(?:都|一起)|没说|没让|没有让|"
+        r"(?:别|不|不要|不用|不需要)(?:再|去)?(?:取消|停|改|换|重播|重新播)",
+        text,
+    ):
+        return False
+    if operation == "cancel":
+        if re.search(r"如何取消|怎么取消|取消了吗|是否取消|取消了没|取消过|改查|改成|换成", text):
+            return False
+        if re.search(r"保留|继续", text):
+            normalized = _cancel_clause(normalized, selected, choices)
+            if not normalized:
+                return False
+            text = re.sub(r"\s+", "", normalized)
+    labels = task_labels(normalized)
+    if operation == "replace":
+        if re.search(r"另外|保留|新增|再开|不要改|别改", text):
+            return False
+        # A replacement may name a different business after the verb.
+        before, *rest = re.split(r"改查|改为|改成|换成|换为|改到", text, maxsplit=1)
+        if rest and before:
+            text = before
+    kinds = {name for name, words in terms.items() if any(w.lower() in text for w in words)}
+    if kinds and kinds != {selected.task_type}:
+        return False
+    if labels:
+        return labels == {selected.ref.label}
+    if len(choices) == 1:
+        return True
+    return bool(kinds) and sum(item.task_type in kinds for item in choices) == 1

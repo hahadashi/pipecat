@@ -46,6 +46,7 @@ from volcengine_investigation_harness import (
     ObservedToolResult,
 )
 from volcengine_investigation_registry import InvestigationRegistry
+from volcengine_investigation_routing import DUAL_TASK_INSTRUCTIONS, investigation_capacity
 from volcengine_investigations import (
     INVESTIGATION_REPORT_TEXT_TYPE,
     InvestigationAggregator,
@@ -282,8 +283,13 @@ class RoutingLLM(GuardedLLM):
     def build_chat_completion_params(self, params_from_context):
         """Only copy the system message. The shared LLMContext retains its original history."""
         params = super().build_chat_completion_params(params_from_context)
-        if self.investigation and any(
-            t.ask_now or t.dismissed for t in getattr(self.investigation, "targets", {}).values()
+        if self.investigation and (
+            (self._report_playback and self.investigation.dual_mode)
+            or getattr(self.investigation, "action_completed", False)
+            or any(
+                t.ask_now or t.dismissed
+                for t in getattr(self.investigation, "targets", {}).values()
+            )
         ):
             if params.get("tools"):
                 params["tool_choice"] = "none"
@@ -303,7 +309,9 @@ class RoutingLLM(GuardedLLM):
         return params
 
 
-def frontend_instructions(tools: ToolsSchema, tasks: dict[str, RegisteredTask]) -> str:
+def frontend_instructions(
+    tools: ToolsSchema, tasks: dict[str, RegisteredTask], *, max_concurrent: int = 1
+) -> str:
     """Build routing guidance from the capabilities available to this call."""
     names = {tool.name for tool in tools.standard_tools}
     rules = [
@@ -330,7 +338,9 @@ def frontend_instructions(tools: ToolsSchema, tasks: dict[str, RegisteredTask]) 
         )
     if tasks:
         rules.append(
-            "仅一项后台调查。按任务范围选择 delegate 的 task_type，request 保留用户的篇幅与格式要求。开始用 start，用户明确要求替换当前目标才用 replace，取消或不用汇报用 cancel。"
+            DUAL_TASK_INSTRUCTIONS
+            if max_concurrent > 1
+            else "仅一项后台调查。按任务范围选择 delegate 的 task_type，request 保留用户的篇幅与格式要求。开始用 start，用户明确要求替换当前目标才用 replace，取消或不用汇报用 cancel。"
             "用户要求另一项独立调查时，前项还在执行则先问是否替换。前项已结束但尚未开播或返回 investigation_delivery_pending 时，"
             "说明前项待汇报、新任务未启动也未排队，保留原结论交给程序汇报。不要自行重试、取消或改用 replace。"
             "仅当汇报暂停且用户明确要求重播时用 retry_delivery，返回 delivery_retry_scheduled 后由程序播报，不要复述结论。"
@@ -352,7 +362,8 @@ async def run_bot(
     background_demo: bool = False,
     tasks: dict[str, RegisteredTask],
 ):
-    logger.info("Starting bot")
+    max_concurrent = investigation_capacity(os.environ) if tasks else 1
+    logger.info("Starting bot investigation_capacity={}", max_concurrent if tasks else 0)
     commit_handler = next(
         (tool.handler for tool in tools.standard_tools if tool.name == "list_commits"), None
     )
@@ -364,7 +375,7 @@ async def run_bot(
         base_url=ARK_URL,
         settings=OpenAILLMService.Settings(
             model=ARK_MODEL,
-            system_instruction=frontend_instructions(tools, tasks)
+            system_instruction=frontend_instructions(tools, tasks, max_concurrent=max_concurrent)
             + (BACKGROUND_DEMO_INSTRUCTION if background_demo else ""),
             extra={"extra_body": {"thinking": {"type": "disabled"}}},
         ),
@@ -437,7 +448,9 @@ async def run_bot(
             )
             for name, task in tasks.items()
         }
-        investigation = InvestigationManager(llm, assistant_aggregator, harnesses)
+        investigation = InvestigationManager(
+            llm, assistant_aggregator, harnesses, max_concurrent=max_concurrent
+        )
         llm.investigation = investigation
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
     else:
@@ -872,6 +885,10 @@ async def load_tools(*, definitions=None):
         if enable_backend and not tasks:
             logger.warning("No backend task has all required tools.")
         logger.info("Voice studio backend tasks: {}", sorted(tasks))
+        if tasks:
+            logger.info(
+                "Voice studio investigation_capacity={}", investigation_capacity(os.environ)
+            )
         tools = ToolsSchema(standard_tools=[managed_mcp_tool(t) for t in tools.standard_tools])
         yield tools, tasks
 

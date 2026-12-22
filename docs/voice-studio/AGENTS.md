@@ -14,6 +14,7 @@
 | --- | --- | --- |
 | 提示词、工具名单、服务组装、页面 | [examples/voice](../../examples/voice) 中的 `volcengine-*` 和 `volcengine_*` 文件 | 可选工具缺失时保留基本语音对话。GitHub 维持只读和前后台独立工具名单。 |
 | 任务身份、执行、交付记录与历史 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 回调联合校验 ID 和版本。历史只存值，不得参与占用判断、授权播放或进入前台提示词。挂断清空。 |
+| 通话容量与任务选择 | [volcengine_investigation_routing.py](../../examples/voice/volcengine_investigation_routing.py) | 启动脚本和服务共用校验。业务称呼由任务定义提供，任务编号与提交目标分别核对。 |
 | 调查受理、取消、改查、交付 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 服务默认一项调查，[双任务模式](DESIGN.md#421-多任务受理与生命周期)按引用修改。旧版本先失效再取消。按任务保存交付记录，通话内只保留一个汇报播放尝试。 |
 | 取证、缓存、预算、Worker 回收 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 每次调查使用独立上下文和缓存。只复用同一调查里工具名和参数都相同的成功结果。 |
 | 云端协议、音频与中断 | [火山语音适配器](../../src/pipecat/services/volcengine) | 保留云端开口、临时转写、最终转写和话轮结束之间的区别。 |
@@ -40,7 +41,7 @@
 - **前台优先。** 保持帧处理快速。耗时工作使用 Pipecat 管理的任务和 Worker。确认语与后台调查可以并行，前台占用期间只准备汇报文本，不抢先合成汇报音频。
 - **区分停播和取消。** 云端开口触发话轮和打断。调查汇报首帧前撤销本次播放并保留有效结论，前台空闲后复核。送出首帧后清空该段剩余音频，不自动续播。插问时间可以保留仍在执行的调查。取消和改查要求作废旧版本。
 - **区分调查和原生工具。** `delegate` 与前台异步 `list_commits` 各有回传路径。改动停说或推理触发逻辑时，两条路径分别测试，检查遗漏及重复汇报。
-- **保护待交付结果。** 新建和自动补派共用[单任务受理规则](DESIGN.md#阶段-40-单任务受理规则)。分别核对后台执行和同版本汇报的服务端首帧。测试同类与跨类请求，保留显式改查、取消和无结果异常退出路径。
+- **保护待交付结果。** 双任务模式只允许前台显式发起第二项，已有活动任务时不补派。默认模式的新建和自动补派共用[单任务受理规则](DESIGN.md#阶段-40-单任务受理规则)。分别核对后台执行和同版本汇报的服务端首帧。测试同类与跨类请求，保留显式改查、取消和无结果异常退出路径。
 - **隔离交付状态。** 流式定稿匹配原稿，首帧与结束通知匹配同一个播放对象。首帧确认不释放通道。覆盖旧任务与重试事件交错、无音频结束、重复通知、通话隔离、历史快照和挂断清理。任务重试不得重新运行 Harness。
 - **验证退出顺序。** 改查和取消立即撤销旧任务，通话退出才等待清理。用[原生运行器测试](../../tests/test_volcengine_routing.py)覆盖空闲结束，另测断开、异常和后台关闭。播放测试用[下行帧](../../tests/volcengine_frames.py)触发待播检查，避免直接改聚合器的私有状态或手动放行结果。
 - **保留证据边界。** 区分下载回执、文件正文、提交补丁和实际测试结果。工具返回成功或 SHA 命中只能说明部分事实。报告缺失项目，避免把未核实内容写成结论。
@@ -74,11 +75,14 @@
   tests/test_volcengine_replay.py tests/test_volcengine_admission.py tests/test_volcengine_registry.py \
   tests/test_volcengine_request_tracker.py tests/test_volcengine_intent_arbitration.py \
   tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
+  tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
 ```
 
+- [委派反馈回归](../../tests/test_volcengine_delegation_feedback.py)使用固定的模型流式输出，经过原生工具调度和前台聚合器，对照模型输入、真实回执、任务表和 TTS 合成请求。搭配[取消问句和挂断测试](PROGRESS.md#423-通话复测与回归)执行。默认命令中已知失败按具体异常标记 `xfail(strict=True)`。用 `--runxfail` 直接检查失败，修复后移除相应标记，保留断言。
 - [交付调度回归](../../tests/test_volcengine_delivery.py)分别在入队前后、首帧前后、TTS 结束和助手停说两种先后顺序下检查唯一通道。覆盖空重述、无声合成、作废草稿、撤销与迟到帧。用原生帧队列验证第二份结论能自动接续。
+- [双任务委派回归](../../tests/test_volcengine_multi_task_routing.py)必须经过前台工具处理函数和独立用户话轮。检查指代歧义、错误或过期编号、重复委派、执行期任务数变化、满额拒绝和单任务兼容。固定编号要覆盖 T1 退出后只剩 T2、替换为 T3、历史淘汰和重拨。模拟模型把“第一项”误填为 T2，逐项验证取消、改查、重播均无副作用。另测“第二项调查改查第一笔提交”，分开验证任务编号和提交序号。模型单点测试另外记录，不能当作真人交付验收。
 - [并发回归](../../tests/test_volcengine_concurrency.py)分别检查名额、任务引用、交付记录和播放通道。覆盖同类、跨类、反序完成、取消一项、无声重试与挂断。保留默认单任务的对照用例。
 - 调查交付回归重点看 [TestInvestigationForegroundHandoff 和 TestInvestigationEmptyTurnPipeline](../../tests/test_volcengine_investigations.py)。用 `run_test()` 构造先后顺序，断言写入内容、推理帧次数和失效版本行为。
 - 修改判停、MCP 或传输层时，按影响范围补跑 [test_user_turn_controller.py](../../tests/test_user_turn_controller.py)、[test_mcp_service.py](../../tests/test_mcp_service.py) 或 [test_smallwebrtc_transport.py](../../tests/test_smallwebrtc_transport.py)。记录跳过和失败的测试。

@@ -62,7 +62,9 @@ if __package__:
         Investigation,
         InvestigationRef,
         InvestigationRegistry,
+        InvestigationSnapshot,
     )
+    from .volcengine_investigation_routing import TaskChoice, matches_request, task_labels
     from .volcengine_request_tracker import RequestTracker
     from .volcengine_target_context import Candidate
     from .volcengine_task_definition import delegation_tool
@@ -74,7 +76,9 @@ else:
         Investigation,
         InvestigationRef,
         InvestigationRegistry,
+        InvestigationSnapshot,
     )
+    from volcengine_investigation_routing import TaskChoice, matches_request, task_labels
     from volcengine_request_tracker import RequestTracker
     from volcengine_target_context import Candidate
     from volcengine_task_definition import delegation_tool
@@ -151,6 +155,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._tracked_reply_turn = None
         self._turn = 0
         self.transcript_turn: int | None = None
+        self.transcript_text = ""
+        self.input_choices: tuple[TaskChoice, ...] = ()
         self._input_open = False
         self._waiting_for_reply = False
         self._reply_id = 0
@@ -196,6 +202,12 @@ class InvestigationAggregator(LLMAssistantAggregator):
     def start_user_input(self) -> int:
         """Close delivery as soon as the user starts, before the transcript arrives."""
         self._turn += 1
+        self.transcript_text = ""
+        # Interrupting an already playing report can retire it. Keep the choices
+        # from the instant of speech so an ambiguous request cannot switch owners.
+        self.input_choices = tuple(
+            TaskChoice(entry.ref, entry.task_type) for entry in self.registry.active_tasks()
+        )
         # An in-transit report is still held on its entry. Recheck its route
         # after this turn, even if the old queue has not drained yet.
         self._reservation = None
@@ -927,6 +939,7 @@ class InvestigationUserAggregator(LLMUserAggregator):
             text = messages[-1].get("content")
             if isinstance(text, str) and text.strip():
                 self._delivery.transcript_turn = self._delivery.current_turn
+                self._delivery.transcript_text = text
                 tracker = self._delivery.tracker
                 if tracker:
                     # Snapshot the presented order before begin_turn can change focus.
@@ -987,17 +1000,21 @@ class InvestigationManager:
             frontend: Owner of the investigation and cancellation tasks.
             aggregator: The call's shared output and registry.
             harnesses: Registered task types, with a fresh worker per invocation.
-            max_concurrent: Number of open investigations. The studio uses one.
+            max_concurrent: Number of open investigations allowed on this call.
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
         self._max_concurrent = max_concurrent
+        self._reference_terms = {}
+        self._last_action_turn: int | None = None
         self._frontend = frontend
         self._aggregator = aggregator
         self._harnesses = harnesses
         self.targets = {}
         for name, harness in harnesses.items():
             definition = getattr(harness, "definition", None)
+            if definition and definition.reference_terms:
+                self._reference_terms[name] = definition.reference_terms
             if definition and definition.create_target_context:
                 self.targets[name] = definition.create_target_context()
         aggregator.targets = self.targets
@@ -1032,7 +1049,19 @@ class InvestigationManager:
 
     def tool(self) -> FunctionSchema:
         """Build the frontend's structured investigation tool."""
-        return delegation_tool(self._harnesses, self._delegate_from_inference)
+        return delegation_tool(
+            self._harnesses, self._delegate_from_inference, max_concurrent=self._max_concurrent
+        )
+
+    @property
+    def dual_mode(self) -> bool:
+        """Whether the frontend needs explicit references for existing investigations."""
+        return self._max_concurrent > 1
+
+    @property
+    def action_completed(self) -> bool:
+        """A receipt follow-up should explain success or rejection without another action."""
+        return self.dual_mode and self._last_action_turn == self._aggregator.current_turn
 
     def _request_state(self):
         return (
@@ -1064,21 +1093,104 @@ class InvestigationManager:
                 {"status": "stale_request"}, properties=FunctionCallResultProperties(run_llm=False)
             )
             return
-        await self.delegate(params)
+        args = params.arguments
+        operation = args.get("operation")
+        if not self.dual_mode:
+            if "investigation_ref" in args:
+                await params.result_callback({"status": "invalid_operation_or_request"})
+                return
+            # A single slot can still have had multiple admissions during the call.
+            if operation in ("cancel", "replace", "retry_delivery"):
+                labels = task_labels(self._aggregator.transcript_text)
+                current = self.registry.current
+                if current and labels and labels != {current.ref.label}:
+                    await params.result_callback({"status": "stale_request"})
+                    return
+            await self.delegate(params)
+            return
+
+        label = args.get("investigation_ref")
+        ref = None
+        if self.action_completed:
+            await params.result_callback({"status": "stale_request"})
+            return
+        # Claim the utterance before the first await, even on rejection. A parallel
+        # call or a follow-up inference must not guess another target for it.
+        if self._aggregator.transcript_text:
+            self._last_action_turn = self._aggregator.current_turn
+        if operation in ("cancel", "replace", "retry_delivery"):
+            choices = self._aggregator.input_choices
+            selected = next((item for item in choices if item.ref.label == label), None)
+            if not self.registry.active_tasks():
+                await params.result_callback({"status": "no_investigation"})
+                return
+            if self._named_retired_task() or (
+                label and (not selected or not self.registry.is_active(selected.ref))
+            ):
+                await params.result_callback({"status": "stale_request"})
+                return
+            if not selected or not matches_request(
+                self._aggregator.transcript_text,
+                operation,
+                selected,
+                choices,
+                self._reference_terms,
+            ):
+                logger.info("investigation event=target_required operation={}", operation)
+                await params.result_callback({"status": "investigation_target_required"})
+                return
+            ref = selected.ref
+        elif "investigation_ref" in args:
+            await params.result_callback({"status": "invalid_operation_or_request"})
+            return
+        await self.delegate(params, target_ref=ref)
+
+    def _named_retired_task(self) -> InvestigationSnapshot | None:
+        """Look up only the explicitly named admission, never a position in history."""
+        labels = task_labels(self._aggregator.transcript_text, require_context=True)
+        if len(labels) != 1:
+            return None
+        return next((r for r in self.registry.history if r.ref.label in labels), None)
+
+    def _retired_task_hint(self) -> str:
+        """Describe the named past admission without adding its content to the prompt."""
+        record = self._named_retired_task()
+        if not record or (
+            self.action_completed
+            and any(c.ref == record.ref for c in self._aggregator.input_choices)
+        ):
+            return ""
+        state = {
+            "completed": "已结束",
+            "replace": "已被替换",
+            "cancel": "已取消",
+            "failed": "已失败",
+        }.get(record.reason, "已退出")
+        return (
+            f"\n本轮提到的 {record.ref.label} {state}，不能操作。直接说明原任务状态，不调用工具。"
+        )
 
     def routing_state(self) -> str:
         """Describe current execution without injecting user text into system instructions."""
         hint = "".join(target.hint() for target in self.targets.values())
-        if self._max_concurrent > 1:
+        if self.dual_mode:
             entries = self.registry.active_tasks()
             available = self._max_concurrent - sum(entry.occupies_slot for entry in entries)
             states = "".join(
-                f"{entry.task_type} 调查（版本 {entry.version}）"
+                f"\n{entry.ref.label} {entry.task_type} 调查（版本 {entry.version}，发起话轮 {entry.origin_turn}）"
                 + ("已结束执行。" if entry.execution_done else "正在执行。")
+                + ("占名额。" if entry.occupies_slot else "已释放名额。")
                 + self._aggregator.playback_hint(entry.ref)
                 for entry in entries
             )
-            return f"后台调查可用名额 {available}。" + states + hint
+            return (
+                f"\n本通电话累计受理 {self.registry.version} 项，仅以下活动编号可操作。"
+                f"当前任务表：容量 {self._max_concurrent}，后台调查可用名额 {available}。"
+                + (states or "无活动调查。")
+                + self._retired_task_hint()
+                + "\n"
+                + hint
+            )
         active = self.registry.current
         if not active:
             return "当前没有后台调查。" + hint
@@ -1196,11 +1308,13 @@ class InvestigationManager:
         request = request.strip() if isinstance(request, str) else ""
         if operation == "cancel":
             cancelled = self.invalidate("cancel", ref=target_ref)
-            await params.result_callback(
-                {"status": "no_investigation"}
-                if cancelled is None
-                else {"status": "cancelled", "version": cancelled}
-            )
+            if cancelled is None:
+                await params.result_callback({"status": "no_investigation"})
+            else:
+                result = {"status": "cancelled", "version": cancelled}
+                if self.dual_mode:
+                    result.update(self._reference_receipt(target_entry))
+                await params.result_callback(result)
             return
         if operation == "retry_delivery":
             if (
@@ -1210,7 +1324,10 @@ class InvestigationManager:
                 and self._aggregator.retry_delivery(target_entry.ref)
             ):
                 self._generation += 1
-                await params.result_callback({"status": "delivery_retry_scheduled"})
+                result = {"status": "delivery_retry_scheduled"}
+                if self.dual_mode:
+                    result.update(self._reference_receipt(target_entry))
+                await params.result_callback(result)
             else:
                 await params.result_callback({"status": "no_paused_delivery"})
             return
@@ -1272,6 +1389,10 @@ class InvestigationManager:
             ids=params.arguments.get("target_ids", []),
         )
         result = {"status": "delegated", "version": investigation.version}
+        if self.dual_mode:
+            result.update(self._reference_receipt(investigation))
+            if target_entry:
+                result["replaced_ref"] = target_entry.ref.label
         if self._aggregator.can_reuse_confirmation(params.tool_call_id):
             investigation_harness.log_benchmark_event(
                 investigation.task_id, "delegate_confirmation_reused"
@@ -1281,6 +1402,11 @@ class InvestigationManager:
             )
         else:
             await params.result_callback(result)
+
+    @staticmethod
+    def _reference_receipt(entry: Investigation) -> dict[str, str]:
+        """Identify the affected admission for both tool history and the studio."""
+        return {"investigation_ref": entry.ref.label, "task_type": entry.task_type}
 
     def resume(self, parent: PipelineWorker, window: DecisionWindow, candidate: Candidate) -> str:
         """Recheck eligibility and admit at most one missed request without a synthetic tool call."""

@@ -184,6 +184,25 @@ def offline_bot(app, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("capacity", [None, "1", "2"])
+async def test_call_capacity_controls_tool_and_system_prompt(offline_bot, monkeypatch, capacity):
+    setup, _, call = offline_bot
+    key = "VOLCENGINE_INVESTIGATION_MAX_CONCURRENT"
+    monkeypatch.delenv(key, raising=False)
+    if capacity:
+        monkeypatch.setenv(key, capacity)
+    await call(AsyncMock())
+    frontend = setup["RoutingLLM"]
+    manager = frontend.return_value.investigation
+    instructions = frontend.call_args.kwargs["settings"].system_instruction
+    dual = capacity == "2"
+    assert manager.dual_mode == dual
+    assert ("investigation_ref" in manager.tool().properties) == dual
+    assert ("最多同时受理两项调查" in instructions) == dual
+    assert ("仅一项后台调查" in instructions) != dual
+
+
+@pytest.mark.asyncio
 async def test_native_idle_shutdown_drains_before_runner_exits(offline_bot, monkeypatch):
     """The real runner checks for dangling tasks before returning to run_bot."""
     setup, _, call = offline_bot
@@ -464,6 +483,30 @@ def test_routing_state_is_refreshed_without_modifying_history(app):
     assert "任务执行中" in first and "当前日期" in first
     assert "已结束" in second and "任务执行中" not in second
     assert history[0]["content"] == "语音助手"
+
+
+@pytest.mark.parametrize(
+    "dual,completed,report,choice",
+    [
+        (True, True, False, "none"),
+        (True, False, True, "none"),
+        (True, False, False, "auto"),
+        (False, False, True, "auto"),
+    ],
+)
+def test_dual_receipts_and_report_rephrasing_cannot_launch_tools(
+    app, dual, completed, report, choice
+):
+    llm = object.__new__(app["RoutingLLM"])
+    llm.investigation = SimpleNamespace(dual_mode=dual, action_completed=completed)
+    llm._report_playback = object() if report else None
+    tools = [{"type": "function"}]
+    with patch.object(
+        app["OpenAILLMService"],
+        "build_chat_completion_params",
+        side_effect=lambda _: dict(tools=tools, tool_choice="auto"),
+    ):
+        assert llm.build_chat_completion_params({}) == dict(tools=tools, tool_choice=choice)
 
 
 def test_clarification_keeps_tool_schema_and_disables_execution(app):

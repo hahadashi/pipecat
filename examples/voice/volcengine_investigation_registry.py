@@ -30,6 +30,11 @@ class InvestigationRef:
     task_id: str
     version: int
 
+    @property
+    def label(self) -> str:
+        """Short call-local label. Only the full reference identifies an admission."""
+        return f"T{self.version}"
+
 
 @dataclass(slots=True)
 class DeliveryState:

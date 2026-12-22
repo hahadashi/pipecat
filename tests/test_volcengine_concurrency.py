@@ -229,11 +229,16 @@ async def test_only_the_named_investigation_is_revoked(operation, index):
             assert await operate(manager, operation, target.ref, task_type=WEB) == {
                 "status": "delegated",
                 "version": 3,
+                "investigation_ref": "T3",
+                "task_type": WEB,
+                "replaced_ref": target.ref.label,
             }
         else:
             assert await operate(manager, operation, target.ref) == {
                 "status": "cancelled",
                 "version": target.version,
+                "investigation_ref": target.ref.label,
+                "task_type": target.task_type,
             }
             assert await call.submit(WEB) == "delegated"
         await asyncio.wait_for(closing.wait(), 1)

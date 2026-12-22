@@ -15,7 +15,11 @@ from loguru import logger
 from websockets.exceptions import ConnectionClosedError
 from websockets.frames import Close
 
+from pipecat.frames.frames import TTSSpeakFrame
+from pipecat.pipeline.pipeline import Pipeline
+from pipecat.pipeline.worker import PipelineWorker
 from pipecat.services.volcengine import _socket, tts
+from pipecat.workers.runner import WorkerRunner
 
 
 @pytest.mark.asyncio
@@ -45,6 +49,82 @@ async def test_tts_opens_without_a_pong_deadline():
 
     assert connect.await_args.kwargs == {"ping_timeout": None}
     await service.cleanup()
+
+
+class UnfinishedReceiver(AssertionError):
+    """The runner returned while the synthesis receiver was still closing."""
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "slow_close",
+    [
+        pytest.param(False, id="immediate"),
+        pytest.param(
+            True,
+            id="slow-socket",
+            marks=pytest.mark.xfail(
+                strict=True,
+                raises=UnfinishedReceiver,
+                reason="The session is removed before the receiver finishes closing its socket.",
+            ),
+        ),
+    ],
+)
+async def test_greeting_receiver_finishes_before_runner_exits(slow_close):
+    """Hang up as the provider finishes the greeting and closes its socket."""
+    service = tts.VolcengineTTSService(api_key="offline", speaker="offline")
+    worker = PipelineWorker(Pipeline([service]), enable_rtvi=False)
+    runner = WorkerRunner(handle_sigint=False)
+    await runner.add_workers(worker)
+    closing = asyncio.Event()
+    release = asyncio.Event()
+    socket = AsyncMock()
+    receiver = None
+
+    async def close():
+        nonlocal receiver
+        receiver = asyncio.current_task()
+        closing.set()
+        if slow_close:
+            # Bound the simulated peer delay even when cleanup awaits the receiver.
+            try:
+                await asyncio.wait_for(release.wait(), 0.5)
+            except TimeoutError:
+                pass
+
+    socket.close.side_effect = close
+
+    @worker.event_handler("on_pipeline_started")
+    async def greet(worker, frame):
+        await worker.queue_frame(TTSSpeakFrame("你好，可以开始说了。"))
+
+    events = [
+        (tts._CONNECTION_STARTED, "connection", b""),
+        (tts._SESSION_STARTED, "session", b""),
+        (tts._AUDIO, "session", bytes(960)),
+        (tts._SESSION_FINISHED, "session", b""),
+    ]
+    with (
+        patch.object(tts, "connect_voice", AsyncMock(return_value=socket)),
+        patch.object(tts, "uuid4", side_effect=["connection", "session"]),
+        patch.object(tts, "_receive", side_effect=events),
+    ):
+        running = asyncio.create_task(runner.run())
+        try:
+            await asyncio.wait_for(closing.wait(), 3)
+        finally:
+            try:
+                await runner.cancel()
+                await asyncio.wait_for(running, 4)
+                pending = receiver is not None and not receiver.done()
+            finally:
+                release.set()
+                if receiver is not None:
+                    await asyncio.wait_for(asyncio.gather(receiver, return_exceptions=True), 1)
+    assert receiver is not None and "_receive_audio" in receiver.get_name()
+    if pending:
+        raise UnfinishedReceiver(receiver.get_name())
 
 
 @pytest.mark.asyncio

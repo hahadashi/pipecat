@@ -151,7 +151,7 @@ def test_studio_setup_copies_only_the_studio_section_once(tmp_path, monkeypatch)
         for line in generated.splitlines()
         if line and not line.startswith("#")
     ]
-    assert len(names) == len(settings) == 30
+    assert len(names) == len(settings) == 31
     assert list(settings) == names
     assert set(script.REQUIRED) <= settings.keys()
     expected = {
@@ -164,6 +164,7 @@ def test_studio_setup_copies_only_the_studio_section_once(tmp_path, monkeypatch)
         "NO_PROXY": "localhost,127.0.0.1,::1",
         "BRAVE_PROXY": "",
         "VOLCENGINE_BACKEND_AGENT": "1",
+        "VOLCENGINE_INVESTIGATION_MAX_CONCURRENT": "1",
         "VOLCENGINE_WEB_SEARCH_PROVIDER": "api",
         "VOLCENGINE_WEB_EVIDENCE_MODE": "enhance",
         "VOLCENGINE_WEB_PROMPT_MODE": "parallel",

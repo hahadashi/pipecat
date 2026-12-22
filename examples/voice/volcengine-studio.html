@@ -105,6 +105,13 @@ function addMessage(role) {
 function seconds(ms) {
   return (ms / 1000).toFixed(2) + " 秒";
 }
+function delegateLabel(result) {
+  const topic = result?.task_type === "github_research" ? "GitHub 调查"
+    : result?.task_type === "web_research" ? "网页调查" : "调查";
+  const ref = result?.investigation_ref;
+  if (!ref) return "";
+  return result.replaced_ref ? `${topic} · ${result.replaced_ref} → ${ref} · ` : `${topic} · ${ref} · `;
+}
 function receive({type, data}) {
   if (type === "server-message" && data?.type === "voice-turn-timing") {
     if (!timingAnchor) return;
@@ -156,10 +163,17 @@ function receive({type, data}) {
         : outcome === "delegated" ? "已提交"
         : outcome === "investigation_in_progress" ? "已有调查"
         : outcome === "investigation_delivery_pending" ? "上一项待汇报，本次未启动"
+        : outcome === "investigation_limit_reached" ? "调查名额已满，未排队"
+        : outcome === "investigation_target_required" ? "请明确指定调查"
+        : outcome === "no_investigation" ? "没有对应调查"
+        : outcome === "stale_request" ? "请求已失效"
+        : outcome === "invalid_operation_or_request" ? "调查操作或参数无效"
         : outcome === "delivery_retry_scheduled" ? "已安排重播"
         : outcome === "no_paused_delivery" ? "没有暂停的汇报"
         : outcome === "invalid_task_type" ? "调查类型不可用" : "已返回";
-      call.status.textContent = `${call.kind} · ${data.function_name || call.name} · ${label}`;
+      const target = call.name === "delegate" ? delegateLabel(data.result) : "";
+      call.status.textContent = target ? `后台 Agent · delegate · ${target}${label}`
+        : `${call.kind} · ${data.function_name || call.name} · ${label}`;
     }
     toolRows.delete(data.tool_call_id);
   } else if (type === "user-started-speaking") {
