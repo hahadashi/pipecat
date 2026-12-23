@@ -422,7 +422,7 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 - `confirmation` 为 130 个独立场景，每次全量比较调模型 390 次。现行规则 A、主题增强 B、待确认协议 C 逐组轮换顺序。`shared` 只比较三组都能表达的 75 条。`dialogue` 单独评 C，10 组最多 24 轮。模型未建立下一问就终止该组，不用预期答案补齐历史。
 - `--jobs` 可取 1 至 4，仅并发不同场景。测延迟保持默认 1。普通问答重复 5 次共 150 个请求。`first_text_ms`、`first_tool_ms` 和 `last_argument_ms` 分别计到首个文本增量、首个工具增量和最后一个非空参数增量。无对应输出时留空。末次增量不保证参数合法。
 - 按 `trial`、`case` 和 `step` 查明细。`route_ok` 检查模型决策，`state_ok` 检查程序状态，`ok` 为综合结果。`claimed` 只表示模拟领取，`wrong_claim` 记录意外领取或与预期不符的领取。`mixed` 标记工具夹带文字，`promise` 为需人工复核的措辞线索。`passed_scenarios` 要求整组通过。
-- 请求异常或无完整结束标志时返回非零，汇总排除对应三组对照或整段对话。用 `--case` 重跑整组。模型决策错误仍计入分母，退出码不表示达标。详见[协议与边界](DESIGN.md#42431-前台多轮语义路由验证)和[实测结果](PROGRESS.md#42431-前台多轮语义路由验证)。
+- 请求异常或无完整结束标志时返回非零，汇总排除同一次试验的整组对照或整段对话。用 `--case` 重跑整组。模型决策错误仍计入分母，退出码不表示达标。详见[协议与边界](DESIGN.md#42431-前台多轮语义路由验证)和[实测结果](PROGRESS.md#42431-前台多轮语义路由验证)。
 
 [4.2.4.3.1-A](DESIGN.md#42431-a-确认超时与失效保护) 在 C 组新增 `end_reason` 和 `proposal_blocked`。前者表示本轮结束事件的原因，后者表示模型发出了新操作提议但没有进入待确认状态。`blocked_proposals` 汇总此类次数。模型选错且程序拦截时，`route_ok` 仍为假。只有 `no_response` 可作为后续超时提示依据。
 
@@ -432,6 +432,29 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 .venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_confirmation.py -k expired_proposal
 .venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_pending_action.py
 ```
+
+### 动态上下文对照
+
+[4.2.4.3.1-B](DESIGN.md#42431-b-前台语义路由与上下文) 在原有评测命令上增加 `--compare-context`，保留不加参数的旧对照。先离线核对样本和状态转换。
+
+```bash
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite confirmation --compare-context
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite dialogue --compare-context
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite challenge
+```
+
+以下命令调用方舟，按实际请求计费。固定集 130 条共 520 次推理，连续对话 10 组最多 48 次，新增口语集 30 条共 60 次。普通问答计时单独串行执行，10 条重复 6 次共 240 次。
+
+```bash
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite confirmation --compare-context --live --jobs 4
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite dialogue --compare-context --live --jobs 4
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite challenge --live --jobs 4
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite confirmation --compare-context --live --group ordinary --repeat 6
+```
+
+- `confirmation` 对比 A、B、C、D 四组，`dialogue` 对比 C 和 D。`challenge` 始终只比较 C 和 D，覆盖口语插问、状态、失效后新请求、歧义和复合句。每组生成自己的后续问题。出现无效流时按原命令加 `--case` 和场景号重跑整组，不选择性替换答错的样本。
+- `contextual` 代表 D。`constraint=choose` 表示提议不允许附编号，`closed` 表示本轮不提供委派。`protocol_error` 记录协议拒绝原因。`text_signal` 仅在指定样本中检查文本线索，单列 `text_hits / text_checks`，不参与路由计分。工具夹带文本和疑似无回执承诺仍需分开核查。
+- 评测不接入真实电话，不触发调查。`first_ms` 统计从提交请求到首个文本或工具增量的耗时，包含网络时间。请勿用并发批次推断串行时延或首播时间。见[最新对照](PROGRESS.md#42431-b-前台语义路由与上下文)。
 
 ## 前台路由回归
 

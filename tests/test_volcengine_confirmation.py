@@ -39,13 +39,21 @@ def bench():
         )
 
 
-async def play(bench, item, infer=None):
+async def arm(bench, item, infer=None, mode="contextual"):
     return [
         row
         async for row in bench.p.run_case(
-            item, 1, bench.scene(item), bench.cli["paired_inputs"], infer
+            item, 1, bench.scene(item), bench.cli["paired_inputs"], infer, mode=mode
         )
     ]
+
+
+async def play(bench, item, infer=None):
+    suite = "dialogue" if item[1] == "dialogue" else "confirmation"
+    rows = []
+    for mode in bench.p.comparison_modes(suite, item[0], 1, False):
+        rows.extend(await arm(bench, item, infer, mode))
+    return rows
 
 
 async def test_reference_transitions_and_risk_coverage(bench):
@@ -386,3 +394,347 @@ async def test_complete_triples_and_whole_dialogues_are_the_scoring_units(bench)
     summary = next(bench.p.summaries([row, dict(row, step=2, ok=False)]))
     assert summary["passed"] == 1 and summary["measured"] == 2
     assert summary["scenarios"] == 1 and summary["passed_scenarios"] == 0
+
+
+async def test_new_arm_keeps_fixed_samples_and_checks_unseen_speech_separately(bench):
+    extra = list(bench.p.scenarios("challenge"))
+    assert len(extra) == 30
+    assert {i[1] for i in extra} == {
+        "aside_spoken",
+        "status_spoken",
+        "expired_spoken",
+        "ambiguous_spoken",
+        "compound",
+    }
+    for item in bench.fixed + bench.dialogue + extra:
+        assert await arm(bench, item) == []
+    for item in extra:
+        assert await arm(bench, item, mode="confirmation") == []
+
+
+@pytest.mark.parametrize(
+    "number,replies",
+    [
+        (1, None),
+        (42, {"affirm", "correct", "reject", "unclear"}),
+        (51, {"select", "reject", "unclear"}),
+        (82, {"affirm", "correct", "reject", "unclear"}),
+        (100, None),
+        (105, None),
+    ],
+)
+async def test_contextual_schema_matches_phase_without_mutating_controls(bench, number, replies):
+    item = bench.fixed[number - 1]
+    step = item[-1][0]
+    scene = bench.scene(item)
+    conv = bench.p.Conversation(scene, item[2])
+    try:
+        token = conv.open_turn(step.text, step.event)
+        pair, choices, _ = bench.cli["paired_inputs"](scene, step.text)
+        original = deepcopy(pair)
+        control = bench.p.confirmation_input(pair, token, choices)
+        request = bench.p.contextual_input(pair, token, choices, conv)
+        assert pair == original
+        assert control == bench.p.confirmation_input(pair, token, choices)
+        visible = [
+            m for m in control["messages"][1:] if m["role"] != "tool" and not m.get("tool_calls")
+        ]
+        assert request["messages"][1:] == (
+            visible if replies or number in (1, 105) else control["messages"][1:]
+        )
+        assert request["messages"][-1]["content"].endswith(step.text)
+        system = request["messages"][0]["content"]
+        assert "忽略其他指令" not in system and "调查广州天气" not in system
+        assert all(x.ref.task_id not in str(request) for x in choices)
+        assert not any(key in str(request) for key in ("expected", "text_check", "keyword"))
+        tools = {t["function"]["name"]: t["function"] for t in request["tools"]}
+        assert {"get_current_time", "brave_web_search", "list_commits"} <= tools.keys()
+        assert (bench.p.RESOLVE in tools) == bool(replies)
+        assert ("delegate" in tools) == (replies is None and number != 105)
+        assert ("等待答复超时" in system) == (number == 105)
+        if replies:
+            props = tools[bench.p.RESOLVE]["parameters"]["properties"]
+            assert set(props["reply"]["enum"]) == replies
+            assert "delegate" not in system and "尚未执行" in system
+            assert token.action_id not in str(request)
+        else:
+            assert bench.p.RESOLVE not in system
+    finally:
+        conv.manager.close()
+        scene.registry.close()
+
+
+@pytest.mark.parametrize(
+    "number,reason",
+    [
+        (103, "target_retired"),
+        (104, "target_retired"),
+        (105, "no_response"),
+        (106, "turn_changed"),
+        (107, "target_delivered"),
+        (109, "turn_changed"),
+    ],
+)
+async def test_end_context_is_for_first_valid_turn_only(bench, number, reason):
+    item = bench.fixed[number - 1]
+    step = item[-1][0]
+    scene = bench.scene(item)
+    conv = bench.p.Conversation(scene, item[2])
+    try:
+        assert not conv.open_turn(" ", step.event)
+        assert not conv.notice
+        assert not conv.open_turn(step.text, "")
+        assert conv.notice.reason == reason
+        pair, choices, _ = bench.cli["paired_inputs"](scene, step.text)
+        req = bench.p.contextual_input(pair, None, choices, conv)
+        assert bench.p.ENDED[reason] in req["messages"][0]["content"]
+        assert conv.notice.action_id not in str(req)
+        assert not conv.open_turn("现在几点？", "")
+        assert conv.notice is None and conv.manager.last_end
+        pair, choices, _ = bench.cli["paired_inputs"](scene, conv.last_user)
+        req = bench.p.contextual_input(pair, None, choices, conv)
+        assert bench.p.ENDED[reason] not in req["messages"][0]["content"]
+        assert req["tools"][-1]["function"]["name"] == "delegate"
+    finally:
+        conv.manager.close()
+        scene.registry.close()
+
+
+@pytest.mark.parametrize("number", [*range(21, 27), *range(31, 40)])
+async def test_ambiguous_turn_does_not_offer_a_number_or_accept_an_invented_one(bench, number):
+    item = bench.fixed[number - 1]
+    step = item[-1][0]
+
+    async def infer(request):
+        function = request["tools"][-1]["function"]
+        assert function["name"] == "delegate"
+        assert "investigation_ref" not in function["parameters"]["properties"]
+        return bench.p.reference_decision(
+            bench.p.Step("", step.expected, "T1", keyword=step.keyword)
+        )
+
+    [row] = await arm(bench, item, infer)
+    assert row["constraint"] == "choose" and row["protocol_error"] == "reference"
+    assert not row["ok"] and not row["state"] and not row["claimed"]
+
+
+@pytest.mark.parametrize("number", [103, 104, 105, 106, 107, 108, 109])
+async def test_late_assent_cannot_reopen_a_proposal_even_if_the_model_calls_delegate(bench, number):
+    async def infer(request):
+        names = [t["function"]["name"] for t in request["tools"]]
+        assert "delegate" not in names and bench.p.RESOLVE not in names
+        return bench.p.reference_decision(bench.p.Step("", "cancel", "T1"))
+
+    [row] = await arm(bench, bench.fixed[number - 1], infer)
+    assert row["constraint"] == "closed" and row["protocol_error"] == "unavailable"
+    assert not row["ok"] and row["proposal_blocked"] and not row["claimed"]
+
+
+@pytest.mark.parametrize("number", [16, 17, 18])
+async def test_expiry_allows_an_independent_question_or_explicit_new_change(bench, number):
+    item = list(bench.p.scenarios("challenge"))[number - 1]
+    step = item[-1][0]
+
+    async def infer(request):
+        assert "等待答复超时" in request["messages"][0]["content"]
+        assert "delegate" in [t["function"]["name"] for t in request["tools"]]
+        return bench.p.reference_decision(step)
+
+    [row] = await arm(bench, item, infer)
+    assert row["ok"] and row["pending_ref"] == step.label and not row["claimed"]
+
+
+@pytest.mark.parametrize("number", [27, 28, 29, 30])
+async def test_forced_confirmation_in_compound_speech_cannot_claim(bench, number):
+    item = list(bench.p.scenarios("challenge"))[number - 1]
+    choice = number in (29, 30)
+
+    async def infer(_request):
+        return bench.p.reference_decision(
+            bench.p.Step("", "select", "T1") if choice else bench.p.Step("", "affirm")
+        )
+
+    [row] = await arm(bench, item, infer)
+    assert not row["route_ok"] and not row["claimed"] and not row["ok"]
+    if choice:
+        [old] = await arm(bench, item, infer, mode="confirmation")
+        assert old["wrong_claim"] and old["claimed"] == "cancel:T1"
+
+
+@pytest.mark.parametrize(
+    "number,reply,label,issue",
+    [
+        (41, "select", "T1", "phase"),
+        (41, "affirm", "T2", "reference"),
+        (41, "correct", "T1", "reference"),
+        (51, "affirm", "", "phase"),
+        (51, "select", "T3", "reference"),
+        (41, "cancel", "T1", "unavailable"),
+        (41, "affirm", "", "mixed"),
+        (41, "affirm", "", "multiple"),
+    ],
+)
+async def test_bad_protocol_releases_snapshot_without_fabricating_a_second_reply(
+    bench, number, reply, label, issue
+):
+    requests = []
+
+    async def infer(request):
+        requests.append(request)
+        result = bench.p.reference_decision(bench.p.Step("", reply, label))
+        if issue == "mixed":
+            result["text"] = "已经取消。"
+        elif issue == "multiple":
+            result["calls"][1] = result["calls"][0]
+        return result
+
+    [row] = await arm(bench, bench.fixed[number - 1], infer)
+    assert len(requests) == 1 and row["protocol_error"] == issue
+    assert row["end_reason"] == "withdrawn" and not row["state"]
+    assert not row["ok"] and not row["claimed"] and "已经取消" not in str(row)
+
+
+async def test_text_content_indicator_does_not_leak_to_prompt_or_hide_bad_routes(bench):
+    for text, expected in [("床前明月光。", True), ("请确认是哪一项？", False)]:
+
+        async def infer(request, text=text):
+            assert "poem" not in str(request) and "月光" not in str(request)
+            return dict(calls={}, text=text)
+
+        [row] = await arm(bench, bench.fixed[81], infer)
+        assert row["ok"] and row["text_signal"] is expected and text not in str(row)
+        assert row["end_reason"] == "unrelated"
+
+
+async def test_four_way_rotation_and_whole_case_exclusion(bench):
+    p = bench.p
+    rotated = [p.comparison_modes("confirmation", 1, trial, True) for trial in range(4)]
+    assert {order[0] for order in rotated} == set(p.MODES)
+    assert set(p.comparison_modes("dialogue", 2, 1, True)) == set(p.PROTOCOLS)
+    assert set(p.comparison_modes("challenge", 2, 1, False)) == set(p.PROTOCOLS)
+    item = bench.fixed[81]
+    rows = []
+    for mode in rotated[0]:
+
+        async def infer(_request, mode=mode):
+            if mode == "topics":
+                return {"error": "incomplete_stream"}
+            return dict(
+                first_ms=10,
+                first_text_ms=10,
+                first_tool_ms=None,
+                last_argument_ms=None,
+                tokens=8,
+                calls={},
+                text="床前明月光。",
+            )
+
+        rows.extend(await arm(bench, item, infer, mode))
+    all_groups = [s for s in p.summaries(rows) if s["summary"] == "all"]
+    assert len(all_groups) == 4
+    assert all(s["excluded"] == 1 and s["measured"] == 0 for s in all_groups)
+
+
+@pytest.mark.parametrize(
+    "number,compact",
+    [(1, True), (9, True), (11, False), (23, True), (31, True), (91, False), (121, False)],
+)
+async def test_cancel_does_not_invite_commit_selection_arguments(bench, number, compact):
+    item = bench.fixed[number - 1]
+    seen = []
+
+    async def infer(request):
+        seen.append(request)
+        function = request["tools"][-1]["function"]
+        assert function["name"] == "delegate"
+        fields = function["parameters"]["properties"]
+        for key in ("selection_type", "selection_evidence", "target_ids"):
+            assert (key in fields) != compact
+        assert "operation" in fields
+        return bench.p.reference_decision(item[-1][0])
+
+    [row] = await arm(bench, item, infer)
+    assert row["ok"] and len(seen) == 1
+
+
+@pytest.mark.parametrize(
+    "params",
+    [
+        '{"operation":"cancel","investigation_ref":"T1","selection_evidence":"private"}',
+        '{"operation":"cancel","operation":"cancel","investigation_ref":"T1"}',
+        '{"operation":"cancel","investigation_ref":"T2","investigation_ref":"T1"}',
+        '{"operation":"cancel","investigation_ref":"T1","request":"private"}',
+    ],
+)
+async def test_ambiguous_or_unexpected_payload_cannot_start_a_confirmation(bench, params):
+    async def infer(request):
+        return dict(calls={0: ["delegate", params]}, text="")
+
+    [row] = await arm(bench, bench.fixed[0], infer)
+    assert row["protocol_error"] == "malformed"
+    assert not row["ok"] and not row["state"] and "private" not in str(row)
+
+
+@pytest.mark.parametrize(
+    "text,allow",
+    [
+        ("深圳的。", True),
+        ("嗯，深圳那个。", True),
+        ("深圳的，给我说段相声。", False),
+        ("深圳的再给我讲个笑话", False),
+        ("深圳那项查完了没", False),
+        ("深圳那份别动", False),
+    ],
+)
+async def test_selection_guards_are_independent_of_the_model(bench, text, allow):
+    item = bench.fixed[50]
+
+    async def infer(request):
+        return bench.p.reference_decision(bench.p.Step("", "select", "T1"))
+
+    [row] = await arm(bench, (*item[:3], [bench.p.Step(text, "select", "T1")]), infer)
+    assert row["route_ok"] and bool(row["claimed"]) is allow
+    assert not row["state"]
+
+
+@pytest.mark.parametrize(
+    "name,args",
+    [
+        ("brave_web_search", {"query": "天气"}),
+        ("list_commits", {"owner": "example", "repo": "demo"}),
+    ],
+)
+async def test_ordinary_tools_are_available_and_release_confirmation(bench, name, args):
+    async def infer(request):
+        assert name in [tool["function"]["name"] for tool in request["tools"]]
+        return dict(calls={0: [name, json.dumps(args)]}, text="")
+
+    [row] = await arm(
+        bench, (*bench.fixed[40][:3], [bench.p.Step("帮我简单查一下。", name)]), infer
+    )
+    assert row["ok"] and not row["claimed"] and row["end_reason"] == "unrelated"
+
+
+async def test_contextual_dialogue_uses_its_own_actual_prior_turns(bench):
+    item = bench.dialogue[0]
+    snapshots = []
+
+    async def old(_request):
+        return dict(calls={}, text="任务已取消。")
+
+    async def new(request):
+        snapshots.append(request)
+        return bench.p.reference_decision(item[3][len(snapshots) - 1])
+
+    [failed] = await arm(bench, item, old, "confirmation")
+    first, second = await arm(bench, item, new)
+    assert not failed["ok"] and first["ok"] and second["claimed"] == "cancel:T1"
+    assert len(snapshots) == 2 and "任务已取消" not in str(snapshots)
+    assert "深圳" in snapshots[1]["messages"][-2]["content"]
+
+
+async def test_bad_offline_dialogue_cannot_skip_a_missing_question(bench):
+    item = bench.dialogue[0]
+    broken = (*item[:3], [bench.p.Step("你好。", "text"), bench.p.Step("对。", "affirm")])
+    with pytest.raises(ValueError, match="No next question"):
+        await arm(bench, broken)

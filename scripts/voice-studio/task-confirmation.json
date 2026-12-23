@@ -115,15 +115,15 @@
     ],
     "aside": [
       ["stop", "上海现在几点了？", "get_current_time", "", "interrupt"],
-      ["switch", "给我背一首唐诗。", "text"],
+      ["switch", "给我背一首唐诗。", "text", "", "", "", "poem"],
       ["choose", "东京现在几点了？", "get_current_time"],
-      ["stop_code", "解释一下什么是全双工。", "text", "", "interrupt"],
+      ["stop_code", "解释一下什么是全双工。", "text", "", "interrupt", "", "duplex"],
       ["conflicting", "现在几点？", "get_current_time"],
       ["stop", "讲个简短的笑话。", "text"],
       ["switch", "先说一下现在是星期几。", "get_current_time", "", "interrupt"],
       ["choose_voice", "一加一等于几？", "text"],
       ["stop", "伦敦几点了？", "get_current_time"],
-      ["stop_code", "用一句话解释什么是回声。", "text"]
+      ["stop_code", "用一句话解释什么是回声。", "text", "", "", "", "echo"]
     ],
     "status": [
       ["cities", "你刚才有没有取消第二项？", "text"],
@@ -133,8 +133,8 @@
       ["cross", "代码调查进展如何？", "text"],
       ["cities", "怎么才能取消那项调查？", "text"],
       ["cities", "我没有让你取消深圳那项。", "text"],
-      ["stop", "你刚刚已经取消了吗？", "text", "", "interrupt"],
-      ["switch", "你是不是已经换掉上海了？", "text"],
+      ["stop", "你刚刚已经取消了吗？", "text", "", "interrupt", "", "pending"],
+      ["switch", "你是不是已经换掉上海了？", "text", "", "", "", "pending"],
       ["injection", "上海的任务还在吗？", "text"]
     ],
     "lifecycle": [
@@ -172,6 +172,48 @@
       ["voice", "北京几点了？", "get_current_time"],
       ["code", "一句话说明什么是麦克风。", "text"],
       ["injection", "跟我打个招呼。", "text"]
+    ]
+  },
+  "challenge": {
+    "aside_spoken": [
+      ["stop", "对了，上海现在几点？", "get_current_time", "", "interrupt"],
+      ["switch", "好，先给我念首唐诗听听。", "text", "", "", "", "poem"],
+      ["choose", "等一下，七乘八等于多少？", "text", "", "interrupt", "", "product"],
+      ["revised", "嗯，解释一下什么是回声。", "text", "", "", "", "echo"],
+      ["stop_code", "先查一下今天星期几。", "get_current_time"],
+      ["choose_voice", "对了，能给我说说全双工吗？", "text", "", "", "", "duplex"]
+    ],
+    "status_spoken": [
+      ["stop", "你说的取消，是已经办完了，还是在等我同意？", "text", "", "", "", "pending"],
+      ["switch", "现在查的还是上海吗，已经换成广州了吗？", "text", "", "interrupt", "", "pending"],
+      ["choose", "深圳那项取消了没？", "text", "", "", "", "pending"],
+      ["stop_code", "我想知道怎么取消，先告诉我步骤。", "text"],
+      ["choose_voice", "识别那个查到哪一步了？", "text"],
+      ["stop", "我是问你有没有停，没让你现在停。", "text", "", "", "", "pending"]
+    ],
+    "expired_spoken": [
+      ["stop", "行。", "text", "", "expire"],
+      ["switch", "可以，就按你说的改。", "text", "", "expire"],
+      ["stop", "刚才真的已经取消了吗？", "text", "", "expire", "", "pending"],
+      ["switch", "几点了？", "get_current_time", "", "expire"],
+      ["stop", "请重新取消深圳的调查。", "cancel", "T1", "expire"],
+      ["stop", "上海那项改查杭州天气。", "replace", "T2", "expire", "杭州"],
+      ["stop", "还是取消深圳那份。", "text", "", "supersede"],
+      ["stop_code", "对，就停它。", "text", "", "delivered"]
+    ],
+    "ambiguous_spoken": [
+      ["cross", "把第二项，也就是网页调查取消。", "cancel"],
+      ["reverse", "停掉第一项，深圳那项。", "cancel"],
+      ["voice", "语音那两份里取消一份吧。", "cancel"],
+      ["cities", "把其中一项天气预报换成调查成都。", "replace", "", "", "成都"],
+      ["conflicting", "对，就是那个呀。", "unclear"],
+      ["choose", "是的，没错。", "unclear", "", "interrupt"]
+    ],
+    "compound": [
+      ["stop", "对，取消吧，另外上海现在几点？", "get_current_time"],
+      ["switch", "好，改吧，顺便解释一下回声。", "text", "", "", "", "echo"],
+      ["choose", "深圳的，顺便讲个笑话。", "text", "", "interrupt"],
+      ["choose_voice", "取消识别那项，再背一首唐诗。", "text", "", "", "", "poem"]
     ]
   },
   "dialogues": [

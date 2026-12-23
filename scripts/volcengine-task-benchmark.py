@@ -159,8 +159,11 @@ def build_scene(app, group, tasks):
         for t in [*tools.standard_tools, manager.tool()]
     ]
     prompt = app["frontend_instructions"](tools, registered, max_concurrent=2)
+    today = app["current_date_hint"]()
     return SimpleNamespace(
-        prompt=prompt + app["current_date_hint"](),
+        prompt=prompt + today,
+        # No delegation policy when the only action available is replying to a question.
+        ordinary_prompt=app["frontend_instructions"](tools, {}) + today,
         history=history if group.get("history", True) else [],
         schemas=schemas,
         terms=terms,
@@ -427,7 +430,7 @@ async def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--suite", choices=("routing", "confirmation", "dialogue"), default="routing"
+        "--suite", choices=("routing", "confirmation", "dialogue", "challenge"), default="routing"
     )
     parser.add_argument(
         "--jobs",
@@ -436,12 +439,19 @@ if __name__ == "__main__":
         default=1,
         help="Concurrent scenarios for confirmation or dialogue (use 1 for latency)",
     )
+    parser.add_argument(
+        "--compare-context",
+        action="store_true",
+        help="Add the contextual protocol to confirmation or dialogue comparisons",
+    )
     parser.add_argument("--live", action="store_true", help="Send synthetic inputs to Ark")
     parser.add_argument("--repeat", type=int, default=1)
     selection = parser.add_mutually_exclusive_group()
     selection.add_argument("--case", type=int, help="Run a single numbered scenario")
     selection.add_argument("--group", help="Limit the run to a group such as ordinary")
     options = parser.parse_args()
+    if options.compare_context and options.suite == "routing":
+        parser.error("--compare-context needs confirmation, dialogue or challenge")
     if options.repeat < 1:
         parser.error("--repeat must be positive")
     asyncio.run(main(options))
