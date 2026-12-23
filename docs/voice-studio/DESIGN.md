@@ -684,7 +684,7 @@ flowchart TD
     A("提议取消或改查") --> B("固定操作、候选版本与发起轮次")
     B -->|目标未定| S("询问要操作哪一项")
     B -->|已有建议| Y("询问是否操作指定任务")
-    S --> W("问题播完，等待下一轮答复")
+    S --> W("正常播完或首帧后打断，等待答复")
     Y --> W
     W -->|明确选择或确认已指定目标| C("已确认，等待领取")
     W -->|纠正目标| Y
@@ -706,11 +706,39 @@ flowchart TD
 | 时机 | 独立模块的规则 |
 | --- | --- |
 | 开口与提议 | `begin_turn` 记录当时可操作的 `task_id + version`。`prepare` 重查并保存只读主题、操作和改查参数。晚加入的任务不进候选，旧任务退出也不会把请求转给剩下的一项。 |
-| 提问与答复 | 每次提问默认给 12 秒等待播放完成。`question_finished(played=True)` 后重新计 12 秒，只有紧接的下一轮可以作答。未播完就插话、播放失败或跳轮会作废。空转写不确认也不续期。 |
-| 纠正与拒绝 | `respond` 接收答复类别、最终转写和必要的候选引用。纠正、含糊答复会更新提问版本，重新等待播完。拒绝或转题清除提议。调用方须核实答复语义，模块只校验事件和引用。 |
+| 提问与答复 | [确认语首帧](#42421-确认语打断与提前答复)发出后，用户可以提前作答。仅接受紧接的下一轮，首帧前开口、播放失败或跳轮会作废。空转写不确认也不续期。 |
+| 纠正与拒绝 | `respond` 接收答复类别、最终转写和必要的候选引用。纠正或答复含糊时更新提问版本，新问题从等待首帧开始。拒绝或转题清除提议。调用方须核实答复语义，模块只校验事件和引用。 |
 | 领取与清理 | `consume` 在同一事件循环内同步复核当前快照、确认轮次、期限和目标，只允许成功领取一次。任务执行结束但未发汇报首帧仍可确认。目标退出、替换、无结论失败或首帧已发时失效。超时自动清除，挂断时调用 `close`。 |
 
 **后续接入。** `holds(ref)` 只指出建议暂存哪些结论。尚未选定时覆盖原候选，已选定时仅覆盖目标。后续接入交付调度时，后台继续按原预算执行，解除暂存后重新检查交付条件。领取后仍须由业务层验证改查参数、执行操作并核对真实回执。详见[离线回归](PROGRESS.md#4242-待确认操作回归)。
+
+#### 4.2.4.2.1 确认语打断与提前答复
+
+**独立状态机以用户开口时的播放进度决定能否作答。** 对于“深圳的调查，取消吗？”，确认语首帧发出后用户就可以说“对”。若用户在首帧之前开口，即使转写在首帧之后才定稿，原提议也已失效。**调查结论的首帧**则意味着该结果已交付，尚未领取的操作不能再作用于它。
+
+```mermaid
+flowchart LR
+    A("等待首帧") -->|确认语首帧| B("正在播报")
+    A -->|用户先开口| X("作废提议")
+    B -->|用户开口| I("已打断")
+    B -->|正常播完| F("已播完")
+    I --> R("校验本轮答复")
+    F -->|下一轮开口| R
+    classDef audio fill:#eff6ff,stroke:#93c5fd,color:#1e40af
+    classDef reply fill:#ecfdf5,stroke:#6ee7b7,color:#065f46
+    class A,B audio
+    class I,F,R reply
+    style X fill:#fff7ed,stroke:#fdba74,color:#9a3412
+```
+
+后续接入的事件顺序如下。
+
+1. 提问时创建 `pending` 快照，默认 12 秒内须播完或被用户打断。只在该问题的首帧交给输出轨道时调用 `question_started`，保留返回的 `playing` 快照供结束回调使用。首帧不会延长播放期限。
+2. 用户插话时，先同步调用 `begin_turn`，再清空剩余音频。若返回 `interrupted` 快照，用它接收这一轮定稿。原播报的结束、失败和超时回调已过期，不能清除或延长当前提议。状态机本身不操作音频队列。
+3. 正常播完时，用当前快照调用 `question_finished(played=True)` 进入 `finished`。仅能报告完整播完的输出端仍可使用该接口，但不能提前确认。合成结束或音频入队不能代替播放完成。播放失败且没有用户插话时传入 `played=False`。
+4. 打断与正常播完以先发生的有效事件为准，从此刻起默认有 12 秒接收答复和领取操作。只有指定目标的问句可以接受简单肯定。编号和主题冲突时，调用方应传 `selected_ref=None` 要求明确选择。答复仍需通过话轮、快照与任务有效性校验。
+
+**限制。** 首帧只能证明服务端开始输出，无法证明用户听清了目标。接入时应优先说出目标，单独检验过早肯定的风险。当前没有字级进度或客户端收听确认。见[打断回归](PROGRESS.md#42421-确认语打断回归)。
 
 ## Harness 通用化方向
 
@@ -770,7 +798,7 @@ flowchart TD
 | [volcengine_intent_arbitration.py](../../examples/voice/volcengine_intent_arbitration.py) | 独立请求、结构化分类、结果校验、超时和过期丢弃。 |
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigation_routing.py](../../examples/voice/volcengine_investigation_routing.py) | 前台双任务提示词、容量校验和任务引用与原话的核对。 |
-| [volcengine_pending_action.py](../../examples/voice/volcengine_pending_action.py) | 独立管理取消与改查提议、用户确认和一次性领取，尚未接入通话。 |
+| [volcengine_pending_action.py](../../examples/voice/volcengine_pending_action.py) | 独立管理取消与改查提议、确认语首帧与打断、答复和一次性领取，尚未接入通话。 |
 | [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则只供[对照脚本](../../scripts/volcengine-task-benchmark.py)使用。 |
 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 通话内任务引用、执行与交付记录、有效性校验和历史快照。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付与唯一汇报播放通道。 |

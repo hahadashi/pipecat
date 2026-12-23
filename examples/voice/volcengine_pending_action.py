@@ -22,6 +22,7 @@ else:
 Operation = Literal["cancel", "replace"]
 Reply = Literal["affirm", "select", "correct", "unclear", "reject", "unrelated"]
 Outcome = Literal["consumed", "rejected", "expired", "invalidated"]
+QuestionPlayback = Literal["pending", "playing", "finished", "interrupted"]
 
 
 @dataclass(frozen=True, slots=True)
@@ -62,8 +63,13 @@ class PendingTaskAction:
     question_turn: int
     created_at: float
     expires_at: float
-    question_played: bool = False
+    question_playback: QuestionPlayback = "pending"
     confirmation_turn: int | None = None
+
+    @property
+    def question_played(self) -> bool:
+        """True only for complete playback, even when an early reply is allowed."""
+        return self.question_playback == "finished"
 
     @property
     def state(self) -> Literal["selecting", "confirming", "confirmed"]:
@@ -167,18 +173,20 @@ class PendingActionManager:
         return action
 
     def begin_turn(self, turn: int) -> PendingTaskAction | None:
-        """On speech onset, snapshot candidates or return the question this turn can answer."""
+        """Capture the question's playout at speech onset, before stopping audio or awaiting ASR."""
         if self._closed or type(turn) is not int or turn <= self._turn:
             return None
         self._turn = turn
         action = self.pending
         if action and (
-            not action.question_played
+            action.question_playback not in ("playing", "finished")
             or action.confirmation_turn is not None
             or turn != action.question_turn + 1
         ):
             self._clear("invalidated")
             action = None
+        elif action and action.question_playback == "playing":
+            action = self._open_response_window(action, "interrupted")
         self._choices = (
             ()
             if action
@@ -231,22 +239,40 @@ class PendingActionManager:
             )
         )
 
+    def question_started(self, action: PendingTaskAction) -> PendingTaskAction | None:
+        """Record the first output frame. Pass the returned snapshot to the end callback."""
+        if (
+            not self._owns(action)
+            or action.question_playback != "pending"
+            or self._turn != action.question_turn
+        ):
+            return None
+        return self._store(replace(action, question_playback="playing"))
+
+    def _open_response_window(
+        self, action: PendingTaskAction, playback: Literal["finished", "interrupted"]
+    ) -> PendingTaskAction:
+        # A fresh snapshot prevents a delayed playback callback from changing the response window.
+        return self._store(
+            replace(
+                action, question_playback=playback, expires_at=self._loop.time() + self._timeout
+            )
+        )
+
     def question_finished(
         self, action: PendingTaskAction, *, played: bool
     ) -> PendingTaskAction | None:
-        """Arm exactly one response window after complete question playback."""
-        if not self._owns(action) or action.question_played or self._turn != action.question_turn:
+        """Accept confirmed complete playback, including outputs without a first-frame callback."""
+        if (
+            not self._owns(action)
+            or action.question_playback not in ("pending", "playing")
+            or self._turn != action.question_turn
+        ):
             return None
         if played is not True:
             self._clear("invalidated")
             return None
-        return self._store(
-            replace(
-                action,
-                question_played=True,
-                expires_at=self._loop.time() + self._timeout,
-            )
-        )
+        return self._open_response_window(action, "finished")
 
     def respond(
         self,
@@ -262,7 +288,7 @@ class PendingActionManager:
             not self._owns(action)
             or not self._current_turn(turn)
             or turn <= action.question_turn
-            or not action.question_played
+            or action.question_playback not in ("finished", "interrupted")
             or action.confirmation_turn is not None
             or not isinstance(transcript, str)
             or not transcript.strip()
@@ -292,7 +318,7 @@ class PendingActionManager:
                 selected_ref=selected,
                 revision=action.revision + 1,
                 question_turn=turn,
-                question_played=False,
+                question_playback="pending",
                 expires_at=self._loop.time() + self._timeout,
             )
         )

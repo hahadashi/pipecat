@@ -62,9 +62,32 @@ class Call:
         assert self.manager.begin_turn(action.question_turn + 1) is armed
         return armed
 
+    def interrupt(self, action):
+        playing = self.manager.question_started(action)
+        assert playing.question_playback == "playing"
+        answer = self.manager.begin_turn(action.question_turn + 1)
+        assert answer.question_playback == "interrupted" and not answer.question_played
+        return answer
+
     def confirm(self):
         action = self.play(self.ask(self.a))
         return self.manager.respond(action, 4, "affirm", transcript="对")
+
+    def at_stage(self, stage):
+        """Stop one concrete cancellation at a boundary for timeout or retirement tests."""
+        action = self.ask(self.a)
+        if stage == "playing":
+            action = self.manager.question_started(action)
+        elif stage in ("interrupted", "early_confirmed"):
+            action = self.interrupt(action)
+        elif stage in ("waiting", "confirmed"):
+            action = self.play(action)
+        else:
+            assert stage == "before_prompt"
+        if stage in ("confirmed", "early_confirmed"):
+            action = self.manager.respond(action, 4, "affirm", transcript="确认")
+        assert action is not None and self.manager.pending is action
+        return action
 
 
 @pytest.fixture
@@ -72,6 +95,12 @@ def call():
     c = Call()
     yield c
     c.manager.close()
+
+
+@pytest.fixture(params=["finished", "interrupted"])
+def open_reply(request, call):
+    """Run the same reply checks after normal playback and after an early interruption."""
+    return call.play if request.param == "finished" else call.interrupt
 
 
 def test_confirm_and_claim_once_without_mutating_task_or_slot(call):
@@ -130,10 +159,10 @@ def test_choice_inherits_the_prepared_change_without_an_extra_yes(call, preselec
 
 
 @pytest.mark.parametrize("reply", ["correct", "select"])
-def test_changed_target_must_be_asked_again_and_old_callbacks_are_harmless(call, reply):
+def test_changed_target_must_be_asked_again_and_old_callbacks_are_harmless(call, open_reply, reply):
     m = call.manager
     change = Replacement("web_research", "调查广州天气")
-    old = call.play(call.ask(call.b, change=change))
+    old = open_reply(call.ask(call.b, change=change))
     stale_timer = call.clock.handles[-1]
     call.clock.now += 8
     revised = m.respond(old, 4, reply, transcript="不是，深圳那个", ref=call.a)
@@ -150,30 +179,30 @@ def test_changed_target_must_be_asked_again_and_old_callbacks_are_harmless(call,
     call.clock.now = old.expires_at
     stale_timer.fire()
     assert m.pending is revised
-    current = call.play(revised)
+    current = open_reply(revised)
     assert not m.respond(old, 5, "affirm", transcript="对")
     confirmed = m.respond(current, 5, "affirm", transcript="对")
     assert m.consume(confirmed, 5).selected_ref == call.a
 
 
-def test_repeated_corrections_and_ambiguous_yes_do_not_guess(call):
+def test_repeated_corrections_and_ambiguous_yes_do_not_guess(call, open_reply):
     m = call.manager
-    original = call.play(call.ask())
+    original = open_reply(call.ask())
     again = m.respond(original, 4, "affirm", transcript="对")
     assert again.state == "selecting" and not m.consume(again, 4)
-    first = m.respond(call.play(again), 5, "correct", transcript="不对，是上海", ref=call.b)
-    second = m.respond(call.play(first), 6, "correct", transcript="改成深圳", ref=call.a)
-    third = m.respond(call.play(second), 7, "unclear", transcript="啊？")
+    first = m.respond(open_reply(again), 5, "correct", transcript="不对，是上海", ref=call.b)
+    second = m.respond(open_reply(first), 6, "correct", transcript="改成深圳", ref=call.a)
+    third = m.respond(open_reply(second), 7, "unclear", transcript="啊？")
     assert third.revision == 5 and third.selected_ref == call.a
     assert not m.consume(third, 7)
-    m.respond(call.play(third), 8, "reject", transcript="不取消了")
+    m.respond(open_reply(third), 8, "reject", transcript="不取消了")
     assert not m.pending and m.last_outcome == "rejected"
 
 
 @pytest.mark.parametrize("reply", ["reject", "unrelated"])
-def test_no_late_yes_after_rejection_or_aside(call, reply):
+def test_no_late_yes_after_rejection_or_aside(call, open_reply, reply):
     m = call.manager
-    old = call.play(call.ask(call.a))
+    old = open_reply(call.ask(call.a))
     assert not m.respond(old, 4, reply, transcript="不要了" if reply == "reject" else "几点了")
     assert not m.pending and m.last_outcome == "rejected"
     assert not m.holds(call.a) and call.registry.is_active(call.a)
@@ -186,9 +215,9 @@ def test_no_late_yes_after_rejection_or_aside(call, reply):
 
 
 @pytest.mark.parametrize("text", ["", "  \n", None])
-def test_empty_turn_never_confirms_and_cannot_extend_deadline(call, text):
+def test_empty_turn_never_confirms_and_cannot_extend_deadline(call, open_reply, text):
     m = call.manager
-    action = call.play(call.ask(call.b))
+    action = open_reply(call.ask(call.b))
     call.clock.now += 10
     assert not m.respond(action, 4, "affirm", transcript=text)
     assert m.pending is action and action.expires_at == 112
@@ -197,14 +226,17 @@ def test_empty_turn_never_confirms_and_cannot_extend_deadline(call, text):
     assert m.pending is None
 
 
-@pytest.mark.parametrize("failure", ["silent", "interrupted", "unrelated_playback", "skipped_turn"])
-def test_confirmation_requires_uninterrupted_question_and_adjacent_response(call, failure):
+@pytest.mark.parametrize(
+    "failure", ["silent", "before_start", "unrelated_playback", "skipped_turn"]
+)
+def test_confirmation_requires_audio_and_adjacent_response(call, failure):
     m = call.manager
     action = call.ask(call.a)
     if failure == "silent":
         assert m.question_finished(action, played=False) is None
-    elif failure == "interrupted":
+    elif failure == "before_start":
         m.begin_turn(4)
+        assert not m.question_started(action)
         assert not m.question_finished(action, played=True)
     else:
         action = m.question_finished(action, played=True)
@@ -214,6 +246,120 @@ def test_confirmation_requires_uninterrupted_question_and_adjacent_response(call
             m.begin_turn(5)
     assert m.last_outcome == "invalidated"
     assert not m.pending and not m.respond(action, 4, "affirm", transcript="对")
+
+
+@pytest.mark.parametrize("change", [None, Replacement("web_research", "改查广州天气")])
+def test_speech_after_first_frame_can_confirm_only_the_original_action_once(call, change):
+    m = call.manager
+    original = call.ask(call.a, change=change)
+    playing = m.question_started(original)
+    assert playing.question_playback == "playing" and not playing.question_played
+    assert not m.respond(playing, 3, "affirm", transcript="对")
+    assert not m.consume(playing, 3)
+    interrupted = m.begin_turn(4)
+    assert interrupted.question_playback == "interrupted"
+    assert interrupted.action_id == original.action_id and interrupted.revision == 1
+    assert interrupted.question_turn == 3 and interrupted.state == "confirming"
+    assert m.holds(call.a) and not m.holds(call.b)
+    assert not m.consume(interrupted, 4)
+    assert not m.respond(playing, 4, "affirm", transcript="对")
+    assert not m.prepare(4, "cancel", selected_ref=call.b)
+    confirmed = m.respond(interrupted, 4, "affirm", transcript="对对对")
+    assert confirmed.selected_ref == call.a and confirmed.replacement is change
+    assert confirmed.operation == ("replace" if change else "cancel")
+    assert not m.respond(interrupted, 4, "affirm", transcript="对")
+    assert m.consume(confirmed, 4) is confirmed and not m.consume(confirmed, 4)
+    assert call.registry.is_active(call.a) and call.registry.is_active(call.b)
+
+
+def test_speech_before_first_frame_cannot_be_retroactively_authorized(call):
+    m = call.manager
+    old = call.ask(call.a)
+    assert m.begin_turn(4) is None
+    new = m.prepare(4, "cancel", selected_ref=call.b)
+    assert not m.question_started(old)
+    assert not m.question_finished(old, played=True)
+    assert not m.respond(old, 4, "affirm", transcript="对")
+    assert not m.consume(new, 4)
+    assert m.pending is new and new.question_playback == "pending"
+
+
+@pytest.mark.parametrize("event", ["failure", "skipped_turn", "expired", "unrelated_playback"])
+def test_first_frame_alone_never_authorizes_an_action(call, event):
+    m = call.manager
+    playing = m.question_started(call.ask(call.a))
+    if event == "failure":
+        assert not m.question_finished(playing, played=False)
+    elif event == "skipped_turn":
+        assert not m.begin_turn(5)
+    elif event == "expired":
+        call.clock.now = playing.expires_at
+    else:
+        m.invalidate(playing)
+    assert not m.begin_turn(4)
+    assert not m.pending and not m.holds(call.a)
+    assert not m.respond(playing, 4, "affirm", transcript="对")
+    assert m.last_outcome == ("expired" if event == "expired" else "invalidated")
+
+
+@pytest.mark.parametrize("interrupted", [True, False])
+def test_only_first_valid_end_or_barge_in_opens_the_response_window(call, interrupted):
+    m = call.manager
+    original = call.ask(call.a)
+    initial_timer = call.clock.handles[-1]
+    call.clock.now += 7
+    playing = m.question_started(original)
+    playback_timer = call.clock.handles[-1]
+    assert playing.expires_at == original.expires_at
+    assert not m.question_started(original) and not m.question_started(playing)
+    call.clock.now += 4
+    if interrupted:
+        answer = m.begin_turn(4)
+        assert answer.question_playback == "interrupted"
+    else:
+        answer = m.question_finished(playing, played=True)
+        assert answer.question_playback == "finished" and answer.question_played
+        call.clock.now += 2
+        assert m.begin_turn(4) is answer
+    assert answer.expires_at == 123
+    assert not m.begin_turn(4)
+    assert m.pending is answer
+    for stale in (original, playing, answer):
+        assert not m.question_started(stale)
+        assert not m.question_finished(stale, played=True)
+        assert not m.question_finished(stale, played=False)
+    call.clock.now = 122
+    initial_timer.fire()
+    playback_timer.fire()
+    assert m.pending is answer
+    call.clock.now = 123
+    assert not m.respond(answer, 4, "affirm", transcript="对")
+    assert not m.pending and m.last_outcome == "expired"
+
+
+def test_correcting_during_playback_requires_fresh_audio_for_the_revised_target(call):
+    m = call.manager
+    old = call.interrupt(call.ask(call.b))
+    new = m.respond(old, 4, "correct", transcript="不是，是深圳那个", ref=call.a)
+    assert new.revision == 2 and new.selected_ref == call.a
+    assert new.question_playback == "pending" and not m.consume(new, 4)
+    assert not m.question_started(old)
+    assert not m.question_finished(old, played=True)
+    assert not m.begin_turn(5)
+    assert not m.respond(new, 5, "affirm", transcript="对")
+    assert m.last_outcome == "invalidated"
+
+
+def test_interrupted_unresolved_choice_still_needs_an_explicit_selection(call):
+    m = call.manager
+    answer = call.interrupt(call.ask())
+    assert m.holds(call.a) and m.holds(call.b)
+    again = m.respond(answer, 4, "affirm", transcript="对")
+    assert again.state == "selecting" and again.question_playback == "pending"
+    assert not m.consume(again, 4)
+    choice = call.interrupt(again)
+    confirmed = m.respond(choice, 5, "select", transcript="深圳那个", ref=call.a)
+    assert m.consume(confirmed, 5).selected_ref == call.a
 
 
 def test_deadline_restarts_only_once_after_playback_and_expires_autonomously(call):
@@ -238,14 +384,20 @@ def test_deadline_restarts_only_once_after_playback_and_expires_autonomously(cal
     assert not m.holds(call.a) and call.registry.is_active(call.a)
 
 
-@pytest.mark.parametrize("stage", ["before_prompt", "waiting", "confirmed"])
+QUESTION_STAGES = [
+    "before_prompt",
+    "playing",
+    "waiting",
+    "interrupted",
+    "confirmed",
+    "early_confirmed",
+]
+
+
+@pytest.mark.parametrize("stage", QUESTION_STAGES)
 def test_delayed_timer_cannot_authorize_at_the_deadline(call, stage):
     m = call.manager
-    action = call.ask(call.b)
-    if stage != "before_prompt":
-        action = call.play(action)
-    if stage == "confirmed":
-        action = m.respond(action, 4, "affirm", transcript="好")
+    action = call.at_stage(stage)
     call.clock.now = action.expires_at
     assert not m.question_finished(action, played=True)
     assert not m.respond(action, 4, "affirm", transcript="好")
@@ -253,17 +405,11 @@ def test_delayed_timer_cannot_authorize_at_the_deadline(call, stage):
     assert not m.pending and m.last_outcome == "expired"
 
 
-@pytest.mark.parametrize("when", ["preparation", "before_prompt", "waiting", "confirmed"])
+@pytest.mark.parametrize("when", ["preparation", *QUESTION_STAGES])
 @pytest.mark.parametrize("change", ["cancel", "replace", "first_frame", "failure"])
 def test_target_lifecycle_at_each_boundary(call, when, change):
     m = call.manager
-    action = None
-    if when != "preparation":
-        action = call.ask(call.a)
-    if when in ("waiting", "confirmed"):
-        action = call.play(action)
-    if when == "confirmed":
-        action = m.respond(action, 4, "affirm", transcript="确认")
+    action = None if when == "preparation" else call.at_stage(when)
     if change == "replace":
         register(call.registry, "广州", replacing=call.a)
     elif change == "first_frame":
@@ -276,7 +422,9 @@ def test_target_lifecycle_at_each_boundary(call, when, change):
         assert not m.prepare(3, "cancel", selected_ref=call.a)
     elif when == "before_prompt":
         assert not m.question_finished(action, played=True)
-    elif when == "waiting":
+    elif when == "playing":
+        assert not m.begin_turn(4)
+    elif when in ("waiting", "interrupted"):
         assert not m.respond(action, 4, "affirm", transcript="确认")
     else:
         assert not m.consume(action, 4)
@@ -284,8 +432,8 @@ def test_target_lifecycle_at_each_boundary(call, when, change):
     assert call.registry.is_active(call.b)
 
 
-def test_disappearing_choice_cannot_turn_an_ambiguous_reply_into_permission(call):
-    action = call.play(call.ask())
+def test_disappearing_choice_cannot_turn_an_ambiguous_reply_into_permission(call, open_reply):
+    action = open_reply(call.ask())
     call.registry.invalidate(call.a, "cancel")
     assert call.manager.respond(action, 4, "select", ref=call.b, transcript="上海") is None
     assert not call.manager.pending and call.registry.is_active(call.b)
@@ -418,8 +566,8 @@ async def test_idle_loop_frees_the_action_without_a_follow_up_read():
 
 
 @pytest.mark.parametrize("close_registry", [True, False])
-def test_disconnect_and_redial_never_share_pending_actions(call, close_registry):
-    old = call.confirm()
+def test_disconnect_and_redial_never_share_pending_actions(call, open_reply, close_registry):
+    old = call.manager.respond(open_reply(call.ask(call.a)), 4, "affirm", transcript="对")
     timer = call.clock.handles[-1]
     if close_registry:
         call.registry.close()
@@ -480,7 +628,10 @@ def test_invalid_deadlines(call, timeout):
 
 
 @pytest.mark.asyncio
-async def test_worker_can_finish_before_first_frame_and_overlapping_claims_only_win_once():
+@pytest.mark.parametrize("interrupted", [True, False])
+async def test_worker_can_finish_before_first_frame_and_overlapping_claims_only_win_once(
+    interrupted,
+):
     registry = InvestigationRegistry()
     ref = register(registry, "深圳")
     entry = registry.get(ref)
@@ -495,8 +646,11 @@ async def test_worker_can_finish_before_first_frame_and_overlapping_claims_only_
         release.set()
         await entry.task
         assert entry.execution_done and entry.occupies_slot and manager.holds(ref)
-        manager.question_finished(question, played=True)
+        playing = manager.question_started(question)
+        if not interrupted:
+            manager.question_finished(playing, played=True)
         pending = manager.begin_turn(4)
+        assert pending.question_playback == ("interrupted" if interrupted else "finished")
         confirmed = manager.respond(pending, 4, "affirm", transcript="是的")
 
         async def claim():
