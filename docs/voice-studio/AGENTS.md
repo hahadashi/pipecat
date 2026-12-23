@@ -75,6 +75,7 @@
   tests/test_volcengine_replay.py tests/test_volcengine_admission.py tests/test_volcengine_registry.py \
   tests/test_volcengine_request_tracker.py tests/test_volcengine_intent_arbitration.py \
   tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
+  tests/test_volcengine_task_topics.py tests/test_volcengine_task_benchmark.py \
   tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
@@ -82,6 +83,7 @@
 
 - [委派反馈回归](../../tests/test_volcengine_delegation_feedback.py)使用固定的模型流式输出，经过原生工具调度和前台聚合器，对照模型输入、真实回执、任务表和 TTS 合成请求。搭配[取消问句和挂断测试](PROGRESS.md#423-通话复测与回归)执行。默认命令中已知失败按具体异常标记 `xfail(strict=True)`。用 `--runxfail` 直接检查失败，修复后移除相应标记，保留断言。
 - [交付调度回归](../../tests/test_volcengine_delivery.py)分别在入队前后、首帧前后、TTS 结束和助手停说两种先后顺序下检查唯一通道。覆盖空重述、无声合成、作废草稿、撤销与迟到帧。用原生帧队列验证第二份结论能自动接续。
+- [任务描述回归](../../tests/test_volcengine_task_topics.py)对比观察开启与禁用时的回执和活动任务。主题是非可信数据，禁止写入系统提示词、诊断日志或用作授权。修改[固定样本](../../scripts/voice-studio/task-routing.json)时运行[评测回归](../../tests/test_volcengine_task_benchmark.py)，单独核对错误操作枚举、模型提议、程序放行和实际受理。普通插问单独统计，网络失败整对剔除。
 - [双任务委派回归](../../tests/test_volcengine_multi_task_routing.py)必须经过前台工具处理函数和独立用户话轮。检查指代歧义、错误或过期编号、重复委派、执行期任务数变化、满额拒绝和单任务兼容。固定编号要覆盖 T1 退出后只剩 T2、替换为 T3、历史淘汰和重拨。模拟模型把“第一项”误填为 T2，逐项验证取消、改查、重播均无副作用。另测“第二项调查改查第一笔提交”，分开验证任务编号和提交序号。模型单点测试另外记录，不能当作真人交付验收。
 - [并发回归](../../tests/test_volcengine_concurrency.py)分别检查名额、任务引用、交付记录和播放通道。覆盖同类、跨类、反序完成、取消一项、无声重试与挂断。保留默认单任务的对照用例。
 - 调查交付回归重点看 [TestInvestigationForegroundHandoff 和 TestInvestigationEmptyTurnPipeline](../../tests/test_volcengine_investigations.py)。用 `run_test()` 构造先后顺序，断言写入内容、推理帧次数和失效版本行为。

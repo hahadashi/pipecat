@@ -25,6 +25,13 @@ def investigation_capacity(env: Mapping[str, str]) -> int:
     return int(raw)
 
 
+DUAL_REFERENCE_RULES = (
+    "多项时只操作用户明确点名的编号或唯一业务。若两项同为代码调查或同为网页调查，"
+    "仅说业务名无法定位，先问用户要操作哪个编号，禁止猜选。"
+    "多项时用户只说算了、全部取消或对象不清时不调工具，"
+    "简短列出编号和主题，让用户明确说出操作和编号。不可自行选择最新任务。"
+)
+
 DUAL_TASK_INSTRUCTIONS = (
     "本通电话最多同时受理两项调查，可以同类。每次推理以当前任务表的可用名额、编号和状态为准。"
     "用户分轮提出独立调查（如保留原调查、另外再查）且有空位时，立即调用 delegate 的 start，"
@@ -41,10 +48,7 @@ DUAL_TASK_INSTRUCTIONS = (
     "明确改查用 replace，取消或不用汇报用 cancel，明确要求重播暂停的结论才用 retry_delivery。"
     "仅当目标仍在当前任务表且明确要求取消时，调用 delegate，只有收到 cancelled 回执才能说已取消。"
     "只有一项且未点名时，听到算了不用汇报了，应对该项调用 delegate 的 cancel。"
-    "多项时只操作用户明确点名的编号或唯一业务。若两项同为代码调查或同为网页调查，"
-    "仅说业务名无法定位，先问用户要操作哪个编号，禁止猜选。"
-    "多项时用户只说算了、全部取消或对象不清时不调工具，"
-    "简短列出编号和主题，让用户明确说出操作和编号。不可自行选择最新任务。"
+    f"{DUAL_REFERENCE_RULES}"
     "满额时说明未启动也未排队，不能擅自替换。先调用再确认，只按实际回执回答。"
     "仅 delegated 表示已受理，简短确认一次并说出编号和主题。"
     "investigation_limit_reached 表示满额，investigation_target_required 表示未执行，需询问具体编号，"

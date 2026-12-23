@@ -630,6 +630,7 @@ flowchart TD
     A -->|否| N("未启动，不排队")
     A -->|是| G("校验新目标并受理新版本")
     O -->|改查、取消或重播| R{"原话中的编号或业务与活动任务一致？"}
+    R -.->|新鲜引用的校验结果| L("4.2.4.1 · 只记录主题线索")
     R -->|歧义| Q
     R -->|过期| X
     R -->|改查| G
@@ -663,6 +664,18 @@ flowchart TD
 后续可在助手明确、完整地列出一组任务后，保存一份通话内的展示列表快照，例如 `1 → T3`、`2 → T4`。实际保存每个位置对应的 `InvestigationRef(task_id, version)`，跨话轮保留。普通提及某个任务、未播完的列表、任务退出或改查都不应重排快照。只有下一次完整列举才替换，挂断清空。
 
 届时显式说“T3”仍直接指向原编号。说“第一项”可按最近展示顺序解释，执行前仍要核验任务是否有效。若引用已过期、列表不完整或编号与序号冲突，先澄清，不自动转向剩余任务。
+
+### 4.2.4.1 任务描述与语义基线
+
+**当前通话只增加观察。** 双任务下，前台提出取消、改查或重播时，管理器沿用话轮、任务引用和原话校验。对进入原话校验的操作，[观察函数](../../examples/voice/volcengine_task_topics.py)用开口时的引用逐项查询仍有效的登记，生成临时只读描述。它只记录[字面线索及校验结果](README.md#双任务主题观察与对照)，无法改变回执。失效引用不从历史补齐。没有调用工具的轮次不会产生这条事件。
+
+- 描述保留 `task_id + version`、业务、执行是否结束、汇报是否已提交、播放状态、首帧和暂停标志。委派请求来自前台模型，可能省略、改写或误解用户意图。Python 规范化空白、全角字符和常见的委派开头，最多截取 64 个字符，超长时保留首尾。另取最多三个合规的仓库和短提交号。截断、同名和短号碰撞都可能丢失区分信息。
+- 对话和工具回执中的原有请求保持原样。线上系统提示词、`LLMContext`、注册表历史和工具定义不附加主题。前台和后台都不为观察增加推理或取数。主题只用于诊断，不能证明取消意图、用户授权或执行成功。
+- **独立模型实验。** [合成场景](../../scripts/voice-studio/task-routing.json)固定历史、任务状态和工具定义。对照组使用现行指代规则。增强组单独替换规则，在末条用户消息内分行提供活动编号对应的主题数据与本轮原话。系统指令不拼入任务描述。评测同时改变了信息和指代规则，不能把差异单独归因于其中一项。
+
+例如 T1 调查深圳，T2 调查上海。用户要求取消深圳时，模型可能正确选中 T1，现行校验仍可能拒绝同类任务的主题指代。反过来，如果用户说“取消第二项，就是深圳那个”，模型按编号选 T2 可能通过校验，尽管编号和城市互相矛盾。两种情况都要对照[实测与反例](PROGRESS.md#4241-任务描述与语义基线)。
+
+**后续规划。** 多任务操作先记录待确认请求，再由用户选择或确认。真正执行前复核操作、目标版本和话轮。确认期间后台按原预算继续工作，候选任务的未交付结论暂存，拒绝或超时后重新检查交付条件。这些控制尚未启用。
 
 ## Harness 通用化方向
 
@@ -722,6 +735,7 @@ flowchart TD
 | [volcengine_intent_arbitration.py](../../examples/voice/volcengine_intent_arbitration.py) | 独立请求、结构化分类、结果校验、超时和过期丢弃。 |
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigation_routing.py](../../examples/voice/volcengine_investigation_routing.py) | 前台双任务提示词、容量校验和任务引用与原话的核对。 |
+| [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则只供[对照脚本](../../scripts/volcengine-task-benchmark.py)使用。 |
 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 通话内任务引用、执行与交付记录、有效性校验和历史快照。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付与唯一汇报播放通道。 |
 | [volcengine_output_guard.py](../../examples/voice/volcengine_output_guard.py) | 前台和后台的流式 DSML 拦截、澄清问句检查和兜底。 |

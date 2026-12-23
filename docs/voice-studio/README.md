@@ -386,6 +386,25 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 
 参见[首次基线](PROGRESS.md#网页调查回答基线验证)、[同批配对结果](PROGRESS.md#网页证据增强输入验证)和[提示词对照](PROGRESS.md#网页调查提示词对照)。实际调查的搜索批次和交付时长见[五组语音实测](PROGRESS.md#网页调查日历语音实测)。底层检索、模型多轮调查、前台重述和 TTS 的耗时均不在这里统计。
 
+## 双任务主题观察与对照
+
+双任务模式下搜索 `event=task_reference_observed`。按话轮 `turn`、操作 `operation`、模型选择 `selected` 和开口时的候选数 `choices` 对齐日志。`reference_matched` 表示原话引用检查的结果，后续仍可能有目标或业务校验。最终是否操作成功要查回执与任务注册表。
+
+`literal` 只比较相邻两个汉字和完整英文数字词，去掉多项共有的片段。`selected` 指只命中所选任务，`other` 指只命中另一项，`multiple` 指多项都有独有片段，`none` 指缺少区分线索，`unavailable` 指缺少选择或候选已变化。“不要取消深圳的”也可能命中深圳，不能据此执行取消。日志不含原话、主题、仓库、提交内容或模型原始参数。
+
+在根目录运行[双任务基线脚本](../../scripts/volcengine-task-benchmark.py)。默认离线构造两组请求，并把每个活动编号分别代入取消、改查、重播，排除预期操作与编号的正确组合。`risks` 列出仍能通过原话检查的错误提议。工具和 Worker 均不执行。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --live
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --live --case 11
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --live --group ordinary --repeat 4
+```
+
+- `--live` 读取 `ARK_API_KEY`，仅向方舟发送[合成用例](../../scripts/voice-studio/task-routing.json)和提示词、工具定义，可能计费。默认 60 对共 120 次推理。每对轮换先后顺序，保留真实 `delegate` 定义，时间、搜索和列提交使用精简固定工具定义。无需启动工作台、GitHub 或 Brave。
+- `baseline` 和 `topics` 对照[现行规则与主题增强规则](DESIGN.md#4241-任务描述与语义基线)。只评价首轮动作及任务编号，未校验改查新内容是否完整。问句特征近似判断澄清，`no_call` 仅要求有文本且没有工具调用。`correct_but_blocked` 统计选对操作与编号但原话校验不通过的次数。`unexpected_matched` 统计错误委派提议中至少一条通过该检查的轮次。
+- `first_ms` 从发出请求计到第一个非空文本或工具增量，`tokens` 取供应商返回的输入 Token 数。P95 按最近秩计算。任一侧出错，`excluded_pairs` 记录该对，两侧均不纳入汇总。按 `--case` 成对重跑，避免只重试效果差的一侧。详见[实测](PROGRESS.md#4241-任务描述与语义基线)。
+
 ## 前台路由回归
 
 在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 28 个固定样本调用真实方舟模型（含 4 个网页调查样本），可能产生费用，不执行模型提出的工具调用。

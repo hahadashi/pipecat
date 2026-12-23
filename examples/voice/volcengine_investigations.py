@@ -68,6 +68,7 @@ if __package__:
     from .volcengine_request_tracker import RequestTracker
     from .volcengine_target_context import Candidate
     from .volcengine_task_definition import delegation_tool
+    from .volcengine_task_topics import observe_proposal
 else:
     import volcengine_investigation_harness as investigation_harness
     from volcengine_delegation_coordinator import DecisionWindow
@@ -82,6 +83,7 @@ else:
     from volcengine_request_tracker import RequestTracker
     from volcengine_target_context import Candidate
     from volcengine_task_definition import delegation_tool
+    from volcengine_task_topics import observe_proposal
 
 INVESTIGATION_REPORT_TEXT_TYPE = "investigation-report"
 
@@ -1129,13 +1131,23 @@ class InvestigationManager:
             ):
                 await params.result_callback({"status": "stale_request"})
                 return
-            if not selected or not matches_request(
+            matched = selected is not None and matches_request(
                 self._aggregator.transcript_text,
                 operation,
                 selected,
                 choices,
                 self._reference_terms,
-            ):
+            )
+            observe_proposal(
+                self._aggregator.transcript_text,
+                operation,
+                selected,
+                choices,
+                self.registry,
+                turn=self._aggregator.current_turn,
+                matched=matched,
+            )
+            if not selected or not matched:
                 logger.info("investigation event=target_required operation={}", operation)
                 await params.result_callback({"status": "investigation_target_required"})
                 return
