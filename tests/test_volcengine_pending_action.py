@@ -41,12 +41,15 @@ def register(registry, city, *, replacing=None):
 
 
 class Call:
-    def __init__(self):
+    def __init__(self, **limits):
         self.registry = InvestigationRegistry()
         self.a = register(self.registry, "深圳")
         self.b = register(self.registry, "上海")
         self.clock = Clock()
-        self.manager = PendingActionManager(self.registry, loop=self.clock)
+        self.events = []
+        self.manager = PendingActionManager(
+            self.registry, loop=self.clock, on_end=self.events.append, **limits
+        )
         self.manager.begin_turn(3)
 
     def ask(self, ref=None, *, change=None):
@@ -59,8 +62,10 @@ class Call:
     def play(self, action):
         armed = self.manager.question_finished(action, played=True)
         assert armed.question_played
-        assert self.manager.begin_turn(action.question_turn + 1) is armed
-        return armed
+        opened = self.manager.begin_turn(action.question_turn + 1)
+        assert opened.phase == "speaking" and opened.action_id == armed.action_id
+        assert opened.response_deadline == armed.expires_at and opened is not armed
+        return opened
 
     def interrupt(self, action):
         playing = self.manager.question_started(action)
@@ -176,7 +181,7 @@ def test_changed_target_must_be_asked_again_and_old_callbacks_are_harmless(call,
     assert not m.respond(revised, 4, "affirm", transcript="对")
     assert not m.question_finished(old, played=False)
     m.invalidate(old)
-    call.clock.now = old.expires_at
+    call.clock.now = old.response_deadline
     stale_timer.fire()
     assert m.pending is revised
     current = open_reply(revised)
@@ -220,7 +225,8 @@ def test_empty_turn_never_confirms_and_cannot_extend_deadline(call, open_reply, 
     action = open_reply(call.ask(call.b))
     call.clock.now += 10
     assert not m.respond(action, 4, "affirm", transcript=text)
-    assert m.pending is action and action.expires_at == 112
+    assert m.pending.phase == "silent" and m.pending.expires_at == 112
+    assert not m.respond(action, 4, "affirm", transcript="对")
     assert m.begin_turn(5) is None
     assert not m.respond(action, 5, "affirm", transcript="对")
     assert m.pending is None
@@ -317,11 +323,12 @@ def test_only_first_valid_end_or_barge_in_opens_the_response_window(call, interr
         answer = m.begin_turn(4)
         assert answer.question_playback == "interrupted"
     else:
-        answer = m.question_finished(playing, played=True)
-        assert answer.question_playback == "finished" and answer.question_played
+        finished = m.question_finished(playing, played=True)
+        assert finished.question_playback == "finished" and finished.question_played
         call.clock.now += 2
-        assert m.begin_turn(4) is answer
-    assert answer.expires_at == 123
+        answer = m.begin_turn(4)
+        assert answer is not finished and answer.question_played
+    assert answer.response_deadline == 123
     assert not m.begin_turn(4)
     assert m.pending is answer
     for stale in (original, playing, answer):
@@ -333,6 +340,8 @@ def test_only_first_valid_end_or_barge_in_opens_the_response_window(call, interr
     playback_timer.fire()
     assert m.pending is answer
     call.clock.now = 123
+    assert m.pending is answer and answer.phase == "speaking"
+    call.clock.now = answer.expires_at
     assert not m.respond(answer, 4, "affirm", transcript="对")
     assert not m.pending and m.last_outcome == "expired"
 
@@ -475,9 +484,10 @@ def test_only_integer_turn_ids_can_advance_the_action(call):
     assert not manager.prepare(True, "cancel", selected_ref=call.a)
     question = manager.prepare(1, "cancel", selected_ref=call.a)
     armed = manager.question_finished(question, played=True)
-    assert manager.begin_turn(2) is armed
-    assert not manager.respond(armed, 2.0, "affirm", transcript="确认")
-    confirmed = manager.respond(armed, 2, "affirm", transcript="确认")
+    opened = manager.begin_turn(2)
+    assert opened is not armed
+    assert not manager.respond(opened, 2.0, "affirm", transcript="确认")
+    confirmed = manager.respond(opened, 2, "affirm", transcript="确认")
     assert not manager.consume(confirmed, 2.0)
     assert manager.consume(confirmed, 2) is confirmed
 
@@ -533,8 +543,9 @@ def test_unsafe_proposal_never_grants_itself_a_claim(category, question, label):
     armed = manager.question_finished(action, played=True)
     assert not manager.respond(armed, 4, "affirm", transcript=question)
     assert not manager.consume(armed, 4)
-    assert manager.begin_turn(5) is armed
-    assert not manager.respond(armed, 5, "reject", transcript="别动，我没确认")
+    opened = manager.begin_turn(5)
+    assert opened is not armed
+    assert not manager.respond(opened, 5, "reject", transcript="别动，我没确认")
     assert not manager.consume(armed, 5)
     assert not manager.pending and registry.active_tasks() == before
 
@@ -548,6 +559,27 @@ def test_invalid_reply_cannot_switch_target_or_retry_in_same_turn(call, reply):
     assert m.last_outcome == "invalidated" and not m.pending
     assert not m.respond(action, 4, "affirm", transcript="对")
     assert not m.prepare(4, "cancel", selected_ref=call.a)
+
+
+@pytest.mark.asyncio
+async def test_no_response_notifies_once_after_releasing_holds_without_reading_pending():
+    registry = InvestigationRegistry()
+    ref = register(registry, "上海")
+    notices = asyncio.Queue()
+    manager = PendingActionManager(registry, timeout=0.01, on_end=notices.put_nowait)
+    try:
+        manager.begin_turn(1)
+        question = manager.prepare(1, "cancel", selected_ref=ref)
+        manager.question_finished(question, played=True)
+        event = await asyncio.wait_for(notices.get(), timeout=1)
+        assert event.reason == "no_response" and manager.can_announce_timeout(event)
+        assert not manager.holds(ref) and not manager.pending
+        assert manager.begin_turn(2) is None and not manager.can_announce_timeout(event)
+        assert not manager.respond(question, 2, "affirm", transcript="对")
+        assert notices.empty()
+    finally:
+        manager.close()
+        registry.close()
 
 
 @pytest.mark.asyncio
@@ -622,9 +654,190 @@ def test_replacement_is_a_value_snapshot(args):
 
 
 @pytest.mark.parametrize("timeout", [0, -1, float("nan"), float("inf")])
-def test_invalid_deadlines(call, timeout):
+@pytest.mark.parametrize("key", ["timeout", "asr_timeout", "speech_timeout", "inference_timeout"])
+def test_invalid_deadlines(call, timeout, key):
     with pytest.raises(ValueError):
-        PendingActionManager(call.registry, timeout=timeout, loop=call.clock)
+        PendingActionManager(call.registry, loop=call.clock, **{key: timeout})
+
+
+@pytest.mark.parametrize("timer_first", [False, True])
+@pytest.mark.parametrize("at", [112, 112.001])
+def test_timeout_wins_at_deadline_and_late_callbacks_cannot_reopen(call, timer_first, at):
+    m = call.manager
+    question = m.question_finished(call.ask(call.a), played=True)
+    timer = call.clock.handles[-1]
+    call.clock.now = at
+    if timer_first:
+        timer.fire()
+        assert m.can_announce_timeout(call.events[0])
+    assert m.begin_turn(4) is None
+    timer.fire()
+    timer.fire()
+    assert not m.respond(question, 4, "affirm", transcript="对")
+    assert not m.consume(question, 4) and not m.holds(call.a)
+    (event,) = call.events
+    assert event is m.last_end and event.reason == "no_response"
+    assert event.outcome == "expired" and event.turn == 3 and event.selected_ref == call.a
+    assert not m.can_announce_timeout(event)
+    assert m.proposal_refs == (call.a, call.b)
+    assert call.registry.is_active(call.a)
+
+
+@pytest.mark.parametrize("elapsed", [1, 11.8])
+@pytest.mark.parametrize("final_first", [False, True])
+def test_speech_before_deadline_protects_late_final_and_inference(call, elapsed, final_first):
+    m = call.manager
+    waiting = m.question_finished(call.ask(call.a), played=True)
+    timer = call.clock.handles[-1]
+    call.clock.now += elapsed
+    opened = m.begin_turn(4)
+    assert opened.response_deadline == waiting.expires_at
+    assert not m.respond(waiting, 4, "affirm", transcript="对")
+    call.clock.now = 111.95
+    current = opened if final_first else m.speech_stopped(opened, 4)
+    assert not m.speech_stopped(opened, 3)
+    call.clock.now = 112
+    timer.fire()
+    assert m.pending is current and m.holds(call.a)
+    call.clock.now = 112.6
+    ready = m.transcript_ready(current, 4, transcript="对，取消吧")
+    assert ready.phase == "deciding"
+    assert not m.speech_stopped(opened, 4)
+    assert not m.transcript_ready(current, 4, transcript="是")
+    assert not m.transcript_ready(ready, 4, transcript="是")
+    call.clock.now += 5
+    for stale in tuple(call.clock.handles[:-1]):
+        stale.fire()
+    assert m.pending is ready and not call.events
+    confirmed = m.respond(ready, 4, "affirm", transcript="对，取消吧")
+    assert m.consume(confirmed, 4).selected_ref == call.a
+    assert m.last_end.reason == "consumed" and not m.can_announce_timeout(m.last_end)
+    assert len(call.events) == 1
+
+
+@pytest.mark.parametrize("at", [102, 112, 112.5])
+def test_definitive_empty_final_never_restarts_silence_timeout(call, at):
+    m = call.manager
+    waiting = m.question_finished(call.ask(call.a), played=True)
+    call.clock.now = at - 1
+    stopped = m.speech_stopped(m.begin_turn(4), 4)
+    call.clock.now = at
+    assert m.transcript_ready(stopped, 4, transcript="   ") is None
+    assert not m.respond(stopped, 4, "affirm", transcript="对")
+    if at < waiting.expires_at:
+        assert m.pending.phase == "silent" and m.pending.expires_at == waiting.expires_at
+        assert not m.respond(m.pending, 4, "affirm", transcript="对")
+        call.clock.now = waiting.expires_at
+        call.clock.handles[-1].fire()
+    (event,) = call.events
+    assert event.reason == "no_response" and m.can_announce_timeout(event)
+    assert not m.pending and not m.holds(call.a)
+    assert not m.can_announce_timeout(replace(event))
+    m.close()
+    assert not m.can_announce_timeout(event)
+
+
+@pytest.mark.parametrize(
+    "phase,reason,seconds",
+    [
+        ("playback", "playback_timeout", 12),
+        ("speaking", "speech_timeout", 18),
+        ("asr", "asr_timeout", 4),
+        ("deciding", "inference_timeout", 6),
+    ],
+)
+@pytest.mark.parametrize("late_timer", [False, True])
+def test_each_watchdog_fails_closed_without_saying_no_response(phase, reason, seconds, late_timer):
+    call = Call(speech_timeout=18, asr_timeout=4, inference_timeout=6)
+    m = call.manager
+    current = call.ask(call.b)
+    if phase != "playback":
+        current = call.interrupt(current)
+    if phase in ("asr", "deciding"):
+        current = m.speech_stopped(current, 4)
+    if phase == "deciding":
+        current = m.transcript_ready(current, 4, transcript="对")
+    assert current.phase == phase and current.expires_at == 100 + seconds
+    call.clock.now = current.expires_at
+    timer = call.clock.handles[-1]
+    if not late_timer:
+        timer.fire()
+    assert not m.transcript_ready(current, 4, transcript="是的")
+    assert not m.respond(current, 4, "affirm", transcript="对")
+    timer.fire()
+    (event,) = call.events
+    assert event.reason == reason and event.outcome == "expired"
+    assert not m.can_announce_timeout(event)
+    assert not m.pending and not m.holds(call.b)
+    assert not m.prepare(4, "cancel", selected_ref=call.a)
+    m.close()
+
+
+@pytest.mark.parametrize("outcome", ["reject", "unrelated"])
+def test_answer_retires_timeout_and_next_proposal_has_independent_timer(call, outcome):
+    m = call.manager
+    opened = call.play(call.ask(call.b))
+    old_handles = tuple(call.clock.handles)
+    assert not m.respond(opened, 4, outcome, transcript="不用了")
+    assert m.last_end.reason == outcome
+    m.begin_turn(5)
+    fresh = m.prepare(5, "cancel", selected_ref=call.a)
+    assert fresh.action_id != opened.action_id
+    for timer in old_handles:
+        timer.fire()
+    assert len(call.events) == 1 and m.pending is fresh
+
+
+@pytest.mark.parametrize("phase", ["speaking", "asr", "deciding"])
+def test_new_turn_supersedes_old_asr_or_inference_result(call, phase):
+    m = call.manager
+    token = call.play(call.ask(call.a))
+    if phase != "speaking":
+        token = m.speech_stopped(token, 4)
+    if phase == "deciding":
+        token = m.transcript_ready(token, 4, transcript="对")
+    old_timer = call.clock.handles[-1]
+    assert m.begin_turn(5) is None
+    assert m.last_end.reason == "turn_changed"
+    fresh = m.prepare(5, "cancel", selected_ref=call.b)
+    assert fresh.action_id != token.action_id
+    old_timer.fire()
+    assert not m.speech_stopped(token, 4)
+    assert not m.transcript_ready(token, 4, transcript="好的")
+    assert not m.respond(token, 4, "affirm", transcript="对")
+    assert not m.consume(token, 4)
+    assert m.pending is fresh and m.holds(call.b) and not m.holds(call.a)
+
+
+@pytest.mark.parametrize(
+    "mutation,reason",
+    [
+        ("cancel", "target_retired"),
+        ("replace", "target_retired"),
+        ("fail", "target_failed"),
+        ("deliver", "target_delivered"),
+        ("hangup", "disconnected"),
+    ],
+)
+def test_expiry_rechecks_target_and_disconnect_before_notifying(call, mutation, reason):
+    m = call.manager
+    waiting = m.question_finished(call.ask(call.a), played=True)
+    if mutation == "cancel":
+        call.registry.invalidate(call.a, "cancel")
+    elif mutation == "replace":
+        register(call.registry, "杭州", replacing=call.a)
+    elif mutation == "fail":
+        call.registry.mark_failed(call.a)
+    elif mutation == "deliver":
+        call.registry.get(call.a).delivery.delivered_attempt = 1
+    else:
+        call.registry.close()
+    call.clock.now = waiting.expires_at
+    call.clock.handles[-1].fire()
+    (event,) = call.events
+    assert event.reason == reason and event.outcome == "invalidated"
+    assert not m.can_announce_timeout(event)
+    assert not m.pending
 
 
 @pytest.mark.asyncio

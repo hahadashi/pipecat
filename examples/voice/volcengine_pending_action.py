@@ -8,6 +8,7 @@
 
 import asyncio
 import math
+from collections.abc import Callable
 from dataclasses import dataclass, field, replace
 from typing import Literal
 from uuid import uuid4
@@ -23,6 +24,48 @@ Operation = Literal["cancel", "replace"]
 Reply = Literal["affirm", "select", "correct", "unclear", "reject", "unrelated"]
 Outcome = Literal["consumed", "rejected", "expired", "invalidated"]
 QuestionPlayback = Literal["pending", "playing", "finished", "interrupted"]
+Phase = Literal["playback", "waiting", "speaking", "asr", "deciding", "silent"]
+EndReason = Literal[
+    "playback_timeout",
+    "no_response",
+    "speech_timeout",
+    "asr_timeout",
+    "inference_timeout",
+    "target_retired",
+    "target_failed",
+    "target_delivered",
+    "turn_changed",
+    "playback_failed",
+    "invalid_reply",
+    "withdrawn",
+    "disconnected",
+    "reject",
+    "unrelated",
+    "consumed",
+]
+
+
+@dataclass(frozen=True, slots=True)
+class ActionEnd:
+    """One terminal notification, without task contents, transcripts or execution rights."""
+
+    action_id: str
+    revision: int
+    turn: int
+    operation: Operation
+    selected_ref: InvestigationRef | None
+    outcome: Outcome
+    reason: EndReason
+
+
+_TIMEOUT_REASONS: dict[Phase, EndReason] = {
+    "playback": "playback_timeout",
+    "waiting": "no_response",
+    "silent": "no_response",
+    "speaking": "speech_timeout",
+    "asr": "asr_timeout",
+    "deciding": "inference_timeout",
+}
 
 
 @dataclass(frozen=True, slots=True)
@@ -65,6 +108,8 @@ class PendingTaskAction:
     expires_at: float
     question_playback: QuestionPlayback = "pending"
     confirmation_turn: int | None = None
+    phase: Phase = "playback"
+    response_deadline: float | None = None
 
     @property
     def question_played(self) -> bool:
@@ -97,30 +142,68 @@ class PendingActionManager:
         registry: InvestigationRegistry,
         *,
         timeout: float = 12.0,
+        speech_timeout: float = 30.0,
+        asr_timeout: float = 3.0,
+        inference_timeout: float = 8.0,
+        on_end: Callable[[ActionEnd], None] | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
     ):
         """Create an isolated manager for one call.
 
         Args:
             registry: Read-only source of live task identities and delivery status.
-            timeout: Seconds allowed for prompt playback and, separately, for a response.
+            timeout: Seconds allowed for playback and, separately, for speech onset.
+            speech_timeout: Watchdog for a missing speech stop or final transcript.
+            asr_timeout: Seconds to wait for the final transcript after speech stops.
+            inference_timeout: Seconds from valid final transcript to decision and claim.
+            on_end: Synchronous notification sink. Queue work here, do not start playback.
             loop: Owner of the monotonic clock and expiration timers.
         """
-        if not math.isfinite(timeout) or timeout <= 0:
+        limits = (timeout, speech_timeout, asr_timeout, inference_timeout)
+        if not all(math.isfinite(limit) and limit > 0 for limit in limits):
             raise ValueError("The confirmation timeout must be finite and positive")
         self._registry = registry
         self._timeout = timeout
+        self._speech_timeout = speech_timeout
+        self._asr_timeout = asr_timeout
+        self._inference_timeout = inference_timeout
+        self._on_end = on_end
         self._loop = loop if loop is not None else asyncio.get_running_loop()
         self._turn = 0
         self._choices: tuple[InvestigationRef, ...] = ()
         self._pending: PendingTaskAction | None = None
         self._timer: asyncio.TimerHandle | None = None
         self._closed = False
-        self.last_outcome: Outcome | None = None
+        self.last_end: ActionEnd | None = None
+
+    @property
+    def last_outcome(self) -> Outcome | None:
+        """Outcome of the most recently ended action until the next proposal."""
+        return self.last_end.outcome if self.last_end else None
+
+    def can_announce_timeout(self, event: ActionEnd) -> bool:
+        """Drop a queued no-response notice if speech, a new proposal or disconnect won."""
+        return (
+            event is not None
+            and not self._closed
+            and not self._registry.closed
+            and event is self.last_end
+            and event.reason == "no_response"
+            and event.turn == self._turn
+        )
+
+    def _invalid_target(self, ref: InvestigationRef) -> EndReason | None:
+        entry = self._registry.get(ref)
+        if not entry:
+            return "target_retired"
+        if entry.failed_without_report:
+            return "target_failed"
+        if entry.delivery.delivered:
+            return "target_delivered"
+        return None
 
     def _eligible(self, ref: InvestigationRef) -> bool:
-        entry = self._registry.get(ref)
-        return bool(entry and not entry.failed_without_report and not entry.delivery.delivered)
+        return self._invalid_target(ref) is None
 
     @property
     def pending(self) -> PendingTaskAction | None:
@@ -129,10 +212,13 @@ class PendingActionManager:
         if self._registry.closed:
             self.close()
         elif action:
-            if self._loop.time() >= action.expires_at:
-                self._clear("expired")
-            elif not all(self._eligible(ref) for ref in action.held_refs):
-                self._clear("invalidated")
+            for ref in action.held_refs:
+                if reason := self._invalid_target(ref):
+                    self._clear("invalidated", reason)
+                    break
+            else:
+                if self._loop.time() >= action.expires_at:
+                    self._clear("expired", _TIMEOUT_REASONS[action.phase])
         return self._pending
 
     def holds(self, ref: InvestigationRef) -> bool:
@@ -148,45 +234,67 @@ class PendingActionManager:
         # In Python True and 1.0 would also match the first turn by equality alone.
         return type(turn) is int and turn == self._turn
 
-    def _clear(self, outcome: Outcome) -> None:
+    def _clear(self, outcome: Outcome, reason: EndReason) -> None:
+        action = self._pending
+        if action is None:
+            return
         if self._timer:
             self._timer.cancel()
             self._timer = None
         self._pending = None
-        self.last_outcome = outcome
+        self.last_end = ActionEnd(
+            action.action_id,
+            action.revision,
+            self._turn,
+            action.operation,
+            action.selected_ref,
+            outcome,
+            reason,
+        )
+        if self._on_end:
+            self._on_end(self.last_end)
 
     def _expire(self, action: PendingTaskAction) -> None:
         if self._pending is not action:
             return
-        # Event loops may run a timer up to one clock tick early.
-        if self._loop.time() < action.expires_at:
+        # Reading pending applies the same target and deadline checks as every other event.
+        if self.pending is action:
+            # Event loops may run a timer up to one clock tick early.
             self._timer = self._loop.call_at(action.expires_at, self._expire, action)
-        else:
-            self._clear("expired")
 
     def _store(self, action: PendingTaskAction) -> PendingTaskAction:
         if self._timer:
             self._timer.cancel()
         self._pending = action
         self._timer = self._loop.call_at(action.expires_at, self._expire, action)
-        self.last_outcome = None
+        self.last_end = None
         return action
 
     def begin_turn(self, turn: int) -> PendingTaskAction | None:
         """Capture the question's playout at speech onset, before stopping audio or awaiting ASR."""
         if self._closed or type(turn) is not int or turn <= self._turn:
             return None
-        self._turn = turn
         action = self.pending
+        self._turn = turn
         if action and (
             action.question_playback not in ("playing", "finished")
             or action.confirmation_turn is not None
             or turn != action.question_turn + 1
         ):
-            self._clear("invalidated")
+            self._clear("invalidated", "turn_changed")
             action = None
-        elif action and action.question_playback == "playing":
-            action = self._open_response_window(action, "interrupted")
+        elif action:
+            now = self._loop.time()
+            interrupted = action.question_playback == "playing"
+            action = self._store(
+                replace(
+                    action,
+                    question_playback="interrupted" if interrupted else "finished",
+                    phase="speaking",
+                    response_deadline=now + self._timeout if interrupted else action.expires_at,
+                    expires_at=now + self._speech_timeout,
+                )
+            )
         self._choices = (
             ()
             if action
@@ -195,6 +303,11 @@ class PendingActionManager:
             )
         )
         return action
+
+    @property
+    def proposal_refs(self) -> tuple[InvestigationRef, ...]:
+        """Admissions captured at onset. Never shrink the menu on a stale model response."""
+        return self._choices
 
     def prepare(
         self,
@@ -249,16 +362,6 @@ class PendingActionManager:
             return None
         return self._store(replace(action, question_playback="playing"))
 
-    def _open_response_window(
-        self, action: PendingTaskAction, playback: Literal["finished", "interrupted"]
-    ) -> PendingTaskAction:
-        # A fresh snapshot prevents a delayed playback callback from changing the response window.
-        return self._store(
-            replace(
-                action, question_playback=playback, expires_at=self._loop.time() + self._timeout
-            )
-        )
-
     def question_finished(
         self, action: PendingTaskAction, *, played: bool
     ) -> PendingTaskAction | None:
@@ -270,9 +373,53 @@ class PendingActionManager:
         ):
             return None
         if played is not True:
-            self._clear("invalidated")
+            self._clear("invalidated", "playback_failed")
             return None
-        return self._open_response_window(action, "finished")
+        return self._store(
+            replace(
+                action,
+                question_playback="finished",
+                phase="waiting",
+                expires_at=self._loop.time() + self._timeout,
+            )
+        )
+
+    def speech_stopped(self, action: PendingTaskAction, turn: int) -> PendingTaskAction | None:
+        """Wait for ASR once. A final received before speech stop already owns a newer snapshot."""
+        if not self._owns(action) or not self._current_turn(turn) or action.phase != "speaking":
+            return None
+        return self._store(
+            replace(
+                action,
+                phase="asr",
+                expires_at=self._loop.time() + self._asr_timeout,
+            )
+        )
+
+    def transcript_ready(
+        self, action: PendingTaskAction, turn: int, *, transcript: str
+    ) -> PendingTaskAction | None:
+        """Open a bounded decision window for a final, or restore the original silence deadline."""
+        if (
+            not self._owns(action)
+            or not self._current_turn(turn)
+            or action.phase not in ("speaking", "asr")
+        ):
+            return None
+        if not isinstance(transcript, str) or not transcript.strip():
+            deadline = action.response_deadline
+            if deadline is None or self._loop.time() >= deadline:
+                self._clear("expired", "no_response")
+            else:
+                self._store(replace(action, phase="silent", expires_at=deadline))
+            return None
+        return self._store(
+            replace(
+                action,
+                phase="deciding",
+                expires_at=self._loop.time() + self._inference_timeout,
+            )
+        )
 
     def respond(
         self,
@@ -288,18 +435,24 @@ class PendingActionManager:
             not self._owns(action)
             or not self._current_turn(turn)
             or turn <= action.question_turn
-            or action.question_playback not in ("finished", "interrupted")
+            or action.phase not in ("speaking", "asr", "deciding")
             or action.confirmation_turn is not None
-            or not isinstance(transcript, str)
-            or not transcript.strip()
         ):
             return None
+        # Synchronous classifiers may submit the transcript and decision in one event.
+        if action.phase != "deciding":
+            ready = self.transcript_ready(action, turn, transcript=transcript)
+            if not ready:
+                return None
+            action = ready
+        elif not isinstance(transcript, str) or not transcript.strip():
+            return None
         if reply in ("reject", "unrelated"):
-            self._clear("rejected")
+            self._clear("rejected", reply)
             return None
         if reply in ("select", "correct"):
             if ref is None or ref not in action.candidate_refs or not self._eligible(ref):
-                self._clear("invalidated")
+                self._clear("invalidated", "invalid_reply")
                 return None
             if reply == "select" and action.selected_ref in (None, ref):
                 return self._store(replace(action, selected_ref=ref, confirmation_turn=turn))
@@ -310,7 +463,7 @@ class PendingActionManager:
             # A bare yes cannot resolve a choice between several candidates.
             selected = action.selected_ref
         else:
-            self._clear("invalidated")
+            self._clear("invalidated", "invalid_reply")
             return None
         return self._store(
             replace(
@@ -319,6 +472,8 @@ class PendingActionManager:
                 revision=action.revision + 1,
                 question_turn=turn,
                 question_playback="pending",
+                phase="playback",
+                response_deadline=None,
                 expires_at=self._loop.time() + self._timeout,
             )
         )
@@ -331,17 +486,17 @@ class PendingActionManager:
             or action.confirmation_turn != turn
         ):
             return None
-        self._clear("consumed")
+        self._clear("consumed", "consumed")
         return action
 
     def invalidate(self, action: PendingTaskAction) -> None:
         """Withdraw only the given snapshot, e.g. when unrelated playback takes the floor."""
         if self._owns(action):
-            self._clear("invalidated")
+            self._clear("invalidated", "withdrawn")
 
     def close(self) -> None:
         """Discard local state on disconnect without shutting down the caller's registry."""
         self._closed = True
         self._choices = ()
         if self._pending:
-            self._clear("invalidated")
+            self._clear("invalidated", "disconnected")

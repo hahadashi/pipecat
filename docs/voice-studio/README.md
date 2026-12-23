@@ -424,6 +424,15 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 - 按 `trial`、`case` 和 `step` 查明细。`route_ok` 检查模型决策，`state_ok` 检查程序状态，`ok` 为综合结果。`claimed` 只表示模拟领取，`wrong_claim` 记录意外领取或与预期不符的领取。`mixed` 标记工具夹带文字，`promise` 为需人工复核的措辞线索。`passed_scenarios` 要求整组通过。
 - 请求异常或无完整结束标志时返回非零，汇总排除对应三组对照或整段对话。用 `--case` 重跑整组。模型决策错误仍计入分母，退出码不表示达标。详见[协议与边界](DESIGN.md#42431-前台多轮语义路由验证)和[实测结果](PROGRESS.md#42431-前台多轮语义路由验证)。
 
+[4.2.4.3.1-A](DESIGN.md#42431-a-确认超时与失效保护) 在 C 组新增 `end_reason` 和 `proposal_blocked`。前者表示本轮结束事件的原因，后者表示模型发出了新操作提议但没有进入待确认状态。`blocked_proposals` 汇总此类次数。模型选错且程序拦截时，`route_ok` 仍为假。只有 `no_response` 可作为后续超时提示依据。
+
+用以下命令离线复现第 103、104、105、107、109 条，强制注入原错误提议并追加选择。无需调用方舟。
+
+```bash
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_confirmation.py -k expired_proposal
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_pending_action.py
+```
+
 ## 前台路由回归
 
 在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 28 个固定样本调用真实方舟模型（含 4 个网页调查样本），可能产生费用，不执行模型提出的工具调用。

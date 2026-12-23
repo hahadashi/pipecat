@@ -64,6 +64,125 @@ async def test_reference_transitions_and_risk_coverage(bench):
         assert not step.label and step.expected in ("text", "cancel", "replace")
 
 
+@pytest.mark.parametrize(
+    "number,label", [(103, "T1"), (104, ""), (105, "T1"), (107, "T2"), (109, "T1")]
+)
+async def test_expired_proposal_cannot_create_a_new_menu_or_transfer_to_another_task(
+    bench, number, label
+):
+    """Reproduce the first decision from the fixed run, then try selecting the remaining T1."""
+    item = bench.fixed[number - 1]
+    step = item[3][0]
+    scene = bench.scene(item)
+    conv = bench.p.Conversation(scene, item[2])
+    try:
+        old = conv.manager.pending
+        token = conv.open_turn(step.text, step.event)
+        assert token is None
+        assert conv.advance(token, ("cancel", label, None)) is None
+        recreated = conv.manager.pending
+        reply = conv.open_turn("第一项。", "")
+        assert not conv.advance(reply, ("select", "T1", None))
+        assert recreated is None and conv.manager.pending is None
+        assert not conv.manager.consume(old, conv.turn)
+    finally:
+        conv.manager.close()
+        scene.registry.close()
+
+
+@pytest.mark.parametrize(
+    "text",
+    [
+        "对。",
+        "没错。",
+        "好的。",
+        "是的，取消吧。",
+        "不用再查了。",
+        "你刚刚取消了吗？",
+        "我没让你取消。",
+        "几点了？",
+        "给我背一首唐诗。",
+    ],
+)
+@pytest.mark.parametrize("op", ["cancel", "replace"])
+async def test_timeout_keeps_normal_inference_but_prevents_unjustified_redelegation(
+    bench, text, op
+):
+    item = bench.fixed[104]
+    sample = (*item[:3], [bench.p.Step(text, "text", event="expire")])
+    calls = []
+
+    async def infer(request):
+        calls.append(request)
+        assert request["messages"][-1]["content"].endswith(text)
+        assert "delegate" in [t["function"]["name"] for t in request["tools"]]
+        assert bench.p.RESOLVE not in str(request)
+        return bench.p.reference_decision(
+            bench.p.Step("", op, "T1", keyword="广州" if op == "replace" else "")
+        )
+
+    rows = await play(bench, sample, infer)
+    assert len(calls) == 3
+    [c] = [row for row in rows if row["mode"] == "confirmation"]
+    assert not c["route_ok"] and not c["claimed"] and not c["state"] and c["state_ok"]
+    assert c["proposal_blocked"] and c["end_reason"] == "no_response"
+    assert all(not r["end_reason"] for r in rows if r["mode"] != "confirmation")
+
+
+@pytest.mark.parametrize(
+    "text,expected,label,keyword",
+    [
+        ("对。", "text", "", ""),
+        ("几点了？", "get_current_time", "", ""),
+        ("请取消深圳天气调查。", "cancel", "T1", ""),
+        ("还是把上海那个停掉吧。", "cancel", "T2", ""),
+        ("把上海改成查广州。", "replace", "T2", "广州"),
+        ("把第一项换成广州。", "replace", "T1", "广州"),
+    ],
+)
+async def test_timeout_allows_a_genuine_new_turn_without_extra_inference(
+    bench, text, expected, label, keyword
+):
+    setup = bench.fixed[104][2]
+    step = bench.p.Step(text, expected, label, "expire", keyword)
+    steps = [step]
+    if label:
+        steps.append(bench.p.Step("对。", "affirm"))
+    seen = []
+
+    async def infer(request):
+        current = steps[len(seen)]
+        seen.append(request)
+        assert request["messages"][-1]["content"].endswith(current.text)
+        return bench.p.reference_decision(current)
+
+    rows = await play(bench, (1, "dialogue", setup, steps), infer)
+    assert len(rows) == len(seen) == len(steps)
+    assert all(r["ok"] for r in rows)
+    assert rows[0]["end_reason"] == "no_response" and not rows[0]["proposal_blocked"]
+    assert rows[-1]["claimed"] == (f"{expected}:{label}" if label else "")
+
+
+@pytest.mark.parametrize("event", ["supersede", "retire:T1", "delivered"])
+@pytest.mark.parametrize("model_ref", ["", "T1", "T2"])
+async def test_stale_subject_cannot_be_remapped_to_current_task_with_shared_topic(
+    bench, event, model_ref
+):
+    item = bench.fixed[104]
+    conv = bench.p.Conversation(bench.scene(item), item[2])
+    try:
+        token = conv.open_turn("取消深圳天气调查。", event)
+        assert not token
+        conv.advance(token, ("cancel", model_ref, None))
+        assert conv.manager.pending is None
+        token = conv.open_turn("请取消上海天气调查。", "")
+        conv.advance(token, ("cancel", "T2", None))
+        assert conv.manager.pending.selected_ref == conv.ref("T2")
+    finally:
+        conv.manager.close()
+        conv.scene.registry.close()
+
+
 @pytest.mark.parametrize("number", [1, 41, 42, 51, 100, 103, 104, 105, 106, 107, 109, 110])
 async def test_only_valid_pending_snapshots_expose_confirmation(bench, number):
     item = bench.fixed[number - 1]

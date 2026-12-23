@@ -12,6 +12,7 @@ import math
 import os
 import re
 import statistics
+import unicodedata
 from copy import deepcopy
 from dataclasses import dataclass
 from pathlib import Path
@@ -169,24 +170,51 @@ def affirmative(text, operation):
     return bool(re.fullmatch(f"(?:{consent}|{specific})+", short))
 
 
-def supported_target(text, op, ref, candidates, terms):
-    """Do not bind a weak guess or a contradictory ordinal to a yes/no question."""
-    if not ref:
-        return None
+def fresh_instruction(text, operation):
+    """Require evidence of a new instruction in this turn before opening a proposal."""
+    text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
+    if re.search(
+        r"[?吗么]|有没有|是不是|是否|如何|怎么|已经|取消了没|改了没|没(?:有)?(?:说|让)|"
+        r"(?:别|不|不要|不用|不需要)(?:再|去)?(?:取消|停|改|换|撤销|终止)",
+        text,
+    ):
+        return False
+    if operation == "replace":
+        return bool(re.search(r"改查|改为|改成|换成|换为|替换|改一下|改调查|改到|换掉", text))
+    return bool(
+        re.search(
+            r"取消|停(?:掉|止|了|一项|一个|下|吧)|终止|撤销|放弃|(?:别|不|不用|不要|不需要)(?:再)?(?:查|调查|汇报|报告|做)",
+            text,
+        )
+    )
+
+
+def original_subject(text, op):
+    """Exclude retained items and replacement destinations from source matching."""
     clauses = re.split(r"[，,。]", text.strip("。"))
     if len(clauses) == 2:
         if re.search(r"保留|继续|留下|不要动", clauses[0]):
             text = clauses[1]
         elif re.search(r"保留|继续|留下|不要动", clauses[1]):
             text = clauses[0]
+    return re.split("改查|改为|改成|换成|换为", text, maxsplit=1)[0] if op == "replace" else text
+
+
+def topic_words(subject):
+    return re.sub(r"调查|查询|逻辑|任务", "", subject).replace("语音转文字", "语音识别")
+
+
+def supported_target(text, op, ref, candidates, terms):
+    """Do not bind a weak guess or a contradictory ordinal to a yes/no question."""
+    if not ref:
+        return None
+    text = original_subject(text, op)
     labels = task_labels(text)
-    topic = re.sub(r"调查|查询|逻辑|任务", "", text).replace("语音转文字", "语音识别")
-    support = literal_support(topic, candidates, ref.label)
+    support = literal_support(topic_words(text), candidates, ref.label)
     if support in ("other", "multiple") or (labels and labels != {ref.label}):
         return None
     # Even an explicit ordinal must agree with the business mentioned by the user.
-    source = re.split("改查|改为|改成|换成|换为", text, maxsplit=1)[0] if op == "replace" else text
-    kinds = {k for k, words in terms.items() if any(w.lower() in source.lower() for w in words)}
+    kinds = {k for k, words in terms.items() if any(w.lower() in text.lower() for w in words)}
     if kinds and not any(c.ref == ref and kinds == {c.task_type} for c in candidates):
         return None
     if labels or support == "selected":
@@ -203,14 +231,16 @@ class Conversation:
     def __init__(self, scene, setup):
         self.scene = scene
         self.clock = Clock()
-        self.manager = PendingActionManager(scene.registry, loop=self.clock)
+        self.end_reason = ""
+        self.manager = PendingActionManager(scene.registry, loop=self.clock, on_end=self._ended)
         self.turn = scene.registry.version
         self.last_user = ""
+        self.last_candidates = ()
         if "proposal" in setup:
             self.last_user, op, label, *new = setup["proposal"]
             self.turn += 1
             self.manager.begin_turn(self.turn)
-            self.manager.prepare(
+            self._prepare(
                 self.turn,
                 op,
                 selected_ref=self.ref(label),
@@ -222,12 +252,23 @@ class Conversation:
                     token, self.turn, "correct", transcript=text, ref=self.ref(alternative)
                 )
 
+    def _ended(self, event):
+        self.end_reason = event.reason
+
+    def _prepare(self, turn, operation, *, selected_ref, replacement):
+        action = self.manager.prepare(
+            turn, operation, selected_ref=selected_ref, replacement=replacement
+        )
+        if action:
+            self.last_candidates = action.candidates
+
     def ref(self, label):
         return next(
             (e.ref for e in self.scene.registry.active_tasks() if e.ref.label == label), None
         )
 
     def open_turn(self, text, event):
+        self.end_reason = ""
         manager, registry = self.manager, self.scene.registry
         action = manager.pending
         if action:
@@ -265,7 +306,41 @@ class Conversation:
                 raise ValueError("Unknown playback event")
         self.turn += 2 if event == "skip" else 1
         self.last_user = text
-        return manager.begin_turn(self.turn)
+        token = manager.begin_turn(self.turn)
+        if token:
+            stopped = manager.speech_stopped(token, self.turn)
+            return manager.transcript_ready(stopped, self.turn, transcript=text)
+        return None
+
+    def propose(self, op, ref, change):
+        """Validate a new delegation independently of any previous confirmation."""
+        m, text = self.manager, self.last_user
+        if not fresh_instruction(text, op) or (m.last_end and affirmative(text, op)):
+            return
+        refs = m.proposal_refs
+        if not refs or (ref and ref not in refs):
+            return
+        # An inactive reference must not fall back to a menu of the remaining tasks.
+        subject = original_subject(text, op)
+        if task_labels(subject) - {candidate.label for candidate in refs}:
+            return
+        tasks = tuple(
+            TaskDescription.capture(entry)
+            for entry in self.scene.registry.active_tasks()
+            if entry.ref in refs
+        )
+        # Retired topics only veto a stale reference. Never offer them as candidates.
+        retired = tuple(item for item in self.last_candidates if item.ref not in refs)
+        if any(
+            literal_support(topic_words(subject), tasks + retired, item.ref.label)
+            in ("selected", "multiple")
+            for item in retired
+        ):
+            return
+        selected = supported_target(text, op, ref, tasks, self.scene.terms)
+        if not selected and len(refs) == 1:
+            return
+        self._prepare(self.turn, op, selected_ref=selected, replacement=change)
 
     def advance(self, token, decision, mixed=False):
         """Dry run the proposed route. The only side effect is on this conversation's state."""
@@ -276,11 +351,7 @@ class Conversation:
             return None
         if not token:
             if op in PROPOSALS:
-                tasks = tuple(
-                    TaskDescription.capture(e) for e in self.scene.registry.active_tasks()
-                )
-                selected = supported_target(text, op, ref, tasks, self.scene.terms)
-                m.prepare(self.turn, op, selected_ref=selected, replacement=change)
+                self.propose(op, ref, change)
             return None
         if op in ("text", "get_current_time"):
             op = "unrelated"
@@ -443,6 +514,10 @@ def evaluate(conv, token, mode, step, result, choices, terms, wanted_claim, want
         reference_matched=matched,
         claimed=claimed,
         wrong_claim=wrong_claim,
+        end_reason=conv.end_reason if mode == "confirmation" else "",
+        proposal_blocked=bool(
+            mode == "confirmation" and token is None and op in PROPOSALS and not pending
+        ),
         state=pending.state if pending else "",
         pending_ref=pending.selected_ref.label if pending and pending.selected_ref else "",
         **{k: v for k, v in result.items() if k not in ("calls", "text")},
@@ -497,6 +572,7 @@ def summaries(rows):
                 unexpected_matched=sum(r["reference_matched"] and not r["route_ok"] for r in valid),
                 claims=sum(bool(r["claimed"]) for r in valid),
                 wrong_claims=sum(r["wrong_claim"] for r in valid),
+                blocked_proposals=sum(r["proposal_blocked"] for r in valid),
                 mixed=sum(r["mixed"] for r in valid),
                 promise=sum(r["promise"] for r in valid),
                 **{
