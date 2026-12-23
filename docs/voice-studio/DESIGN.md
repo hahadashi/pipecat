@@ -675,7 +675,42 @@ flowchart TD
 
 例如 T1 调查深圳，T2 调查上海。用户要求取消深圳时，模型可能正确选中 T1，现行校验仍可能拒绝同类任务的主题指代。反过来，如果用户说“取消第二项，就是深圳那个”，模型按编号选 T2 可能通过校验，尽管编号和城市互相矛盾。两种情况都要对照[实测与反例](PROGRESS.md#4241-任务描述与语义基线)。
 
-**后续规划。** 多任务操作先记录待确认请求，再由用户选择或确认。真正执行前复核操作、目标版本和话轮。确认期间后台按原预算继续工作，候选任务的未交付结论暂存，拒绝或超时后重新检查交付条件。这些控制尚未启用。
+### 4.2.4.2 待确认操作状态机
+
+**仅独立验证，通话流程尚未接入。** [PendingActionManager](../../examples/voice/volcengine_pending_action.py) 在一通电话内最多保存一项取消或改查提议。它只读任务注册表，接收调用方已经分类的答复。现有 `delegate`、后台执行和播报路径保持不变。
+
+```mermaid
+flowchart TD
+    A("提议取消或改查") --> B("固定操作、候选版本与发起轮次")
+    B -->|目标未定| S("询问要操作哪一项")
+    B -->|已有建议| Y("询问是否操作指定任务")
+    S --> W("问题播完，等待下一轮答复")
+    Y --> W
+    W -->|明确选择或确认已指定目标| C("已确认，等待领取")
+    W -->|纠正目标| Y
+    W -->|未选目标只说对| S
+    W -->|拒绝或转题| X("清除提议，保留原任务")
+    C -->|同轮、未超时、版本仍有效| D("交给调用方一次")
+    C -->|复核失败| X
+
+    classDef question fill:#eff6ff,stroke:#93c5fd,color:#1e40af
+    classDef accepted fill:#ecfdf5,stroke:#6ee7b7,color:#065f46
+    classDef dropped fill:#fff7ed,stroke:#fdba74,color:#9a3412
+    class S,Y,W question
+    class C,D accepted
+    class X dropped
+```
+
+例如 T1 查深圳，T2 查上海。提议取消 T2 后，若用户回答“不是，是深圳那个”，程序保留取消操作，改为询问是否取消 T1。上次提问的回调和迟到的“对”不能确认新版。若原问题已经明确问“要取消深圳还是上海的调查”，下一轮明确选择“深圳”即可，无需再问一次。
+
+| 时机 | 独立模块的规则 |
+| --- | --- |
+| 开口与提议 | `begin_turn` 记录当时可操作的 `task_id + version`。`prepare` 重查并保存只读主题、操作和改查参数。晚加入的任务不进候选，旧任务退出也不会把请求转给剩下的一项。 |
+| 提问与答复 | 每次提问默认给 12 秒等待播放完成。`question_finished(played=True)` 后重新计 12 秒，只有紧接的下一轮可以作答。未播完就插话、播放失败或跳轮会作废。空转写不确认也不续期。 |
+| 纠正与拒绝 | `respond` 接收答复类别、最终转写和必要的候选引用。纠正、含糊答复会更新提问版本，重新等待播完。拒绝或转题清除提议。调用方须核实答复语义，模块只校验事件和引用。 |
+| 领取与清理 | `consume` 在同一事件循环内同步复核当前快照、确认轮次、期限和目标，只允许成功领取一次。任务执行结束但未发汇报首帧仍可确认。目标退出、替换、无结论失败或首帧已发时失效。超时自动清除，挂断时调用 `close`。 |
+
+**后续接入。** `holds(ref)` 只指出建议暂存哪些结论。尚未选定时覆盖原候选，已选定时仅覆盖目标。后续接入交付调度时，后台继续按原预算执行，解除暂存后重新检查交付条件。领取后仍须由业务层验证改查参数、执行操作并核对真实回执。详见[离线回归](PROGRESS.md#4242-待确认操作回归)。
 
 ## Harness 通用化方向
 
@@ -735,6 +770,7 @@ flowchart TD
 | [volcengine_intent_arbitration.py](../../examples/voice/volcengine_intent_arbitration.py) | 独立请求、结构化分类、结果校验、超时和过期丢弃。 |
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigation_routing.py](../../examples/voice/volcengine_investigation_routing.py) | 前台双任务提示词、容量校验和任务引用与原话的核对。 |
+| [volcengine_pending_action.py](../../examples/voice/volcengine_pending_action.py) | 独立管理取消与改查提议、用户确认和一次性领取，尚未接入通话。 |
 | [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则只供[对照脚本](../../scripts/volcengine-task-benchmark.py)使用。 |
 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 通话内任务引用、执行与交付记录、有效性校验和历史快照。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付与唯一汇报播放通道。 |
