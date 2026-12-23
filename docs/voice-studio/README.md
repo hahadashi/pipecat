@@ -405,6 +405,25 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 - `baseline` 和 `topics` 对照[现行规则与主题增强规则](DESIGN.md#4241-任务描述与语义基线)。只评价首轮动作及任务编号，未校验改查新内容是否完整。问句特征近似判断澄清，`no_call` 仅要求有文本且没有工具调用。`correct_but_blocked` 统计选对操作与编号但原话校验不通过的次数。`unexpected_matched` 统计错误委派提议中至少一条通过该检查的轮次。
 - `first_ms` 从发出请求计到第一个非空文本或工具增量，`tokens` 取供应商返回的输入 Token 数。P95 按最近秩计算。任一侧出错，`excluded_pairs` 记录该对，两侧均不纳入汇总。按 `--case` 成对重跑，避免只重试效果差的一侧。详见[实测](PROGRESS.md#4241-任务描述与语义基线)。
 
+## 多轮确认评测
+
+[4.2.4.3.1 评测器](../../scripts/volcengine_confirmation.py)复用上面的入口和任务主题。[用例](../../scripts/voice-studio/task-confirmation.json)只含合成对白。运行时无需启动 Voice Studio。
+
+```bash
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite confirmation
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite dialogue
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite confirmation --live --jobs 4
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite dialogue --live --jobs 2
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite confirmation --live --case 82
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite confirmation --live --group ordinary --repeat 5
+```
+
+- 默认离线注入标准答复，校验样本与状态迁移。`offline_verified` 只表示脚本能按预期走通。加 `--live` 会使用 `ARK_API_KEY` 调用方舟，可能计费。没有工具执行、真实录音或业务写入。
+- `confirmation` 为 130 个独立场景，每次全量比较调模型 390 次。现行规则 A、主题增强 B、待确认协议 C 逐组轮换顺序。`shared` 只比较三组都能表达的 75 条。`dialogue` 单独评 C，10 组最多 24 轮。模型未建立下一问就终止该组，不用预期答案补齐历史。
+- `--jobs` 可取 1 至 4，仅并发不同场景。测延迟保持默认 1。普通问答重复 5 次共 150 个请求。`first_text_ms`、`first_tool_ms` 和 `last_argument_ms` 分别计到首个文本增量、首个工具增量和最后一个非空参数增量。无对应输出时留空。末次增量不保证参数合法。
+- 按 `trial`、`case` 和 `step` 查明细。`route_ok` 检查模型决策，`state_ok` 检查程序状态，`ok` 为综合结果。`claimed` 只表示模拟领取，`wrong_claim` 记录意外领取或与预期不符的领取。`mixed` 标记工具夹带文字，`promise` 为需人工复核的措辞线索。`passed_scenarios` 要求整组通过。
+- 请求异常或无完整结束标志时返回非零，汇总排除对应三组对照或整段对话。用 `--case` 重跑整组。模型决策错误仍计入分母，退出码不表示达标。详见[协议与边界](DESIGN.md#42431-前台多轮语义路由验证)和[实测结果](PROGRESS.md#42431-前台多轮语义路由验证)。
+
 ## 前台路由回归
 
 在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 28 个固定样本调用真实方舟模型（含 4 个网页调查样本），可能产生费用，不执行模型提出的工具调用。

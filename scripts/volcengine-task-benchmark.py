@@ -82,10 +82,8 @@ def tool_turn(history, user, arguments, receipt):
     )
 
 
-def scene(app, question, group, tasks):
+def build_scene(app, group, tasks):
     from volcengine_investigation_registry import MAX_NO_AUDIO_ATTEMPTS, InvestigationRegistry
-    from volcengine_investigation_routing import TaskChoice
-    from volcengine_task_topics import TaskDescription
 
     registry = InvestigationRegistry()
     out = app["InvestigationAggregator"](LLMContext(), registry)
@@ -132,11 +130,6 @@ def scene(app, question, group, tasks):
             {"status": "cancelled", "investigation_ref": old, "version": refs[old].version},
         )
 
-    out.transcript_text = question
-    for target in manager.targets.values():
-        target.begin_turn(question)
-    descriptions = tuple(TaskDescription.capture(entry) for entry in registry.active_tasks())
-    choices = tuple(TaskChoice(item.ref, item.task_type) for item in descriptions)
     terms = {d.name: d.reference_terms for d in definitions}
     # Keep the comparison deterministic and independent of MCP startup or tool availability.
     tools = ToolsSchema(
@@ -166,22 +159,33 @@ def scene(app, question, group, tasks):
         for t in [*tools.standard_tools, manager.tool()]
     ]
     prompt = app["frontend_instructions"](tools, registered, max_concurrent=2)
-    instructions = prompt + app["current_date_hint"]() + manager.routing_state()
-    return (
-        instructions,
-        history if group.get("history", True) else [],
-        schemas,
-        descriptions,
-        choices,
-        terms,
+    return SimpleNamespace(
+        prompt=prompt + app["current_date_hint"](),
+        history=history if group.get("history", True) else [],
+        schemas=schemas,
+        terms=terms,
+        manager=manager,
+        out=out,
+        registry=registry,
     )
 
 
 def inputs(app, question, group, tasks):
     """Build a pair with identical state, history and tool definitions, without tool handlers."""
-    from volcengine_investigation_routing import DUAL_REFERENCE_RULES
+    return paired_inputs(build_scene(app, group, tasks), question)
 
-    prompt, history, schemas, descriptions, choices, terms = scene(app, question, group, tasks)
+
+def paired_inputs(scene, question):
+    """Read current admissions again for each turn, including intervening retirements."""
+    from volcengine_investigation_routing import DUAL_REFERENCE_RULES, TaskChoice
+    from volcengine_task_topics import TaskDescription
+
+    scene.out.transcript_text = question
+    for target in scene.manager.targets.values():
+        target.begin_turn(question)
+    descriptions = tuple(TaskDescription.capture(entry) for entry in scene.registry.active_tasks())
+    choices = tuple(TaskChoice(item.ref, item.task_type) for item in descriptions)
+    prompt = scene.prompt + scene.manager.routing_state()
     if prompt.count(DUAL_REFERENCE_RULES) != 1:
         raise ValueError("Expected one dual-task selection policy")
     topics = {d.ref.label: [d.topic, *d.targets] for d in descriptions}
@@ -194,13 +198,13 @@ def inputs(app, question, group, tasks):
         requests[mode] = {
             "messages": [
                 {"role": "system", "content": system},
-                *history,
+                *scene.history,
                 {"role": "user", "content": user},
             ],
-            "tools": schemas,
+            "tools": scene.schemas,
             "tool_choice": "auto",
         }
-    return requests, choices, terms
+    return requests, choices, scene.terms
 
 
 def proposal(name, raw):
@@ -252,9 +256,11 @@ def score(case, calls, text, choices, terms):
     )
 
 
-async def sample(client, model, request, case, choices, terms):
+async def stream_decision(client, model, request):
+    """Collect a single streamed decision in memory. Only timing fields may be logged directly."""
     start = perf_counter()
     calls, text, first, tokens, finish = {}, "", None, None, None
+    first_text = first_tool = last_argument = None
     try:
         stream = await client.chat.completions.create(
             model=model,
@@ -272,19 +278,42 @@ async def sample(client, model, request, case, choices, terms):
             choice = part.choices[0]
             finish = choice.finish_reason or finish
             delta = choice.delta
+            elapsed = round((perf_counter() - start) * 1000, 1)
             if first is None and (delta.content or delta.tool_calls):
-                first = round((perf_counter() - start) * 1000, 1)
+                first = elapsed
+            if first_text is None and delta.content:
+                first_text = elapsed
+            if first_tool is None and delta.tool_calls:
+                first_tool = elapsed
             text += delta.content or ""
             for call in delta.tool_calls or []:
                 item = calls.setdefault(call.index, ["", ""])
                 if call.function:
                     item[0] += call.function.name or ""
                     item[1] += call.function.arguments or ""
+                    if call.function.arguments:
+                        last_argument = elapsed
         if first is None or finish not in ("stop", "tool_calls"):
             return {"error": "incomplete_stream"}
     except Exception as exc:
         return {"error": type(exc).__name__, "status": getattr(exc, "status_code", None)}
-    return dict(first_ms=first, tokens=tokens, **score(case, calls, text, choices, terms))
+    return dict(
+        first_ms=first,
+        first_text_ms=first_text,
+        first_tool_ms=first_tool,
+        last_argument_ms=last_argument,
+        tokens=tokens,
+        calls=calls,
+        text=text,
+    )
+
+
+async def sample(client, model, request, case, choices, terms):
+    result = await stream_decision(client, model, request)
+    if "error" in result:
+        return result
+    decision = score(case, result.pop("calls"), result.pop("text"), choices, terms)
+    return {**result, **decision}
 
 
 def audit_references(batch):
@@ -347,6 +376,11 @@ def paired_summaries(rows):
 async def main(args):
     sys.path.insert(0, str(ROOT / "examples/voice"))
     app = runpy.run_path(str(ROOT / "examples/voice/volcengine-cascade.py"))
+    if args.suite != "routing":
+        sys.path.insert(0, str(ROOT / "scripts"))
+        from volcengine_confirmation import run_suite
+
+        return await run_suite(args, app, build_scene, paired_inputs, stream_decision)
     batch = [
         (c, *inputs(app, c.utterance, g, t))
         for c, g, t in cases()
@@ -392,10 +426,20 @@ async def main(args):
 
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
-    parser.add_argument("--live", action="store_true", help="Send the synthetic pairs to Ark")
+    parser.add_argument(
+        "--suite", choices=("routing", "confirmation", "dialogue"), default="routing"
+    )
+    parser.add_argument(
+        "--jobs",
+        type=int,
+        choices=range(1, 5),
+        default=1,
+        help="Concurrent scenarios for confirmation or dialogue (use 1 for latency)",
+    )
+    parser.add_argument("--live", action="store_true", help="Send synthetic inputs to Ark")
     parser.add_argument("--repeat", type=int, default=1)
     selection = parser.add_mutually_exclusive_group()
-    selection.add_argument("--case", type=int, help="Run a single numbered pair")
+    selection.add_argument("--case", type=int, help="Run a single numbered scenario")
     selection.add_argument("--group", help="Limit the run to a group such as ordinary")
     options = parser.parse_args()
     if options.repeat < 1:

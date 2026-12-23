@@ -161,9 +161,36 @@ async def test_stream_ignores_empty_chunk_merges_fragments_and_uses_actual_usage
     client = ns(chat=ns(completions=ns(create=create)))
     result = await bench.sample(client, "model", requests["topics"], case, choices, terms)
     assert result["ok"] and result["tokens"] == 133 and result["first_ms"] >= 0
+    assert result["first_ms"] == result["first_tool_ms"] <= result["last_argument_ms"]
+    assert result["first_text_ms"] is None
+    assert "calls" not in result and "text" not in result
     create.assert_awaited_once()
     assert create.await_args.kwargs["stream"]
     assert "expected" not in str(create.await_args.kwargs)
+
+
+@pytest.mark.asyncio
+async def test_timing_separates_text_tool_arguments_and_finish(bench, monkeypatch):
+    ns = SimpleNamespace
+    ticks = iter([0, 0.1, 0.3, 0.4, 0.6])
+    monkeypatch.setitem(bench.stream_decision.__globals__, "perf_counter", lambda: next(ticks))
+
+    async def stream():
+        for content, name, args, reason in [
+            ("hello", None, None, None),
+            (None, "get_current_time", "", None),
+            (None, "", "{}", None),
+            (None, None, None, "tool_calls"),
+        ]:
+            tools = [] if name is None else [ns(index=0, function=ns(name=name, arguments=args))]
+            delta = ns(content=content, tool_calls=tools)
+            yield ns(usage=None, choices=[ns(finish_reason=reason, delta=delta)])
+
+    client = ns(chat=ns(completions=ns(create=AsyncMock(return_value=stream()))))
+    row = await bench.stream_decision(client, "model", {})
+    assert row["first_ms"] == row["first_text_ms"] == 100
+    assert row["first_tool_ms"] == 300
+    assert row["last_argument_ms"] == 400
 
 
 @pytest.mark.asyncio
