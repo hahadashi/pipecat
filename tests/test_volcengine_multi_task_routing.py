@@ -14,7 +14,10 @@ import pytest
 import pytest_asyncio
 
 from examples.voice.volcengine_investigation_harness import InvestigationConclusion
-from examples.voice.volcengine_investigation_routing import investigation_capacity
+from examples.voice.volcengine_investigation_routing import (
+    investigation_capacity,
+    multi_task_changes,
+)
 from examples.voice.volcengine_investigations import (
     InvestigationResultFrame,
     InvestigationUserAggregator,
@@ -44,7 +47,7 @@ def test_invalid_capacity(raw):
 
 
 class Conversation(Session):
-    def __init__(self, capacity=2):
+    def __init__(self, capacity=2, *, multi_task_changes=True):
         async def run(*args, **kwargs):
             await asyncio.Event().wait()
 
@@ -52,7 +55,7 @@ class Conversation(Session):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-        super().__init__(run, max_concurrent=capacity)
+        super().__init__(run, max_concurrent=capacity, multi_task_changes=multi_task_changes)
         self.front.cancel_task.side_effect = cancel
         self.user = InvestigationUserAggregator(
             self.out._context, LLMUserAggregatorParams(), self.out
@@ -94,6 +97,79 @@ async def call(request):
         yield session
     finally:
         await session.manager.close()
+
+
+def test_multi_task_changes_setting_is_backwards_compatible():
+    key = "VOLCENGINE_MULTI_TASK_CHANGES"
+    assert multi_task_changes({})
+    assert multi_task_changes({key: ""})
+    assert multi_task_changes({key: "1"})
+    assert not multi_task_changes({key: " 0 "})
+    with pytest.raises(ValueError, match=key):
+        multi_task_changes({key: "2"})
+
+
+@pytest_asyncio.fixture
+async def limited():
+    session = Conversation(multi_task_changes=False)
+    try:
+        yield session
+    finally:
+        await session.manager.close()
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize("second", [GITHUB, WEB])
+@pytest.mark.parametrize("operation", ["cancel", "replace"])
+async def test_two_open_targets_deny_changes_even_with_explicit_label(limited, second, operation):
+    assert (await limited.start(WEB))["status"] == "delegated"
+    assert (await limited.start(second))["status"] == "delegated"
+    original = limited.registry.active_tasks()
+    assert (await limited.start(WEB))["status"] == "investigation_limit_reached"
+    text = "取消 T1" if operation == "cancel" else "把 T1 改查广州天气"
+    receipt = await limited.ask(
+        text, operation, investigation_ref="T1", task_type=WEB, request="广州天气"
+    )
+    assert receipt == {"status": "multi_task_change_disabled"}
+    assert limited.registry.active_tasks() == original
+    assert limited.registry.version == 2
+    limited.front.cancel_task.assert_not_awaited()
+
+
+@pytest.mark.asyncio
+async def test_change_limit_follows_onset_and_never_moves_to_survivor(limited):
+    await limited.start(WEB)
+    await limited.start(WEB)
+    first, second = limited.registry.active_tasks()
+    await limited.say("取消 T2")
+    with limited.manager.inference_scope():
+        first.delivery.delivered_attempt = 1
+        assert (await limited.invoke("cancel", investigation_ref="T2")) == {
+            "status": "multi_task_change_disabled"
+        }
+    # Both workers still occupy slots, but only T2 can be changed on the next turn.
+    assert first.occupies_slot and second.occupies_slot
+    assert (await limited.ask("取消 T1", "cancel", investigation_ref="T1"))[
+        "status"
+    ] == "stale_request"
+    receipt = await limited.ask("取消 T2", "cancel", investigation_ref="T2")
+    assert receipt["status"] == "cancelled" and receipt["investigation_ref"] == "T2"
+    assert limited.registry.active_tasks() == (first,)
+
+
+@pytest.mark.asyncio
+async def test_sole_task_can_be_replaced_but_a_late_turn_cannot_switch_version(limited):
+    await limited.start(WEB)
+    receipt = await limited.ask(
+        "把第一项改查广州天气", "replace", investigation_ref="T1", task_type=WEB, request="广州天气"
+    )
+    assert receipt["status"] == "delegated" and receipt["replaced_ref"] == "T1"
+    (second,) = limited.registry.active_tasks()
+    await limited.say("取消 T2")
+    with limited.manager.inference_scope():
+        second.delivery.delivered_attempt = 1
+        assert (await limited.invoke("cancel", investigation_ref="T2"))["status"] == "stale_request"
+    assert limited.registry.is_active(second.ref)
 
 
 @pytest.mark.asyncio
@@ -615,7 +691,16 @@ async def test_inference_may_not_mutate_after_next_speech_or_a_receipt(call):
 
 
 @pytest.mark.asyncio
+async def test_limited_mode_keeps_paused_report_retry(limited):
+    await _check_paused_report(limited)
+
+
+@pytest.mark.asyncio
 async def test_retry_is_scoped_to_a_paused_report(call):
+    await _check_paused_report(call)
+
+
+async def _check_paused_report(call):
     await call.start(WEB)
     await call.start(WEB)
     a, b = call.registry.active_tasks()

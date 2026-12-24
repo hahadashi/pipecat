@@ -9,6 +9,7 @@
 import re
 import unicodedata
 from collections.abc import Mapping
+from copy import deepcopy
 from dataclasses import dataclass
 from typing import TYPE_CHECKING, Literal
 
@@ -34,6 +35,15 @@ def task_confirmation_mode(env: Mapping[str, str], *, capacity: int) -> Literal[
     return "single" if mode == "single" and capacity == 2 else "off"
 
 
+def multi_task_changes(env: Mapping[str, str]) -> bool:
+    """Allow targeting one of several investigations unless the call opts out."""
+    key = "VOLCENGINE_MULTI_TASK_CHANGES"
+    raw = env.get(key, "").strip() or "1"
+    if raw not in ("0", "1"):
+        raise ValueError(f"{key} 仅支持 0 或 1")
+    return raw == "1"
+
+
 DUAL_REFERENCE_RULES = (
     "多项时只操作用户明确点名的编号或唯一业务。若两项同为代码调查或同为网页调查，"
     "仅说业务名无法定位，先问用户要操作哪个编号，禁止猜选。"
@@ -41,13 +51,15 @@ DUAL_REFERENCE_RULES = (
     "简短列出编号和主题，让用户明确说出操作和编号。不可自行选择最新任务。"
 )
 
-DUAL_TASK_INSTRUCTIONS = (
+_DUAL_START = (
     "本通电话最多同时受理两项调查，可以同类。每次推理以当前任务表的可用名额、编号和状态为准。"
     "用户分轮提出独立调查（如保留原调查、另外再查）且有空位时，立即调用 delegate 的 start，"
     "省略 investigation_ref，不要询问是否替换，不要等待前一项汇报。"
     "第二项调查也直接委派，定位最新提交、搜集资料均交给新调查完成，不先在前台查询。"
     "每轮最多发起一个委派操作。"
     "同一句提出两项独立调查时先问先查哪项。普通插问不影响调查。"
+)
+_DUAL_CHANGE = (
     "start 和 replace 的 task_type 指新调查类型，request 写清目标和篇幅要求。"
     "操作已有调查必须传 investigation_ref，使用当前任务表中的 T 编号，不能用提交序号或 SHA 代替。"
     "整通电话按受理顺序固定编号，第一项或第一个调查永远指 T1，第二项指 T2，依此类推。"
@@ -58,12 +70,54 @@ DUAL_TASK_INSTRUCTIONS = (
     "仅当目标仍在当前任务表且明确要求取消时，调用 delegate，只有收到 cancelled 回执才能说已取消。"
     "只有一项且未点名时，听到算了不用汇报了，应对该项调用 delegate 的 cancel。"
     f"{DUAL_REFERENCE_RULES}"
+)
+_DUAL_RECEIPTS = (
     "满额时说明未启动也未排队，不能擅自替换。先调用再确认，只按实际回执回答。"
     "仅 delegated 表示已受理，简短确认一次并说出编号和主题。"
     "investigation_limit_reached 表示满额，investigation_target_required 表示未执行，需询问具体编号，"
     "stale_request 或 no_investigation 表示原目标已失效。失败时不要重试或改动其他任务。"
     "delivery_retry_scheduled 后由程序重播。转述后台结论时仅汇报本次指定的结果，不重复其他任务。"
 )
+DUAL_TASK_INSTRUCTIONS = _DUAL_START + _DUAL_CHANGE + _DUAL_RECEIPTS
+
+
+def restrict_changes(params: dict, reason: str) -> None:
+    """Limit this inference only. Keep the shared tool schema intact for later turns."""
+    tools = params.get("tools") or []
+    for index, tool in enumerate(tools):
+        if tool.get("function", {}).get("name") != "delegate":
+            continue
+        delegate = deepcopy(tool)
+        operation = delegate["function"]["parameters"]["properties"]["operation"]
+        operation["enum"] = ["start", "retry_delivery"]
+        operation["description"] = "仅新建独立调查或重播已暂停的汇报。"
+        params["tools"] = [*tools[:index], delegate, *tools[index + 1 :]]
+        break
+    messages = params.get("messages")
+    if not messages or messages[0].get("role") not in ("system", "developer"):
+        return
+    first = messages[0]
+    content = first.get("content")
+    if not isinstance(content, str):
+        return
+    explanation = (
+        "有多项调查时暂不支持取消或改查。"
+        if reason == "multi_task_change_disabled"
+        else "本轮没有可变更的原调查。"
+    )
+    rules = (
+        explanation + "用户要求变更时说明限制，不能改用新建或承诺成功。可以按任务表回答进度。"
+        "multi_task_change_disabled 表示多项调查期间未执行变更。"
+        "仅重播已暂停的汇报时传入原调查编号。"
+    )
+    params["messages"] = [
+        {
+            **first,
+            "content": content.replace(DUAL_TASK_INSTRUCTIONS, _DUAL_START + _DUAL_RECEIPTS)
+            + rules,
+        },
+        *messages[1:],
+    ]
 
 
 @dataclass(frozen=True, slots=True)

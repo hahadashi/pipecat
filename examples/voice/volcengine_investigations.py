@@ -178,6 +178,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self.transcript_turn: int | None = None
         self.transcript_text = ""
         self.input_choices: tuple[TaskChoice, ...] = ()
+        self.input_change_refs: tuple[InvestigationRef, ...] = ()
         self._input_open = False
         self._waiting_for_reply = False
         self._reply_id = 0
@@ -233,6 +234,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self.input_choices = tuple(
             TaskChoice(entry.ref, entry.task_type) for entry in self.registry.active_tasks()
         )
+        self.input_change_refs = self.registry.changeable_refs()
         # An in-transit report is still held on its entry. Recheck its route
         # after this turn, even if the old queue has not drained yet.
         self._reservation = None
@@ -1197,6 +1199,7 @@ class InvestigationManager:
         *,
         max_concurrent: int = 1,
         confirmation_mode: str = "off",
+        multi_task_changes: bool = True,
     ):
         """Supervise independent investigations within one voice session.
 
@@ -1206,12 +1209,14 @@ class InvestigationManager:
             harnesses: Registered task types, with a fresh worker per invocation.
             max_concurrent: Number of open investigations allowed on this call.
             confirmation_mode: Enable single-question routing in dual mode.
+            multi_task_changes: Allow changing one of several undelivered investigations.
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
         if confirmation_mode not in ("off", "single"):
             raise ValueError("Unknown task confirmation mode")
         self._max_concurrent = max_concurrent
+        self.limit_changes = self.dual_mode and not multi_task_changes
         self._reference_terms = {}
         self._last_action_turn: int | None = None
         self._frontend = frontend
@@ -1260,8 +1265,22 @@ class InvestigationManager:
             self._publish_receipt = publish
             self.confirmation.on_decision = self._handle_confirmation
 
+    def change_blocker(self, ref: InvestigationRef | None = None) -> str | None:
+        """Require the same sole eligible task at speech onset and at the mutation."""
+        if not self.limit_changes:
+            return None
+        opened = self._aggregator.input_change_refs
+        current = self.registry.changeable_refs()
+        if len(opened) > 1 or len(current) > 1:
+            return "multi_task_change_disabled"
+        if not opened or opened != current or (ref is not None and opened != (ref,)):
+            return "stale_request"
+        return None
+
     def _verify_proposal(self, action: PendingTaskAction) -> bool:
         self._verified_selection = None
+        if self.change_blocker(action.selected_ref):
+            return False
         change = action.replacement
         if not change:
             return action.operation == "cancel"
@@ -1309,6 +1328,8 @@ class InvestigationManager:
             or entry.delivery.delivered
         ):
             return {"status": "stale_request"}
+        if blocker := self.change_blocker(ref):
+            return {"status": blocker}
         if claim.operation == "cancel":
             return self._cancel(entry)
         change = claim.replacement
@@ -1374,6 +1395,7 @@ class InvestigationManager:
                 "reject": "rejected",
                 "unclear": "unclear",
                 "target_required": "target_required",
+                "multi_task_change_disabled": "multi_task_change_disabled",
                 "stale_target": "stale_request",
                 "stale_request": "stale_request",
             }.get(reason, "unclear" if turn.token else "not_executed")
@@ -1531,6 +1553,10 @@ class InvestigationManager:
             self._last_action_turn = self._aggregator.current_turn
         if operation in ("cancel", "replace", "retry_delivery"):
             choices = self._aggregator.input_choices
+            if operation in ("cancel", "replace") and (blocker := self.change_blocker()):
+                logger.info("investigation event=change_blocked reason={}", blocker)
+                await params.result_callback({"status": blocker})
+                return
             selected = next((item for item in choices if item.ref.label == label), None)
             if not self.registry.active_tasks():
                 await params.result_callback({"status": "no_investigation"})
@@ -1730,6 +1756,9 @@ class InvestigationManager:
             return
         if operation == "start" and target_ref is not None:
             await params.result_callback({"status": "invalid_operation_or_request"})
+            return
+        if operation in ("cancel", "replace") and (blocker := self.change_blocker(target_ref)):
+            await params.result_callback({"status": blocker})
             return
         request = params.arguments.get("request")
         request = request.strip() if isinstance(request, str) else ""

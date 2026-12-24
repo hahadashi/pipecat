@@ -50,6 +50,8 @@ from volcengine_investigation_registry import InvestigationRegistry
 from volcengine_investigation_routing import (
     DUAL_TASK_INSTRUCTIONS,
     investigation_capacity,
+    multi_task_changes,
+    restrict_changes,
     task_confirmation_mode,
 )
 from volcengine_investigations import (
@@ -332,9 +334,14 @@ class RoutingLLM(GuardedLLM):
                     },
                     *messages[1:],
                 ]
+        blocker = None
+        if not self._report_playback and getattr(self.investigation, "limit_changes", False):
+            blocker = self.investigation.change_blocker()
+            if blocker:
+                restrict_changes(params, blocker)
         confirmation = getattr(self.investigation, "confirmation", None)
         if confirmation and self.investigation.inference_current():
-            self._confirmation_request.set(confirmation.configure(params))
+            self._confirmation_request.set(confirmation.configure(params, change_blocker=blocker))
         return params
 
 
@@ -392,6 +399,7 @@ async def run_bot(
     tasks: dict[str, RegisteredTask],
 ):
     max_concurrent = investigation_capacity(os.environ) if tasks else 1
+    allow_changes = multi_task_changes(os.environ) if tasks else True
     confirmation_mode = (
         task_confirmation_mode(os.environ, capacity=max_concurrent) if tasks else "off"
     )
@@ -486,6 +494,7 @@ async def run_bot(
             harnesses,
             max_concurrent=max_concurrent,
             confirmation_mode=confirmation_mode,
+            multi_task_changes=allow_changes,
         )
         llm.investigation = investigation
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
@@ -929,7 +938,10 @@ async def load_tools(*, definitions=None):
             capacity = investigation_capacity(os.environ)
             mode = task_confirmation_mode(os.environ, capacity=capacity)
             logger.info(
-                "Voice studio investigation_capacity={} confirmation_mode={}", capacity, mode
+                "Voice studio investigation_capacity={} confirmation_mode={} multi_task_changes={}",
+                capacity,
+                mode,
+                int(multi_task_changes(os.environ)),
             )
         tools = ToolsSchema(standard_tools=[managed_mcp_tool(t) for t in tools.standard_tools])
         yield tools, tasks

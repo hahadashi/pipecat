@@ -24,7 +24,7 @@
 | 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
 | 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 32 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 33 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
 
 若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
 
@@ -44,6 +44,7 @@
 | `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，同时限制 MCP 和 HTTP API 单次搜索。超时后向模型返回失败提示。 |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
 | `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT` | 每通电话默认 `1`，设置 `2` 并重启后启用[双任务委派](DESIGN.md#423-前台委派与任务引用)。空值按 `1` 处理，开启后台时其他值会阻止启动。 |
+| `VOLCENGINE_MULTI_TASK_CHANGES` | 双任务下设为 `0`，仅允许取消或改查从开口到操作时均为唯一目标的同一项调查。设为 `1` 允许从多项中指定目标。缺省或空值沿用 `1`。不改变并发名额、查询进度、重播和单任务配置。 |
 | `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。容量为 2 时可显式选择 [`single` 单次确认](#42432-c-确认后执行与回执)，确认后会真实取消或改查。容量为 1 时仍关闭。仅支持 `off` 和 `single`。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
@@ -59,6 +60,7 @@ macOS 和 Windows 共用同一份模板。已有 `.env` 的电脑升级时，对
 ```dotenv
 VOLCENGINE_BACKEND_AGENT=1
 VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=1
+VOLCENGINE_MULTI_TASK_CHANGES=1
 VOLCENGINE_TASK_CONFIRMATION_MODE=off
 VOLCENGINE_WEB_SEARCH_PROVIDER=api
 VOLCENGINE_WEB_EVIDENCE_MODE=enhance
@@ -127,6 +129,14 @@ mkdir -p log
 ## 指标与排查
 
 [任务注册表](DESIGN.md#会话内轻量历史归档)在通话内保留最多 10 条已退出调查的只读快照。默认单任务下用 `manager.registry.current` 查询当前调查，用 `manager.registry.history` 查看历史。当前记录的 `delivery` 保存待播稿和重试状态。历史只复制退出当时的交付尝试号、播放状态和无音频次数等值。用户插话和调查执行结束都不会单独触发归档。历史不自动加入前台模型上下文，挂断后排查仍需查看本地日志。
+
+要保留两项并行、暂时关闭多项中的取消和改查，在第 6 组设置以下三项并重启。日志应显示 `investigation_capacity=2 confirmation_mode=off multi_task_changes=0`。这组配置允许直接变更唯一可操作的调查。若希望这一步也询问一次，把末项改成 `single`。恢复多项中的指定操作只需把第二项改为 `1` 并重启。详见[操作范围](DESIGN.md#多任务变更开关)。
+
+```dotenv
+VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2
+VOLCENGINE_MULTI_TASK_CHANGES=0
+VOLCENGINE_TASK_CONFIRMATION_MODE=off
+```
 
 [双任务受理](DESIGN.md#421-多任务受理与生命周期)需要显式配置 `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2`。服务启动日志 `Voice studio investigation_capacity=2` 表示已启用。按[双任务对白](../../Voice%20Studio%20二次开发体验指南.md#体验双任务)分轮委派。工作台回执 `T2` 对应本通电话 `version=2`，`T2 → T3` 表示成功改查。排查时用 `manager.registry.active_tasks()` 枚举记录，按 `entry.occupies_slot` 统计名额，用 `manager.registry.get(ref)` 查询指定调查。满额时模型可能直接说明未启动，只有实际尝试新建才有 `event=start_blocked`。发现 `event=target_required` 时，核对原话、候选任务和工具编号。
 
@@ -595,11 +605,12 @@ B、C、D 仅在同一轮实验、同一场景、同一步且输入一致时复�
 
 ### 4.2.4.3.2-C 确认后执行与回执
 
-**实验模式会实际更改本次通话的后台调查。** 在 `.env` 第 6 组设置以下三项，配置至少一类可用的调查工具后重启。保留双任务并关闭确认时，将 `VOLCENGINE_TASK_CONFIRMATION_MODE` 改回 `off` 并重启。
+**实验模式会实际更改本次通话的后台调查。** 在 `.env` 第 6 组设置以下四项，配置至少一类可用的调查工具后重启。保留双任务并关闭确认时，将 `VOLCENGINE_TASK_CONFIRMATION_MODE` 改回 `off` 并重启。
 
 ```dotenv
 VOLCENGINE_BACKEND_AGENT=1
 VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2
+VOLCENGINE_MULTI_TASK_CHANGES=1
 VOLCENGINE_TASK_CONFIRMATION_MODE=single
 ```
 

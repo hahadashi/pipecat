@@ -170,6 +170,7 @@ function receive({type, data}) {
         : outcome === "investigation_in_progress" ? "已有调查"
         : outcome === "investigation_delivery_pending" ? "上一项待汇报，本次未启动"
         : outcome === "investigation_limit_reached" ? "调查名额已满，未排队"
+        : outcome === "multi_task_change_disabled" ? "多项调查期间暂不支持取消或改查"
         : outcome === "investigation_target_required" ? "请明确指定调查"
         : outcome === "no_investigation" ? "没有对应调查"
         : outcome === "stale_request" ? "请求已失效"

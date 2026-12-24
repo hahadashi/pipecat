@@ -178,6 +178,14 @@ class InvestigationRegistry:
     def active_tasks(self) -> tuple[Investigation, ...]:
         return tuple(self._tasks.values())
 
+    def changeable_refs(self) -> tuple[InvestigationRef, ...]:
+        """Keep undelivered investigations, including completed reports waiting for speech."""
+        return tuple(
+            entry.ref
+            for entry in self.active_tasks()
+            if not entry.failed_without_report and not entry.delivery.delivered
+        )
+
     @property
     def history(self) -> tuple[InvestigationSnapshot, ...]:
         """Return retired snapshots in retirement order, oldest first."""

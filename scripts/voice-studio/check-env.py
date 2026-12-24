@@ -266,10 +266,15 @@ def main():
     check_dependencies()
     env = read_environment()
     if env.get("VOLCENGINE_BACKEND_AGENT") == "1":
-        from volcengine_investigation_routing import investigation_capacity, task_confirmation_mode
+        from volcengine_investigation_routing import (
+            investigation_capacity,
+            multi_task_changes,
+            task_confirmation_mode,
+        )
 
         try:
             capacity = investigation_capacity(env)
+            multi_task_changes(env)
             task_confirmation_mode(env, capacity=capacity)
         except ValueError as exc:
             sys.exit(str(exc))

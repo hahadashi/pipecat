@@ -89,6 +89,7 @@ class ConfirmationRequest:
 
     turn: ConfirmationTurn
     schemas: dict = field(repr=False)
+    change_blocker: str | None = None
 
 
 @dataclass(frozen=True, slots=True)
@@ -194,7 +195,9 @@ class SingleConfirmation:
             is not None
         )
 
-    def configure(self, params: dict) -> ConfirmationRequest | None:
+    def configure(
+        self, params: dict, *, change_blocker: str | None = None
+    ) -> ConfirmationRequest | None:
         """Adapt only the current user inference. Never rewrite the shared chat history."""
         turn = self._current
         messages = params.get("messages", [])
@@ -240,7 +243,9 @@ class SingleConfirmation:
                 fields.pop("investigation_ref")
             if not turn.candidates:
                 fields["operation"]["enum"] = ["start", "retry_delivery"] if topics else ["start"]
-            rules = policy.ROUTING + policy.PROPOSE
+            if change_blocker:
+                function["description"] = "仅新建独立调查或重播已暂停的汇报。"
+            rules = policy.ROUTING + ("" if change_blocker else policy.PROPOSE)
             if turn.previous_end:
                 rules += (
                     f"上次提议因{policy.ENDED[turn.previous_end]}结束，旧答复不能重新提出操作。"
@@ -262,6 +267,7 @@ class SingleConfirmation:
                 for t in tools
                 if "function" in t
             },
+            change_blocker,
         )
 
     def _propose(self, turn, args):
@@ -304,6 +310,8 @@ class SingleConfirmation:
 
     def _decide(self, request, calls, has_text, reply_text):
         turn = request.turn
+        if request.change_blocker and not turn.token and self._expects_action(turn):
+            return ConfirmationDecision(request.change_blocker)
         if len(calls) > 1 or (calls and has_text):
             return ConfirmationDecision("mixed" if has_text else "multiple")
         if not calls and not has_text:

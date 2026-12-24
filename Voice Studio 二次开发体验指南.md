@@ -24,7 +24,7 @@
 .\scripts\voice-studio\setup-windows.ps1
 ```
 
-安装脚本会创建独立的 Python 环境 `.venv`。如果根目录还没有 `.env`，脚本会从 [env.example](env.example) 复制 Voice Studio 的 10 组共 32 项配置，密钥和令牌留空。已有 `.env` 不会被覆盖，升级时可对照[换机配置说明](docs/voice-studio/README.md#新电脑的调查配置)补齐缺项。
+安装脚本会创建独立的 Python 环境 `.venv`。如果根目录还没有 `.env`，脚本会从 [env.example](env.example) 复制 Voice Studio 的 10 组共 33 项配置，密钥和令牌留空。已有 `.env` 不会被覆盖，升级时可对照[换机配置说明](docs/voice-studio/README.md#新电脑的调查配置)补齐缺项。
 
 ## 2. 配置语音和模型
 
@@ -128,6 +128,10 @@ VOLCENGINE_BACKEND_AGENT=1
 
 ### 体验双任务
 
+**只体验并行调查时**，设置 `VOLCENGINE_MULTI_TASK_CHANGES=0`，按步骤 ①、② 分轮新建两项调查。趁两份汇报都没开始时说“取消第二项”，本轮应保留两项。等一份汇报结束，若另一份还在查，再点名取消那一项。编号按本次通话的受理顺序保留。
+
+**要体验步骤 ③ 至 ⑤ 的多任务操作**，设 `VOLCENGINE_MULTI_TASK_CHANGES=1`（默认）和 `VOLCENGINE_TASK_CONFIRMATION_MODE=off`。下文另有开启单次确认的体验方式。
+
 在 `.env` 第 6 组设置 `VOLCENGINE_BACKEND_AGENT=1` 和 `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2`，保存并重启。只配置了 Brave 的电脑也能用下面两项网页调查体验。要恢复单任务，把名额改回 `1` 并重启。
 
 | 步骤 | 可以这样说 | 注意观察 |
@@ -144,7 +148,7 @@ VOLCENGINE_BACKEND_AGENT=1
 
 ### 确认后取消或改查（可选）
 
-在上面的双任务配置下，另设 `VOLCENGINE_TASK_CONFIRMATION_MODE=single`，保存并重启。默认 `off`。**开启后，答复确认会实际取消或替换调查。** 每组重新拨号。第一组只发起第 ① 项，其他组按上面第 ①、② 步发起两项。在要操作的调查开始汇报前测试，编号以当前页面为准。
+在上面的双任务配置下，保留 `VOLCENGINE_MULTI_TASK_CHANGES=1`，另设 `VOLCENGINE_TASK_CONFIRMATION_MODE=single`，保存并重启。默认 `off`。**开启后，答复确认会实际取消或替换调查。** 每组重新拨号。第一组只发起第 ① 项，其他组按上面第 ①、② 步发起两项。在要操作的调查开始汇报前测试，编号以当前页面为准。
 
 | 场景 | 对白与时机 | 注意观察 |
 | --- | --- | --- |

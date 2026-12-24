@@ -53,6 +53,8 @@ class ConfirmationFeedback:
             text = "这次操作已失效，没有更改调查。"
         elif status == "target_required":
             text = "我没能确定调查目标，这次没有更改。"
+        elif status == "multi_task_change_disabled":
+            text = "多项调查并行时暂不支持取消或改查，这次没有变更。"
         elif status == "execution_failed":
             text = "这次操作没能完成，原调查没有变更。"
         elif status == "unknown":

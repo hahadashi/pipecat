@@ -184,6 +184,23 @@ def offline_bot(app, monkeypatch):
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize(
+    "capacity,setting,limited", [("1", "0", False), ("2", "0", True), ("2", "1", False)]
+)
+async def test_change_limit_is_separate_from_capacity_and_confirmation(
+    offline_bot, monkeypatch, capacity, setting, limited
+):
+    setup, _, call = offline_bot
+    monkeypatch.setenv("VOLCENGINE_INVESTIGATION_MAX_CONCURRENT", capacity)
+    monkeypatch.setenv("VOLCENGINE_MULTI_TASK_CHANGES", setting)
+    monkeypatch.setenv("VOLCENGINE_TASK_CONFIRMATION_MODE", "single")
+    await call(AsyncMock())
+    manager = setup["RoutingLLM"].return_value.investigation
+    assert manager.limit_changes is limited
+    assert (manager.confirmation is not None) == (capacity == "2")
+
+
+@pytest.mark.asyncio
 async def test_dual_call_attaches_requested_confirmation(offline_bot, monkeypatch):
     setup, _, call = offline_bot
     monkeypatch.setenv("VOLCENGINE_INVESTIGATION_MAX_CONCURRENT", "2")

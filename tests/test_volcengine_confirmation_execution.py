@@ -26,6 +26,7 @@ from tests.test_volcengine_task_confirmation import (
     YES,
     Call,
     chunk,
+    schemas,
 )
 from tests.volcengine_frames import end_reply, output_frame
 
@@ -37,7 +38,13 @@ GITHUB = "github_research"
 async def live(app, request):
     """Only network I/O, external tools and the parent worker are stubbed."""
     speech = AsyncMock()
-    call = Call(app, getattr(request, "param", "two_web"), queue_speech=speech)
+    scenario = getattr(request, "param", "two_web")
+    call = Call(
+        app,
+        scenario.removeprefix("limited_"),
+        queue_speech=speech,
+        multi_task_changes=not scenario.startswith("limited_"),
+    )
     call.speech = speech
     call.clock = call.actions._loop = Clock()
     call.tts = app["InvestigationTTS"](call.out, api_key="offline", speaker="offline")
@@ -114,7 +121,7 @@ def model_text(call):
 
 
 @pytest.mark.parametrize("interrupt", [False, True])
-@pytest.mark.parametrize("live", ["one_web", "two_web", "mixed"], indirect=True)
+@pytest.mark.parametrize("live", ["one_web", "two_web", "mixed", "limited_one_web"], indirect=True)
 async def test_cancel_only_the_confirmed_worker_and_speak_its_receipt(live, interrupt):
     old = live.registry.get(live.first)
     old.task = asyncio.create_task(asyncio.Event().wait())
@@ -140,6 +147,50 @@ async def test_cancel_only_the_confirmed_worker_and_speak_its_receipt(live, inte
     await play(live, feedback)
     assert live.ctx.get_messages()[-1]["content"] == feedback.text
     assert live.publish.await_count == 1
+
+
+@pytest.mark.parametrize("live", ["limited_two_web", "limited_mixed"], indirect=True)
+@pytest.mark.parametrize("output", [CANCEL, CHANGE, "已取消第一项。"])
+async def test_limited_turn_withholds_changes_and_does_not_freeze_reports(live, output):
+    original = live.registry.active_tasks()
+    text = "把第二项改查广州天气。" if output == CHANGE else "取消第一项调查。"
+    part = chunk(text=output) if isinstance(output, str) else chunk(("delegate", output))
+    decision, feedback = await respond(
+        live, text, part, finish="stop" if isinstance(output, str) else "tool_calls"
+    )
+    assert decision.receipt == {"status": "multi_task_change_disabled"}
+    assert "暂不支持取消或改查" in feedback.text
+    assert not model_text(live)
+    assert live.registry.active_tasks() == original
+    assert not live.actions.pending and not any(live.actions.holds(e.ref) for e in original)
+    assert not live.llm.run_function_calls.called
+    sent = live.requests[-1]
+    assert set(schemas(sent)) == {"delegate", "get_current_time"}
+    assert schemas(sent)["delegate"]["properties"]["operation"]["enum"] == [
+        "start",
+        "retry_delivery",
+    ]
+    assert "暂不支持取消或改查" in sent["messages"][0]["content"]
+    assert "仅本轮明确下令时提出变更" not in sent["messages"][0]["content"]
+    await play(live, feedback)
+    # A new turn can operate on the survivor. The original shared schema must be intact.
+    live.registry.invalidate(live.second, "completed")
+    proposed, question = await respond(live, "取消第一项调查。", chunk(("delegate", CANCEL)))
+    assert proposed.reason == "proposed" and question.text_type == "task-confirmation-question"
+    assert live.actions.pending.selected_ref == live.first
+    assert live.publish.await_count == 1
+    assert "cancel" in schemas(live.requests[-1])["delegate"]["properties"]["operation"]["enum"]
+
+
+@pytest.mark.parametrize("live", ["limited_one_web"], indirect=True)
+async def test_limit_rechecked_before_applying_confirmation(live):
+    await ask(live)
+    register(live.registry, "广州")
+    decision, feedback = await respond(live, "确认取消。", chunk((RESOLVE, YES)))
+    assert decision.receipt == {"status": "multi_task_change_disabled"}
+    assert "暂不支持" in feedback.text
+    assert not live.actions.pending and len(live.registry.active_tasks()) == 2
+    assert live.registry.is_active(live.first)
 
 
 @pytest.mark.parametrize("live", ["two_web", "mixed"], indirect=True)

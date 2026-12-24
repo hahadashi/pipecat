@@ -304,13 +304,7 @@ class PendingActionManager:
                     expires_at=now + self._speech_timeout,
                 )
             )
-        self._choices = (
-            ()
-            if action
-            else tuple(
-                entry.ref for entry in self._registry.active_tasks() if self._eligible(entry.ref)
-            )
-        )
+        self._choices = () if action else self._registry.changeable_refs()
         return action
 
     @property

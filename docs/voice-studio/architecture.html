@@ -706,7 +706,7 @@
       <tbody>
         <tr id="manager">
           <th scope="row"><strong>任务管理器</strong><small>调查管理</small></th>
-          <td>默认一项，可配置两项并行，满额不排队。整通电话按受理顺序编号，第一项始终指 T1。取消、改查和重播只操作核验通过的任务。</td>
+          <td>默认一项，可配置两项并行，满额不排队。整通电话按受理顺序编号，第一项始终指 T1。可限制为只有一项尚未开播的调查时才允许取消或改查。重播单独校验。</td>
           <td><a href="#agent">前台</a>发起的 delegate 操作，或<a href="#coordinator">协调器</a>提出的补派请求，以及当前任务状态。</td>
           <td>受理后创建任务 ID 和版本，把目标交给 <a href="#harness">Harness</a>。被拦截的请求不排队。重试暂停的汇报只交给<a href="#delivery">交付管理</a>。</td>
         </tr>

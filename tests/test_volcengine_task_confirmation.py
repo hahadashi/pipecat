@@ -72,7 +72,14 @@ def chunk(*calls, text=None, finish=None):
 
 class Call:
     def __init__(
-        self, app, scenario="two_web", *, queue_speech=None, using_track=True, pipeline=False
+        self,
+        app,
+        scenario="two_web",
+        *,
+        queue_speech=None,
+        using_track=True,
+        pipeline=False,
+        multi_task_changes=True,
     ):
         tasks = {WEB: app["RegisteredTask"](app["BRAVE_RESEARCH"], ())}
         if scenario == "mixed":
@@ -98,7 +105,12 @@ class Call:
         )
         mode = task_confirmation_mode({KEY: "single"}, capacity=2)
         self.manager = app["InvestigationManager"](
-            self.llm, self.out, tasks, max_concurrent=2, confirmation_mode=mode
+            self.llm,
+            self.out,
+            tasks,
+            max_concurrent=2,
+            confirmation_mode=mode,
+            multi_task_changes=multi_task_changes,
         )
         self.manager.delegate = AsyncMock()
         self.llm.investigation = self.manager
