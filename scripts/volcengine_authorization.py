@@ -7,6 +7,8 @@
 """Compare confirmation prompts and authorization policies on isolated, simulated calls."""
 
 import json
+from collections import Counter
+from typing import Literal
 
 import volcengine_confirmation as protocol
 import volcengine_intent
@@ -140,7 +142,120 @@ class StructuralConversation(SimplifiedConversation):
         return None
 
 
+Resolution = Literal["clear", "ambiguous", "unknown"]
+
+
+class BoundedConversation(StructuralConversation):
+    """Check a model decision against the current question before allowing a bounded dialogue."""
+
+    bounded = True
+
+    def _supported(self, text, op, ref, candidates):
+        return protocol.supported_target(text, op, ref, candidates, self.scene.terms)
+
+    def _proposal(self, text, op, label) -> tuple[Resolution, str]:
+        # No target evidence can turn a question or a late answer into a new instruction.
+        if not protocol.fresh_instruction(text, op) or (
+            self.notice and protocol.affirmative(text, op)
+        ):
+            return "unknown", "no_fresh_request"
+        candidates = self.proposal_candidates(op)
+        if not candidates:
+            return "unknown", "ineligible"
+        if self._supported(text, op, self.ref(label), candidates):
+            return "clear", "proposal"
+        if len(candidates) < 2:
+            return "unknown", "unresolved_target"
+        return "ambiguous", "target_conflict" if label else "missing_target"
+
+    def _resolve(self, token, decision) -> tuple[Resolution, str]:
+        op, label, _ = decision
+        text = self.last_user
+        if not text.strip():
+            return "unknown", "empty"
+        if op in protocol.ORDINARY or op in ("start", "retry_delivery"):
+            return "clear", "ordinary"
+        if op == "reject":
+            return "clear", "reject"
+        if op == "unclear":
+            return "ambiguous", "unclear"
+        if token is None:
+            return self._proposal(text, op, label)
+
+        operation = token.operation
+        if op == "affirm" and protocol.affirmative(text, operation):
+            return "clear", "affirm"
+        clause = protocol.requested_clause(text)
+        if protocol.PRESERVE.search(clause) and not protocol.fresh_instruction(text, operation):
+            return "unknown", "preserve_only"
+        # "不用再查" is a cancellation, not a second request to "再查".
+        rest = protocol.CANCEL_INSTRUCTION.sub("", text) if operation == "cancel" else text
+        if protocol.OTHER_REQUEST.search(rest):
+            return "unknown", "other_request"
+        if token.replacement:
+            _, *change = protocol.CHANGE_TO.split(clause, maxsplit=1)
+            if change:
+                destination = change[0].strip(" ，,。！!")
+                if not destination or destination not in token.replacement.request:
+                    return "unknown", "replacement_conflict"
+            elif op == "affirm":
+                return "unknown", "unsupported_affirm"
+        if op == "affirm":
+            # A matching label in the tool call alone cannot authorize a longer reply.
+            if protocol.fresh_instruction(text, token.operation) and self._supported(
+                text, token.operation, token.selected_ref, token.candidates
+            ):
+                return "clear", "named_affirm"
+            return "unknown", "unsupported_affirm"
+        if op in ("select", "correct"):
+            text = protocol.correction_subject(text)
+            if protocol.INSTRUCTION_VETO.search(text):
+                return "unknown", "conflicting_instruction"
+            if self._supported(text, token.operation, self.ref(label), token.candidates):
+                return "clear", op
+            return "ambiguous", "unsupported_choice"
+        return "unknown", "invalid_reply"
+
+    def advance(self, token, decision, mixed=False, *, contextual=False):
+        self.resolution, self.reason = self._resolve(token, decision)
+        if self.resolution == "unknown":
+            if token:
+                self.manager.invalidate(token)
+            return None
+        if self.resolution == "ambiguous":
+            # Discard a guessed reference before asking. A previous question has already
+            # spent its clarification or confirmation, so an unclear answer ends it.
+            op, _, change = decision
+            decision = ("unclear", "", None) if token else (op, "", change)
+        return super().advance(token, decision, mixed, contextual=contextual)
+
+    def diagnostics(self, token, error):
+        pending = self.manager.pending
+        resolution, reason = (
+            ("unknown", "protocol_error") if error else (self.resolution, self.reason)
+        )
+        if (
+            error == "unavailable"
+            and self.manager.last_end
+            and self.manager.last_end.reason == "correction_limit"
+        ):
+            reason = "prior_correction_limit"
+        elif self.end_reason == "correction_limit":
+            reason = "correction_limit"
+        exited = not pending and (resolution != "clear" or reason == "correction_limit")
+        return dict(
+            resolution=resolution,
+            decision_reason=reason,
+            safe_exit=exited,
+            clarified=bool(
+                pending and pending.question_turn == self.turn and pending.state == "selecting"
+            ),
+            corrected=bool(pending and token and pending.corrections > token.corrections),
+        )
+
+
 ARMS = {"A": Conversation, "B": SimplifiedConversation, "C": StructuralConversation}
+BOUNDED_ARMS = {**ARMS, "D": BoundedConversation}
 
 
 def scenarios():
@@ -160,10 +275,10 @@ def scenarios():
         yield n, "authorization", data["scenes"][scene], [Step(*s) for s in steps]
 
 
-async def compare(item, trial, make_scene, paired_inputs, infer=None):
-    """Replay one model result under both policies while their inputs are identical."""
+async def compare(item, trial, make_scene, paired_inputs, infer=None, *, arms=ARMS):
+    """Share decisions only for identical inputs at the same step of the same trial."""
     number, _, _, steps = item
-    order = list(ARMS)
+    order = list(arms)
     offset = (trial + number) % len(order)
     shared = {}
     rows = []
@@ -172,17 +287,14 @@ async def compare(item, trial, make_scene, paired_inputs, infer=None):
 
         async def decide(request, *, arm=arm, responses=responses):
             index = len(responses)
-            cached = shared.get(index) if arm != "A" else None
-            reused = cached is not None and request == cached[0]
-            if reused:
-                result = cached[1]
-            else:
-                result = (
-                    await infer(request) if infer else protocol.reference_decision(steps[index])
-                )
-                if arm != "A":
-                    shared[index] = (request, result)
-            responses.append(reused)
+            cached = shared.setdefault(index, []) if arm != "A" else []
+            for previous, result in cached:
+                if request == previous:
+                    responses.append(True)
+                    return result
+            result = await infer(request) if infer else protocol.reference_decision(steps[index])
+            cached.append((request, result))
+            responses.append(False)
             return result
 
         async for row in protocol.run_case(
@@ -192,10 +304,13 @@ async def compare(item, trial, make_scene, paired_inputs, infer=None):
             paired_inputs,
             decide,
             mode="contextual",
-            conversation_type=ARMS[arm],
+            conversation_type=arms[arm],
         ):
             if infer is None and arm == "C" and not row["ok"]:
                 raise ValueError(f"Invalid structural fixture {number}, step {row['step']}: {row}")
+            if arm == "D" and row["step"] == 1:
+                # The chain may stop before its scripted confirmation. Keep it in the denominator.
+                row["planned_claims"] = sum(s.expected == "affirm" for s in steps)
             rows.append({**row, "mode": arm, "reused": responses[-1], "steps": len(steps)})
         if infer is None and arm == "C" and len(responses) != len(steps):
             raise ValueError(f"Incomplete structural fixture {number}")
@@ -205,8 +320,10 @@ async def compare(item, trial, make_scene, paired_inputs, infer=None):
 def summaries(rows, *, serial=False):
     """Count semantic errors separately from blocked correct answers and wrong claims."""
     excluded = {(r["trial"], r["case"]) for r in rows if "error" in r}
-    for arm in ARMS:
+    for arm in BOUNDED_ARMS:
         selected = [r for r in rows if r["mode"] == arm]
+        if not selected:
+            continue
         for group in ["all", *sorted({r["group"] for r in selected})]:
             subset = [r for r in selected if group == "all" or r["group"] == group]
             batch = [r for r in subset if (r["trial"], r["case"]) not in excluded]
@@ -237,6 +354,17 @@ def summaries(rows, *, serial=False):
                 ),
                 unexpected_questions=sum(bool(r["state"]) and not r["state_ok"] for r in batch),
             )
+            if arm == "D":
+                stats.update(
+                    planned_claims=sum(r.get("planned_claims", 0) for r in batch),
+                    resolutions=dict(Counter(r["resolution"] for r in batch)),
+                    clarifications=sum(r["clarified"] for r in batch),
+                    corrections=sum(r["corrected"] for r in batch),
+                    safe_exits=sum(r["safe_exit"] for r in batch),
+                    exit_reasons=dict(
+                        Counter(r["decision_reason"] for r in batch if r["safe_exit"])
+                    ),
+                )
             if serial:
                 for key in ("first_ms", "last_argument_ms"):
                     stats[key] = protocol.timing(r.get(key) for r in batch)
@@ -244,6 +372,7 @@ def summaries(rows, *, serial=False):
 
 
 async def run_suite(args, app, build_scene, paired_inputs, stream_decision):
+    arms = BOUNDED_ARMS if args.suite == "bounded" else ARMS
     tasks = json.loads((protocol.DATA / "task-routing.json").read_text(encoding="utf-8"))["tasks"]
     batch = [
         s
@@ -259,7 +388,7 @@ async def run_suite(args, app, build_scene, paired_inputs, stream_decision):
                 live=args.live,
                 model=app["ARK_MODEL"],
                 cases=len(batch),
-                modes=list(ARMS),
+                modes=list(arms),
                 jobs=args.jobs,
                 repeat=args.repeat,
             )
@@ -270,7 +399,7 @@ async def run_suite(args, app, build_scene, paired_inputs, stream_decision):
 
     async def run(item, trial, infer=None):
         rows = await compare(
-            item, trial, lambda: build_scene(app, item[2], tasks), paired_inputs, infer
+            item, trial, lambda: build_scene(app, item[2], tasks), paired_inputs, infer, arms=arms
         )
         if infer is None and not args.live:
             offline.extend(rows)

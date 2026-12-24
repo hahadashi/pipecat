@@ -294,38 +294,58 @@ def affirmative(text, operation):
     return bool(re.fullmatch(f"(?:{consent}|{specific})+", short))
 
 
+CANCEL_INSTRUCTION = re.compile(
+    r"取消|停(?:掉|止|了|一项|一个|下|吧)|终止|撤销|放弃|(?:别|不|不用|不要|不需要)(?:再)?(?:查|调查|汇报|报告|做)"
+)
+PRESERVE = re.compile(r"保留|继续|留下|不要动")
+CHANGE_TO = re.compile(r"改查|改为|改成|换成|换为")
+INSTRUCTION_VETO = re.compile(
+    r"[?吗么]|有没有|是不是|是否|如何|怎么|已经|取消了没|改了没|没(?:有)?(?:说|让)|"
+    r"(?:别|不|不要|不用|不需要)(?:再|去)?(?:取消|停|改|换|撤销|终止)"
+)
+
+
 def fresh_instruction(text, operation):
     """Require evidence of a new instruction in this turn before opening a proposal."""
     text = re.sub(r"\s+", "", unicodedata.normalize("NFKC", text))
-    if re.search(
-        r"[?吗么]|有没有|是不是|是否|如何|怎么|已经|取消了没|改了没|没(?:有)?(?:说|让)|"
-        r"(?:别|不|不要|不用|不需要)(?:再|去)?(?:取消|停|改|换|撤销|终止)",
-        text,
-    ):
+    if INSTRUCTION_VETO.search(text):
         return False
     if operation == "replace":
         return bool(re.search(r"改查|改为|改成|换成|换为|替换|改一下|改调查|改到|换掉", text))
-    return bool(
-        re.search(
-            r"取消|停(?:掉|止|了|一项|一个|下|吧)|终止|撤销|放弃|(?:别|不|不用|不要|不需要)(?:再)?(?:查|调查|汇报|报告|做)",
-            text,
-        )
-    )
+    return bool(CANCEL_INSTRUCTION.search(text))
+
+
+def requested_clause(text):
+    """Exclude a separate clause about a retained item."""
+    clauses = re.split(r"[，,。]", text.strip("。"))
+    if len(clauses) == 2:
+        if PRESERVE.search(clauses[0]):
+            text = clauses[1]
+        elif PRESERVE.search(clauses[1]):
+            text = clauses[0]
+    return text
 
 
 def original_subject(text, op):
     """Exclude retained items and replacement destinations from source matching."""
-    clauses = re.split(r"[，,。]", text.strip("。"))
-    if len(clauses) == 2:
-        if re.search(r"保留|继续|留下|不要动", clauses[0]):
-            text = clauses[1]
-        elif re.search(r"保留|继续|留下|不要动", clauses[1]):
-            text = clauses[0]
-    return re.split("改查|改为|改成|换成|换为", text, maxsplit=1)[0] if op == "replace" else text
+    text = requested_clause(text)
+    return CHANGE_TO.split(text, maxsplit=1)[0] if op == "replace" else text
 
 
 def topic_words(subject):
     return re.sub(r"调查|查询|逻辑|任务", "", subject).replace("语音转文字", "语音识别")
+
+
+# Shared vetoes from the contextual baseline. They never establish positive consent.
+OTHER_REQUEST = re.compile(
+    r"顺便|另外|然后|同时|还想|再(?:给|帮|说|讲|查|背)|查到哪|了没|[?？]|有没有|怎么|进度|"
+    r"别动|查完|办完|还在|是否|是不是|了吗"
+)
+
+
+def correction_subject(text):
+    """Strip the rejected alternative before checking the newly named task."""
+    return re.sub(r"^(?:不是|别停|不对)[^，,。]*[，,。]", "", text)
 
 
 def supported_target(text, op, ref, candidates, terms):
@@ -352,13 +372,17 @@ def supported_target(text, op, ref, candidates, terms):
 class Conversation:
     """Hold a real registry and pending action. Each turn sees the preceding decision, not the rubric."""
 
+    bounded = False
+
     def __init__(self, scene, setup):
         self.scene = scene
         self.clock = Clock()
         self.end_reason = ""
         self._notice: ActionEnd | None = None
         self.notice: ActionEnd | None = None
-        self.manager = PendingActionManager(scene.registry, loop=self.clock, on_end=self._ended)
+        self.manager = PendingActionManager(
+            scene.registry, loop=self.clock, on_end=self._ended, bounded=self.bounded
+        )
         self.turn = scene.registry.version
         self.last_user = ""
         self.last_candidates = ()
@@ -401,6 +425,10 @@ class Conversation:
     def check_response(self, token, calls, decision, mixed, constraint):
         """Check the tool envelope before advancing the contextual simulation."""
         return protocol_error(token, calls, decision, mixed, constraint)
+
+    def diagnostics(self, token, error):
+        """Return policy-specific diagnostics without receiving the answer key."""
+        return {}
 
     def open_turn(self, text, event):
         self.end_reason = ""
@@ -538,11 +566,7 @@ class Conversation:
         if op not in (*REPLIES, "unrelated"):
             return None
         if contextual and op in ("correct", "select"):
-            if re.search(
-                r"顺便|另外|然后|同时|还想|再(?:给|帮|说|讲|查|背)|查到哪|了没|[?？]|有没有|怎么|进度|"
-                r"别动|查完|办完|还在|是否|是不是|了吗",
-                text,
-            ):
+            if OTHER_REQUEST.search(text):
                 return None
             # Allow a filler before a choice, but never treat a second request as consent.
             text = re.sub(r"^(?:嗯+|好|对|是的)[，,]\s*", "", text)
@@ -554,7 +578,7 @@ class Conversation:
                 return None
             text = self.distinctive_subject(text, token.candidates)
             if op == "correct":
-                subject = re.sub(r"^(?:不是|别停|不对)[^，,。]*[，,。]", "", text)
+                subject = correction_subject(text)
                 if not supported_target(
                     subject, token.operation, ref, token.candidates, self.scene.terms
                 ):
@@ -962,7 +986,7 @@ async def run_case(
                 target=target,
             )
             if infer is not None:
-                yield {**row, **check}
+                yield {**row, **check, **conv.diagnostics(token, check["protocol_error"])}
             elif not check["ok"]:
                 raise ValueError(f"Invalid fixture {number}, step {index}: {check}")
             # A broken chain cannot be repaired by seeding the next turn with the expected question.

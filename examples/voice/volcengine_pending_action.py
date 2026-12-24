@@ -37,6 +37,9 @@ EndReason = Literal[
     "turn_changed",
     "playback_failed",
     "invalid_reply",
+    "unresolved_choice",
+    "unconfirmed",
+    "correction_limit",
     "withdrawn",
     "disconnected",
     "reject",
@@ -110,6 +113,7 @@ class PendingTaskAction:
     confirmation_turn: int | None = None
     phase: Phase = "playback"
     response_deadline: float | None = None
+    corrections: int = 0
 
     @property
     def question_played(self) -> bool:
@@ -145,6 +149,7 @@ class PendingActionManager:
         speech_timeout: float = 30.0,
         asr_timeout: float = 3.0,
         inference_timeout: float = 8.0,
+        bounded: bool = False,
         on_end: Callable[[ActionEnd], None] | None = None,
         loop: asyncio.AbstractEventLoop | None = None,
     ):
@@ -156,6 +161,8 @@ class PendingActionManager:
             speech_timeout: Watchdog for a missing speech stop or final transcript.
             asr_timeout: Seconds to wait for the final transcript after speech stops.
             inference_timeout: Seconds from valid final transcript to decision and claim.
+            bounded: End on an unresolved question or a second correction. Off for the
+                original benchmark, which permits repeated clarification.
             on_end: Synchronous notification sink. Queue work here, do not start playback.
             loop: Owner of the monotonic clock and expiration timers.
         """
@@ -167,6 +174,7 @@ class PendingActionManager:
         self._speech_timeout = speech_timeout
         self._asr_timeout = asr_timeout
         self._inference_timeout = inference_timeout
+        self._bounded = bounded
         self._on_end = on_end
         self._loop = loop if loop is not None else asyncio.get_running_loop()
         self._turn = 0
@@ -450,6 +458,21 @@ class PendingActionManager:
         if reply in ("reject", "unrelated"):
             self._clear("rejected", reply)
             return None
+        if self._bounded:
+            # An unbound proposal is already the one clarification. A bound proposal
+            # never goes back to selection. Only a correction can ask a second yes/no.
+            if reply == "unclear" or (reply == "affirm" and not action.selected_ref):
+                reason = "unconfirmed" if action.selected_ref else "unresolved_choice"
+                self._clear("rejected", reason)
+                return None
+            if (reply == "select" and action.selected_ref) or (
+                reply == "correct" and (not action.selected_ref or ref == action.selected_ref)
+            ):
+                self._clear("invalidated", "invalid_reply")
+                return None
+            if reply == "correct" and action.corrections:
+                self._clear("rejected", "correction_limit")
+                return None
         if reply in ("select", "correct"):
             if ref is None or ref not in action.candidate_refs or not self._eligible(ref):
                 self._clear("invalidated", "invalid_reply")
@@ -468,6 +491,7 @@ class PendingActionManager:
             replace(
                 action,
                 selected_ref=selected,
+                corrections=action.corrections + (reply == "correct"),
                 revision=action.revision + 1,
                 question_turn=turn,
                 question_playback="pending",

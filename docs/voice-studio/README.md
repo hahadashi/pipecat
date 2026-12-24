@@ -508,6 +508,20 @@ A 为原动态上下文，B 为新协议加原话校验，C 为新协议加结�
 
 B、C 在同一场景同一步的输入完全相同时共用一次输出，`reused=true` 表示复用。若先前问题不同则独立推理。流错误按场景、轮次整组排除，仅补测缺失的整组，保留答错的完整结果。时延只在串行模式汇总，比较时取共同到达的话轮。不能把 B、C 的复用结果算成两次独立采样。
 
+### 有限确认离线对照
+
+[C2.2.4](DESIGN.md#c224-一次澄清与有限确认) 在相同的 366 个场景中增加 D 组。以下命令不请求方舟，不执行真实取消和改查。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite bounded
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite bounded --case 135
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_authorization.py tests/test_volcengine_pending_action.py -k 'bounded or false_affirm'
+```
+
+B、C、D 仅在同一轮实验、同一场景、同一步且输入一致时复用输出。第 135 题先给出相互冲突的编号和主题，随后只答“对”。D 组应只澄清一次，第二轮结束，不补第三轮。要强制模型猜错编号，运行上面的测试命令。
+
+阅读 D 组 `summary=all` 时先对照 `planned_claims`（计划授权）、`expected_claims`（实际走到的应授权话轮）与 `correct_claims`（正确领取）。`resolutions` 统计三类判断，`clarifications` 统计新发起的目标澄清，`corrections` 统计已接受的纠正。`safe_exits` 和 `exit_reasons` 记录未授权就退出的情况，包括误拦。明确拒绝、正常转话题单列为正常路由。旧题要求重问时，按新规则结束仍不算整题通过。见[完整结果](PROGRESS.md#c224-有限确认离线回归)。
+
 ## 前台路由回归
 
 在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 28 个固定样本调用真实方舟模型（含 4 个网页调查样本），可能产生费用，不执行模型提出的工具调用。

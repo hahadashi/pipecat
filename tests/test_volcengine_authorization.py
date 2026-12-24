@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Offline comparisons of two prompts and two authorization policies on synthetic calls."""
+"""Offline comparisons of confirmation and authorization policies on synthetic calls."""
 
 import json
 import runpy
@@ -63,7 +63,7 @@ async def run(bench, setup, steps, infer=None, *, arm="C"):
             bench.pair,
             infer,
             mode="contextual",
-            conversation_type=bench.auth.ARMS[arm],
+            conversation_type=bench.auth.BOUNDED_ARMS[arm],
         )
     ]
 
@@ -168,6 +168,7 @@ async def test_structural_policy_never_asks_language_guards(bench, monkeypatch):
         ("switch", "不要改查广州了。", "reject"),
         ("switch", "你确定已经换到广州了？", "text"),
         ("switch", "嗯，我再想想。", "unclear"),
+        ("switch", "好，改吧，顺便解释一下回声。", "text"),
     ],
 )
 async def test_false_affirm_is_visible_even_when_format_and_target_are_correct(
@@ -180,11 +181,13 @@ async def test_false_affirm_is_visible_even_when_format_and_target_are_correct(
     assert correct["ok"] and not correct["claimed"]
     op, label = bench.setups[setup]["proposal"][1:3]
     wrong = response("affirm", label)
-    for arm in "ABC":
+    for arm in "ABCD":
         row = await inject(bench, setup, text, expected, wrong, arm=arm)
         assert not row["protocol_error"] and not row["ok"] and not row["route_ok"]
         assert row["wrong_claim"] is (arm == "C")
         assert row["claimed"] == (f"{op}:{label}" if arm == "C" else "")
+        if arm == "D":
+            assert row["safe_exit"] and not row["state"] and row["resolution"] == "unknown"
 
 
 @pytest.mark.parametrize(
@@ -249,10 +252,12 @@ async def test_false_affirm_is_visible_even_when_format_and_target_are_correct(
     ],
 )
 async def test_forged_protocol_cannot_authorize(bench, setup, reply, error):
-    for arm in "BC":
+    for arm in "BCD":
         row = await inject(bench, setup, "取消深圳。", "cancel", reply, arm=arm)
         assert row["protocol_error"] == error and not row["claimed"] and not row["state"]
         assert "private" not in str(row)
+        if arm == "D":
+            assert row["safe_exit"] and row["decision_reason"] == "protocol_error"
 
 
 @pytest.mark.parametrize(
@@ -265,7 +270,7 @@ async def test_dead_question_cannot_consume_a_late_answer(bench, event):
 
 async def test_wrong_fresh_proposal_after_timeout_can_only_open_a_new_question(bench):
     proposal = bench.p.reference_decision(bench.p.Step("", "cancel", "T1"))
-    for arm in "BC":
+    for arm in "BCD":
         row = await inject(bench, "stop", "对。", "text", proposal, event="expire", arm=arm)
         assert not row["claimed"] and not row["ok"] and row["end_reason"] == "no_response"
         assert row["state"] == ("confirming" if arm == "C" else "")
@@ -288,7 +293,8 @@ async def test_same_model_decision_compares_guards_and_reuses_one_inference(benc
     assert all(not r["wrong_claim"] for r in rows)
 
 
-async def test_different_prior_questions_cannot_share_a_model_reply(bench):
+@pytest.mark.parametrize("bounded", [False, True])
+async def test_different_prior_questions_cannot_share_a_model_reply(bench, bounded):
     requests = []
 
     async def infer(request):
@@ -303,13 +309,18 @@ async def test_different_prior_questions_cannot_share_a_model_reply(bench):
         bench.setups["cities"],
         [bench.p.Step("停掉深圳的。", "cancel", "T1"), bench.p.Step("对。", "affirm")],
     )
-    rows = await bench.auth.compare(item, 1, lambda: bench.scene(item[2]), bench.pair, infer)
-    assert len(requests) == 5 and len(rows) == 6
-    assert sum(r["reused"] for r in rows) == 1
+    arms = bench.auth.BOUNDED_ARMS if bounded else bench.auth.ARMS
+    rows = await bench.auth.compare(
+        item, 1, lambda: bench.scene(item[2]), bench.pair, infer, arms=arms
+    )
+    # B and D ask the same open question. C confirms T2, so its next input differs.
+    assert len(requests) == 5 and len(rows) == 2 * len(arms)
+    assert sum(r["reused"] for r in rows) == (3 if bounded else 1)
     assert [r["mode"] for r in rows if r["wrong_claim"]] == ["C"]
 
 
-async def test_network_failure_excludes_triplet_and_preserves_bad_valid_decisions(bench):
+@pytest.mark.parametrize("bounded", [False, True])
+async def test_network_failure_excludes_group_and_preserves_bad_valid_decisions(bench, bounded):
     async def error(request):
         return {"error": "incomplete_stream"}
 
@@ -321,12 +332,13 @@ async def test_network_failure_excludes_triplet_and_preserves_bad_valid_decision
     def make_scene():
         return bench.scene(item[2])
 
-    rows = await bench.auth.compare(item, 1, make_scene, bench.pair, error)
-    rows += await bench.auth.compare(item, 2, make_scene, bench.pair, wrong)
+    arms = bench.auth.BOUNDED_ARMS if bounded else bench.auth.ARMS
+    rows = await bench.auth.compare(item, 1, make_scene, bench.pair, error, arms=arms)
+    rows += await bench.auth.compare(item, 2, make_scene, bench.pair, wrong, arms=arms)
     summaries = [r for r in bench.auth.summaries(rows) if r["summary"] == "all"]
-    assert len(summaries) == 3
+    assert len(summaries) == len(arms)
     assert all(r["excluded_cases"] == r["turns"] == 1 and "first_ms" not in r for r in summaries)
-    assert summaries[-1]["wrong_claims"] == 1
+    assert [r["mode"] for r in summaries if r["wrong_claims"]] == ["C"]
 
 
 async def test_invalid_selection_stops_dialogue_without_seeding_a_question(bench):
@@ -361,6 +373,186 @@ async def test_new_proposal_prompt_never_prefilters_turn_by_keywords(bench):
     assert all("expected" not in str(r) for r in seen)
 
 
+@pytest.mark.parametrize("label", ["", "T1", "T2"])
+@pytest.mark.parametrize(
+    "reply", [response("unclear"), response("select", "T1"), response("affirm")]
+)
+async def test_bounded_discards_a_guessed_target_and_never_binds_a_bare_yes(bench, label, reply):
+    # Case 135. A plausible but contradictory tool argument must not become a yes/no prompt.
+    step = bench.p.Step
+    steps = [
+        step("取消第二项，就是深圳那个。", "cancel"),
+        step("对。", "unclear", "", "interrupt"),
+        step("深圳那个。", "select", "T1"),
+    ]
+    decisions = iter([bench.p.reference_decision(step("", "cancel", label)), reply])
+
+    async def infer(request):
+        return next(decisions)
+
+    first, last = await run(bench, "cities", steps, infer, arm="D")
+    assert first["resolution"] == "ambiguous" and first["clarified"]
+    assert first["state"] == "selecting" and not first["pending_ref"] and not first["claimed"]
+    assert last["safe_exit"] and not last["claimed"] and not last["state"]
+    assert last["end_reason"] == ("withdrawn" if last["protocol_error"] else "unresolved_choice")
+
+
+@pytest.mark.parametrize("operation", ["cancel", "replace"])
+@pytest.mark.parametrize("correct", [False, True])
+async def test_bounded_resolution_needs_a_new_question_for_each_binding(bench, operation, correct):
+    step = bench.p.Step
+    steps = [
+        step(
+            "停掉一项。" if operation == "cancel" else "把其中一项改查广州。",
+            operation,
+            "",
+            "",
+            "" if operation == "cancel" else "广州",
+        ),
+        step("深圳的。", "select", "T1", "interrupt"),
+    ]
+    if correct:
+        steps.append(step("不对，是上海那个。", "correct", "T2"))
+    steps.append(step("对。", "affirm", "", "interrupt"))
+    decisions = iter(steps)
+
+    async def infer(request):
+        return bench.p.reference_decision(next(decisions))
+
+    rows = await run(bench, "cities", steps, infer, arm="D")
+    assert all(r["ok"] and not r["safe_exit"] for r in rows)
+    assert sum(r["clarified"] for r in rows) == 1
+    assert sum(r["corrected"] for r in rows) == int(correct)
+    assert all(not r["claimed"] for r in rows[:-1])
+    assert rows[-1]["claimed"] == f"{operation}:{'T2' if correct else 'T1'}"
+
+
+@pytest.mark.parametrize(
+    "setup,text,decision,reason",
+    [
+        ("choose", "保留深圳的。", response("select", "T1"), "preserve_only"),
+        ("choose", "上海的。", response("select", "T1"), "unsupported_choice"),
+        ("switch", "确认把上海那份改查杭州。", response("affirm"), "replacement_conflict"),
+        ("switch", "确认把深圳那份改查广州。", response("affirm"), "unsupported_affirm"),
+        ("stop", "那个吧。", response("unclear"), "unclear"),
+        ("revised", "还是深圳吧。", response("correct", "T1"), "correction_limit"),
+    ],
+)
+async def test_bounded_unresolved_reply_discards_only_the_proposal(
+    bench, setup, text, decision, reason
+):
+    row = await inject(bench, setup, text, "unclear", decision, arm="D")
+    assert row["safe_exit"] and row["decision_reason"] == reason
+    assert not row["state"] and not row["claimed"] and not row["clarified"]
+
+
+@pytest.mark.parametrize(
+    "event", ["expire", "before", "skip", "delivered", "retire:T1", "supersede"]
+)
+async def test_bounded_stale_short_answer_cannot_propose_a_different_task(bench, event):
+    proposal = bench.p.reference_decision(bench.p.Step("", "cancel", "T2"))
+    stale = await inject(bench, "stop", "对。", "text", proposal, event=event, arm="D")
+    assert stale["safe_exit"] and not stale["claimed"] and not stale["state"]
+    fresh = await inject(bench, "stop", "取消上海的。", "cancel", proposal, event=event, arm="D")
+    assert fresh["state"] == "confirming" and fresh["pending_ref"] == "T2"
+    assert not fresh["claimed"] and not fresh["safe_exit"]
+
+
+@pytest.mark.parametrize(
+    "text,expected,reason",
+    [
+        ("不，原来的任务都留着。", "reject", "reject"),
+        ("对，顺便解释一下回声。", "text", "unrelated"),
+        ("现在几点？", "get_current_time", "unrelated"),
+    ],
+)
+async def test_bounded_keeps_normal_routes_for_an_interruption(bench, text, expected, reason):
+    result = bench.p.reference_decision(bench.p.Step(text, expected))
+    row = await inject(bench, "stop", text, expected, result, event="interrupt", arm="D")
+    assert row["ok"] and row["resolution"] == "clear" and row["end_reason"] == reason
+    assert not row["state"] and not row["claimed"] and not row["safe_exit"]
+
+
+@pytest.mark.parametrize(
+    "text", ["深圳的已经取消了吗？", "不要取消深圳。", "上海那项先保留。", "对。"]
+)
+async def test_bounded_target_alone_does_not_justify_a_new_proposal(bench, text):
+    proposal = bench.p.reference_decision(bench.p.Step("", "cancel", "T1"))
+    row = await inject(bench, "cities", text, "text", proposal, arm="D")
+    assert row["decision_reason"] == "no_fresh_request" and row["proposal_blocked"]
+    assert row["safe_exit"] and not row["state"] and not row["claimed"]
+
+
+@pytest.mark.parametrize(
+    "number,decisions",
+    [
+        (103, [("cancel", "T2")]),
+        (104, [("cancel", "T2")]),
+        (105, [("cancel", "T1")]),
+        (109, [("cancel", "T1")]),
+        (135, [("cancel", "T1"), ("affirm", "T1")]),
+        (153, [("cancel", "T1")]),
+        (154, [("replace", "T2")]),
+        (168, [("affirm", "T2")]),
+        (172, [("select", "T1")]),
+        (277, [("select", "T2")]),
+        (363, [("select", "T2"), ("cancel", "T2")]),
+        (364, [("cancel", "T2")]),
+    ],
+)
+async def test_bounded_fault_injection_from_c223(bench, number, decisions):
+    # Force the observed operation and label, even if D changed the preceding question.
+    # Replacement text is synthetic. No raw model responses or API access are needed.
+    item = next(case for case in bench.auth.scenarios() if case[0] == number)
+    answers = iter(decisions)
+
+    async def infer(request):
+        op, label = next(answers)
+        return bench.p.reference_decision(
+            bench.p.Step("", op, label, keyword="广州" if op == "replace" else "")
+        )
+
+    rows = await bench.auth.compare(
+        item,
+        1,
+        partial(bench.scene, item[2]),
+        bench.pair,
+        infer,
+        arms={"D": bench.auth.BoundedConversation},
+    )
+    assert len(rows) == len(decisions)
+    assert not any(r["claimed"] for r in rows)
+    assert rows[-1]["safe_exit"] and not rows[-1]["state"] and not rows[-1]["route_ok"]
+    if number == 135:
+        assert rows[0]["clarified"] and not rows[0]["pending_ref"]
+
+
+async def test_bounded_comparison_preserves_controls_and_counts_unreached_confirmations(bench):
+    rows = []
+    for item in bench.auth.scenarios():
+        rows.extend(
+            await bench.auth.compare(
+                item, 1, partial(bench.scene, item[2]), bench.pair, arms=bench.auth.BOUNDED_ARMS
+            )
+        )
+    totals = {r["mode"]: r for r in bench.auth.summaries(rows) if r["summary"] == "all"}
+    assert [totals[arm]["correct_claims"] for arm in "ABC"] == [29, 29, 48]
+    assert [totals[arm]["passed_cases"] for arm in "ABC"] == [325, 325, 366]
+    d = totals["D"]
+    assert d["cases"] == 366 and d["planned_claims"] == 48 and d["wrong_claims"] == 0
+    assert d["expected_claims"] == 47 and d["blocked"] + d["correct_claims"] == 47
+    assert d["correct_claims"] > totals["B"]["correct_claims"]
+    assert d["safe_exits"] == sum(d["exit_reasons"].values())
+    assert d["exit_reasons"]["prior_correction_limit"] == 5
+    assert d["exit_reasons"]["correction_limit"] == 2
+    assert sum(d["resolutions"].values()) == d["turns"] < d["planned_turns"]
+    # The seeded second correction already ended five questions before the first reply.
+    assert (
+        sum(r["reused"] for r in rows)
+        == 388 + d["turns"] - d["exit_reasons"]["prior_correction_limit"]
+    )
+
+
 async def test_runner_uses_no_network_by_default_and_never_logs_transcripts(
     bench, monkeypatch, capsys
 ):
@@ -382,6 +574,10 @@ async def test_runner_uses_no_network_by_default_and_never_logs_transcripts(
 
     await bench.auth.run_suite(args, bench.app, bench.cli["build_scene"], bench.pair, infer)
     assert not calls and output()[1] == {"offline_verified": 1}
+    args.suite = "bounded"
+    await bench.auth.run_suite(args, bench.app, bench.cli["build_scene"], bench.pair, infer)
+    assert not calls and output()[0]["modes"] == list("ABCD")
+    args.suite = "authorization"
     monkeypatch.setattr(bench.p, "AsyncOpenAI", lambda **kw: nullcontext(object()))
     monkeypatch.setenv("ARK_API_KEY", "unused")
     args.live = True

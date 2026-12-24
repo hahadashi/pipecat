@@ -102,6 +102,107 @@ def call():
     c.manager.close()
 
 
+@pytest.fixture
+def bounded():
+    c = Call(bounded=True)
+    yield c
+    c.manager.close()
+
+
+@pytest.mark.parametrize("interrupt", [False, True])
+@pytest.mark.parametrize(
+    "selected,reply,reason",
+    [
+        (False, "unclear", "unresolved_choice"),
+        (False, "affirm", "unresolved_choice"),
+        (True, "unclear", "unconfirmed"),
+        (True, "reject", "reject"),
+        (False, "unrelated", "unrelated"),
+    ],
+)
+def test_bounded_exit_releases_every_hold_without_reasking(
+    bounded, interrupt, selected, reply, reason
+):
+    c, m = bounded, bounded.manager
+    entries = c.registry.active_tasks()
+    question = c.ask(c.a if selected else None)
+    assert m.holds(c.a) and m.holds(c.b) != selected
+    opened = (c.interrupt if interrupt else c.play)(question)
+    assert not m.respond(opened, 4, reply, transcript="答复")
+    assert not m.pending and not m.holds(c.a) and not m.holds(c.b)
+    assert m.last_end.reason == reason and not m.can_announce_timeout(m.last_end)
+    assert not m.respond(opened, 4, "affirm", transcript="对")
+    assert not m.consume(opened, 4)
+    assert not m.prepare(4, "cancel", selected_ref=c.b)
+    for handle in c.clock.handles:
+        handle.fire()
+    assert len(c.events) == 1 and c.registry.active_tasks() == entries and not c.registry.history
+
+
+@pytest.mark.parametrize("initially_bound", [False, True])
+@pytest.mark.parametrize("last", ["affirm", "correct", "unclear"])
+def test_bounded_correction_always_needs_new_audio_and_cannot_loop(bounded, initially_bound, last):
+    c, m = bounded, bounded.manager
+    change = Replacement("web_research", "调查杭州")
+    q = c.ask(c.a if initially_bound else None, change=change)
+    if not initially_bound:
+        q = m.respond(c.interrupt(q), 4, "select", transcript="深圳", ref=c.a)
+    assert q.selected_ref == c.a and q.corrections == 0
+    turn = q.question_turn + 1
+    token = c.play(q)
+    revised = m.respond(token, turn, "correct", transcript="上海", ref=c.b)
+    assert revised.corrections == 1 and revised.revision == q.revision + 1
+    assert revised.action_id == q.action_id and revised.replacement is change
+    assert revised.question_playback == "pending" and not m.consume(revised, turn)
+    assert not m.holds(c.a) and m.holds(c.b)
+    assert not m.respond(token, turn, "affirm", transcript="对")
+    assert not m.question_finished(q, played=True)
+    assert not m.respond(revised, turn, "affirm", transcript="对")
+    final = c.interrupt(revised)
+    answer = m.respond(
+        final, turn + 1, last, transcript="答复", ref=c.a if last == "correct" else None
+    )
+    if last == "affirm":
+        assert answer.selected_ref == c.b and answer.replacement is change
+        assert m.consume(answer, turn + 1) is answer and not m.consume(answer, turn + 1)
+    else:
+        assert answer is None
+        assert m.last_end.reason == ("correction_limit" if last == "correct" else "unconfirmed")
+    assert not m.pending and len(c.events) == 1 and not m.holds(c.b)
+    m.begin_turn(turn + 2)
+    fresh = m.prepare(turn + 2, "cancel")
+    assert fresh.action_id != q.action_id and fresh.corrections == 0
+    assert fresh.state == "selecting"
+
+
+@pytest.mark.parametrize(
+    "selected,reply", [(True, "select"), (False, "correct"), (True, "correct")]
+)
+def test_bounded_invalid_phase_or_repeated_target_ends_question(bounded, selected, reply):
+    c, m = bounded, bounded.manager
+    token = c.play(c.ask(c.a if selected else None))
+    assert not m.respond(token, 4, reply, transcript="深圳", ref=c.a)
+    assert m.pending is None and m.last_end.reason == "invalid_reply"
+
+
+@pytest.mark.parametrize("event", ["expire", "delivered", "superseded", "disconnected"])
+def test_bounded_answer_loses_to_terminal_events(bounded, event):
+    c, m = bounded, bounded.manager
+    q = m.respond(c.play(c.ask()), 4, "select", transcript="深圳", ref=c.a)
+    token = c.interrupt(q)
+    if event == "expire":
+        c.clock.now = token.expires_at
+    elif event == "delivered":
+        c.registry.get(c.a).delivery.delivered_attempt = 1
+    elif event == "superseded":
+        register(c.registry, "深圳", replacing=c.a)
+    else:
+        m.close()
+    assert not m.respond(token, 5, "affirm", transcript="是")
+    assert m.pending is None and not m.holds(c.a) and not m.holds(c.b)
+    assert len(c.events) == 1 and m.last_outcome in ("expired", "invalidated")
+
+
 @pytest.fixture(params=["finished", "interrupted"])
 def open_reply(request, call):
     """Run the same reply checks after normal playback and after an early interruption."""

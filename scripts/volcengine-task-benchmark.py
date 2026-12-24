@@ -383,7 +383,7 @@ async def main(args):
         sys.path.insert(0, str(ROOT / "scripts"))
         if args.suite == "intent":
             from volcengine_intent import run_suite
-        elif args.suite == "authorization":
+        elif args.suite in ("authorization", "bounded"):
             from volcengine_authorization import run_suite
         else:
             from volcengine_confirmation import run_suite
@@ -436,7 +436,15 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=("routing", "confirmation", "dialogue", "challenge", "intent", "authorization"),
+        choices=(
+            "routing",
+            "confirmation",
+            "dialogue",
+            "challenge",
+            "intent",
+            "authorization",
+            "bounded",
+        ),
         default="routing",
     )
     parser.add_argument(
