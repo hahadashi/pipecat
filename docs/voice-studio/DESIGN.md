@@ -888,7 +888,40 @@ flowchart LR
 
 重新提问保留 `action_id`、原候选、操作和改查参数，递增 `revision`，重置播放状态及期限。新的确认题必须先发出自己的首帧，随后用户即可插话确认。上一问的音频、推理和超时回调都不能影响新问题。若最初就有明确目标，直接问该目标是否执行，一次有效肯定即可。
 
-**风险边界。** 模型把“保留深圳的”误判成选择深圳时，程序仍可能提出错误的确认问题，但本轮不能领取取消操作。后续若模型又把拒绝误判成肯定，仍有风险。评测保留既有语义校验，未增加关键词规则。后续单独验证协议简化和语义错误。见[离线对照](PROGRESS.md#c21-选择与确认回归)。
+**风险边界。** 模型把“保留深圳的”误判成选择深圳时，程序仍可能提出错误的确认问题，但本轮不能领取取消操作。后续若模型又把拒绝误判成肯定，仍有风险。C2.1 保留既有语义校验，未增加关键词规则。见[离线对照](PROGRESS.md#c21-选择与确认回归)。
+
+### C2.2 语义决策与操作授权
+
+**仅用于独立评测。** [授权对照脚本](../../scripts/volcengine_authorization.py)比较三组策略。A 复用 C2.1 的动态上下文及原话校验。B、C 共用新协议，工具清单只取决于提问阶段和任务状态。B 在推理后复核原话，C 只检查结构、引用与状态。组名只在本套评测内有效。
+
+```mermaid
+flowchart LR
+    U("本轮原话与任务快照") --> A("A · 原提示与工具限制")
+    U --> N("B、C · 按状态提供工具")
+    A --> D("原协议决策")
+    N --> E("新协议决策")
+    D --> V("原话复核")
+    E -->|B| V
+    E -->|C| S("协议与引用校验")
+    V --> S
+    S --> M("各组独立的确认状态机")
+    M --> R("记录重问、放弃或模拟领取")
+    style N fill:#eff6ff,stroke:#93c5fd
+    style V fill:#fffbeb,stroke:#fcd34d
+    style M fill:#ecfdf5,stroke:#6ee7b7
+```
+
+**C2.2.1 模型输入与输出。** B、C 保留口头历史，移除模拟工具调用及回执，沿用当前任务表。主题、原话、改查内容只作为用户侧数据。上一提议因超时等原因失效时，首个有效新话轮获得结束原因，旧确认工具已撤下。正常问答和普通工具在各阶段均可用。
+
+| 状态 | 变更相关工具 | 模型的职责 |
+| --- | --- | --- |
+| 无有效提问 | `delegate` | 仅为明确的新指令提出变更。原目标不清或相互矛盾时省略编号，不能用短答恢复旧提议。 |
+| 选择目标 | `resolve_pending_action` | 明确选择用 `select` 并填原任务编号。只说“对”用 `unclear`。只要求保留某项时用 `reject`，不代选另一项。 |
+| 确认操作 | `resolve_pending_action` | 同意当前操作用 `affirm`。有其他候选时可用 `correct` 并填另一编号。拒绝用 `reject`，含糊用 `unclear`。 |
+
+确认工具只接受 `reply` 和可选的 `investigation_ref`。选择或纠正必须带编号，肯定可省略编号，回传时必须与已绑定目标一致。拒绝和含糊不得带编号。独立问题、状态询问和反问求证走普通路由，程序解除旧提议。复合请求仍优先处理新问题。
+
+**C2.2.2 程序授权。** C 组不使用词表判断肯定、否定、新指令或目标。程序拒绝混合输出、多次调用、非法字段和阶段冲突，按开口时的候选和当前任务版本复核，再走 [C2.1 状态机](#c21-选择目标与确认操作)。旧引用匹配结果仅作观察。选择不能领取，确认不能重写目标或改查内容。模型在有效确认窗口中把拒绝解释为肯定时，结构检查无法发现语义错误，须单独统计[错误注入结果](PROGRESS.md#c22-授权策略离线对照)。
 
 ## Harness 通用化方向
 
@@ -949,6 +982,7 @@ flowchart TD
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigation_routing.py](../../examples/voice/volcengine_investigation_routing.py) | 前台双任务提示词、容量校验和任务引用与原话的核对。 |
 | [volcengine_pending_action.py](../../examples/voice/volcengine_pending_action.py) | 独立管理取消与改查提议、确认语首帧与打断、答复和一次性领取，尚未接入通话。 |
+| [volcengine_authorization.py](../../scripts/volcengine_authorization.py) | 仅供评测。构造分阶段工具输入，使用独立状态机对比原话复核和结构校验。 |
 | [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则只供[对照脚本](../../scripts/volcengine-task-benchmark.py)使用。 |
 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 通话内任务引用、执行与交付记录、有效性校验和历史快照。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付与唯一汇报播放通道。 |

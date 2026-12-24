@@ -383,6 +383,8 @@ async def main(args):
         sys.path.insert(0, str(ROOT / "scripts"))
         if args.suite == "intent":
             from volcengine_intent import run_suite
+        elif args.suite == "authorization":
+            from volcengine_authorization import run_suite
         else:
             from volcengine_confirmation import run_suite
 
@@ -434,7 +436,7 @@ if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
         "--suite",
-        choices=("routing", "confirmation", "dialogue", "challenge", "intent"),
+        choices=("routing", "confirmation", "dialogue", "challenge", "intent", "authorization"),
         default="routing",
     )
     parser.add_argument(
@@ -455,7 +457,7 @@ if __name__ == "__main__":
     selection.add_argument("--case", type=int, help="Run a single numbered scenario")
     selection.add_argument("--group", help="Limit the run to a group such as ordinary")
     options = parser.parse_args()
-    if options.compare_context and options.suite in ("routing", "intent"):
+    if options.compare_context and options.suite not in ("confirmation", "dialogue", "challenge"):
         parser.error("--compare-context needs confirmation, dialogue or challenge")
     if options.repeat < 1:
         parser.error("--repeat must be positive")

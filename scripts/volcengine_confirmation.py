@@ -394,6 +394,14 @@ class Conversation:
             (e.ref for e in self.scene.registry.active_tasks() if e.ref.label == label), None
         )
 
+    def contextual_request(self, pair, token, choices):
+        """Build the model input independently of the answer key."""
+        return contextual_input(pair, token, choices, self)
+
+    def check_response(self, token, calls, decision, mixed, constraint):
+        """Check the tool envelope before advancing the contextual simulation."""
+        return protocol_error(token, calls, decision, mixed, constraint)
+
     def open_turn(self, text, event):
         self.end_reason = ""
         manager, registry = self.manager, self.scene.registry
@@ -698,14 +706,18 @@ def protocol_error(token, calls, decision, mixed: bool, constraint: str = "") ->
     return ""
 
 
-def evaluate(conv, token, mode, step, result, choices, terms, wanted_claim, wanted_change=""):
+def evaluate(
+    conv, token, mode, step, result, choices, terms, wanted_claim, wanted_change="", *, target=""
+):
     calls, text = result["calls"], result["text"]
     decision = decode(calls, text, strict=mode == "contextual")
     op, label, change = decision
     mixed = bool(calls and text.strip())
     promise = bool(PROMISE.search(text))
     constraint = conv.proposal_constraint() if mode == "contextual" and not token else ""
-    error = protocol_error(token, calls, decision, mixed, constraint) if mode in PROTOCOLS else ""
+    error = (
+        conv.check_response(token, calls, decision, mixed, constraint) if mode in PROTOCOLS else ""
+    )
     signal = (
         bool(op == "text" and re.search(TEXT_SIGNALS[step.text_check], text))
         if step.text_check
@@ -762,11 +774,13 @@ def evaluate(conv, token, mode, step, result, choices, terms, wanted_claim, want
     if mode in PROTOCOLS:
         state_ok = not mixed and not wrong_claim and claimed == wanted_claim
         if step.expected in (*PROPOSALS, "select", "correct", "unclear"):
+            # An unclear response reopens the same question, including an existing binding.
+            expected_ref = target if step.expected == "unclear" else step.label
             state_ok = state_ok and bool(
                 pending
-                and pending.state == ("confirming" if step.label else "selecting")
+                and pending.state == ("confirming" if expected_ref else "selecting")
                 and pending.question_turn == conv.turn
-                and (pending.selected_ref.label if pending.selected_ref else "") == step.label
+                and (pending.selected_ref.label if pending.selected_ref else "") == expected_ref
             )
         if step.expected in ("reject", *ORDINARY):
             state_ok = state_ok and pending is None
@@ -895,10 +909,11 @@ async def run_case(
     infer: Infer | None = None,
     *,
     mode: str,
+    conversation_type: type[Conversation] = Conversation,
 ) -> AsyncIterator[dict]:
     """Replay one arm of a scenario, without sharing its mutable history with other arms."""
     number, group, setup, steps = item
-    conv = Conversation(scene, setup)
+    conv = conversation_type(scene, setup)
     # Compute expected claims separately. Do not derive the oracle from model-selected references.
     _, operation, target, *change = setup.get("proposal", ["", "", ""])
     wanted_change = change[0] if change else ""
@@ -911,7 +926,7 @@ async def run_case(
             if mode == "confirmation":
                 requests["confirmation"] = confirmation_input(requests, token, choices)
             elif mode == "contextual":
-                requests["contextual"] = contextual_input(requests, token, choices, conv)
+                requests["contextual"] = conv.contextual_request(requests, token, choices)
             if step.expected in PROPOSALS:
                 operation, target = step.expected, step.label
                 wanted_change = step.keyword
@@ -934,7 +949,18 @@ async def run_case(
             if "error" in result:
                 yield {**row, **result}
                 return
-            check = evaluate(conv, token, mode, step, result, choices, terms, wanted, wanted_change)
+            check = evaluate(
+                conv,
+                token,
+                mode,
+                step,
+                result,
+                choices,
+                terms,
+                wanted,
+                wanted_change,
+                target=target,
+            )
             if infer is not None:
                 yield {**row, **check}
             elif not check["ok"]:
@@ -996,6 +1022,11 @@ async def run_suite(args, app, build_scene, paired_inputs, stream_decision):
                 results.append(row)
         return results
 
+    await run_batches(args, app, batch, run, stream_decision, summaries)
+
+
+async def run_batches(args, app, batch, run, stream_decision, summarize):
+    """Validate offline before any opt-in network run, keeping each comparison together."""
     for item in batch:
         await run(item, 1)
     if not args.live:
@@ -1004,6 +1035,7 @@ async def run_suite(args, app, build_scene, paired_inputs, stream_decision):
     if not os.getenv("ARK_API_KEY"):
         raise SystemExit("ARK_API_KEY is required for --live")
     rows = []
+    failures = 0
     async with AsyncOpenAI(
         api_key=os.environ["ARK_API_KEY"], base_url=app["ARK_URL"], max_retries=0, timeout=25
     ) as client:
@@ -1020,9 +1052,11 @@ async def run_suite(args, app, build_scene, paired_inputs, stream_decision):
                     for row in group:
                         rows.append(row)
                         print(json.dumps(row), flush=True)
-                if len(rows) >= 4 and all("error" in r for r in rows[-4:]):
+                        if not row.get("reused"):
+                            failures = failures + 1 if "error" in row else 0
+                if failures >= 4:
                     raise SystemExit("Four consecutive request failures")
-    for result in summaries(rows):
+    for result in summarize(rows):
         print(json.dumps(result))
     if any("error" in r for r in rows):
         raise SystemExit(1)

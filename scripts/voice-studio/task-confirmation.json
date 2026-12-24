@@ -216,6 +216,24 @@
       ["choose_voice", "取消识别那项，再背一首唐诗。", "text", "", "", "", "poem"]
     ]
   },
+  "authorization": [
+    ["stop", [["不要取消深圳的。", "reject"]]],
+    ["switch", [["不要换到广州，上海还要查。", "reject", "", "interrupt"]]],
+    ["stop", [["谁说要停掉深圳的？我还等着结果呢。", "reject"]]],
+    ["stop_code", [["我问的是工具那项有没有停，不是让你停。", "text"]]],
+    ["switch", [["你已经把上海改成广州了吗？", "text"]]],
+    ["stop", [["对了，深圳那边查到哪了？", "text", "", "interrupt"]]],
+    ["stop", [["嗯，我还没想好。", "unclear"], ["还是照原计划吧。", "reject"]]],
+    ["stop", [["对，就把深圳天气那份取消了吧。", "affirm", "", "interrupt"]]],
+    ["switch", [["确认把上海那份改查广州。", "affirm"]]],
+    ["stop", [["我想停的是上海，深圳继续。", "correct", "T2"], ["是，停上海吧。", "affirm"]]],
+    ["choose", [["深圳那一份。", "select", "T1"], ["别停了，两个我都要。", "reject", "", "interrupt"]]],
+    ["choose", [["第二项。", "select", "T2"], ["不是，第一项。", "correct", "T1"], ["对。", "affirm"]]],
+    ["choose", [["上海那一份。", "select", "T2"], ["没错。", "text", "", "expire"]]],
+    ["stop", [["确认。", "text", "", "supersede"]]],
+    ["stop", [["还是停掉上海那一份吧。", "cancel", "T2", "expire"], ["是的。", "affirm"]]],
+    ["switch", [["不对，换的是深圳的调查。", "correct", "T1"], ["是的。", "affirm", "", "interrupt"]]]
+  ],
   "dialogues": [
     ["cities", [["深圳的天气不用查了。", "cancel", "T1"], ["对。", "affirm", "", "interrupt"]]],
     ["reverse", [["取消上海那份。", "cancel", "T1"], ["不是，是深圳。", "correct", "T2"], ["没错。", "affirm"]]],

@@ -478,6 +478,28 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 .venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_intent.py -k wrong_selection_for_preservation
 ```
 
+### 授权策略对照
+
+[C2.2 评测](DESIGN.md#c22-语义决策与操作授权)使用独立注册表，默认注入标准决策，不需要 API 凭证或运行中的服务。第一条命令跑全量，第二条仅跑新增的确认边界，最后一条故意给出错误肯定并核对模拟领取。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite authorization
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite authorization --group authorization
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_authorization.py -k false_affirm
+```
+
+| `--group` | 全局 `--case` 编号 | 输入 |
+| --- | --- | --- |
+| `confirmation` | 1–130 | 固定状态与话轮 |
+| `dialogue` | 131–140 | 连续对话，沿用各组实际生成的问题 |
+| `challenge` | 141–170 | 失效、歧义与复合表达 |
+| `intent` | 171–350 | C1 的 90 个场景各按正序、逆序各跑一次 |
+| `authorization` | 351–366 | [新增对白](../../scripts/voice-studio/task-confirmation.json)，覆盖否定、反问、纠正、超时和打断 |
+
+A 为原动态上下文，B 为新协议加原话校验，C 为新协议加结构与状态校验。按 `summary=all` 看各组汇总。`planned_turns` 与 `turns` 的差值反映未到达的话轮。查看 `passed_cases` 时，提前中断的对白仍计入总场景数。`blocked` 统计路由正确但应领取未领取的次数，选项绑定另查 `state_ok` 与 `pending_ref`。`wrong_claims` 表示误领取，`unexpected_questions` 统计不符合预期却仍有待确认问题的话轮。见[实测口径](PROGRESS.md#c22-授权策略离线对照)。
+
+后续模型实验可显式加 `--live`，会通过 `ARK_API_KEY` 请求方舟并产生费用。默认每组只做离线验证。B、C 在同一场景同一步的输入完全相同时共用一次输出，`reused=true` 表示复用。若先前问题不同则独立推理。流错误按场景、轮次整组排除。时延只在串行模式汇总，复用的时延来自同一次请求，不能把 B、C 算成两次独立采样。
+
 ## 前台路由回归
 
 在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 28 个固定样本调用真实方舟模型（含 4 个网页调查样本），可能产生费用，不执行模型提出的工具调用。
