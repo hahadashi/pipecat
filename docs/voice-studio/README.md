@@ -498,7 +498,15 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 
 A 为原动态上下文，B 为新协议加原话校验，C 为新协议加结构与状态校验。按 `summary=all` 看各组汇总。`planned_turns` 与 `turns` 的差值反映未到达的话轮。查看 `passed_cases` 时，提前中断的对白仍计入总场景数。`blocked` 统计路由正确但应领取未领取的次数，选项绑定另查 `state_ok` 与 `pending_ref`。`wrong_claims` 表示误领取，`unexpected_questions` 统计不符合预期却仍有待确认问题的话轮。见[实测口径](PROGRESS.md#c22-授权策略离线对照)。
 
-后续模型实验可显式加 `--live`，会通过 `ARK_API_KEY` 请求方舟并产生费用。默认每组只做离线验证。B、C 在同一场景同一步的输入完全相同时共用一次输出，`reused=true` 表示复用。若先前问题不同则独立推理。流错误按场景、轮次整组排除。时延只在串行模式汇总，复用的时延来自同一次请求，不能把 B、C 算成两次独立采样。
+[C2.2.3 方舟实测](PROGRESS.md#c223-方舟授权对照)使用 `--live`，会通过 `ARK_API_KEY` 请求方舟并产生费用。无需启动语音服务。以下命令依次运行全量对照、复测冲突目标和串行测量确认边界的首输出时延。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite authorization --live --jobs 4
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite authorization --live --case 135 --repeat 3
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite authorization --live --group authorization --jobs 1
+```
+
+B、C 在同一场景同一步的输入完全相同时共用一次输出，`reused=true` 表示复用。若先前问题不同则独立推理。流错误按场景、轮次整组排除，仅补测缺失的整组，保留答错的完整结果。时延只在串行模式汇总，比较时取共同到达的话轮。不能把 B、C 的复用结果算成两次独立采样。
 
 ## 前台路由回归
 
