@@ -569,6 +569,29 @@ B、C、D 仅在同一轮实验、同一场景、同一步且输入一致时复�
 - 以下指标只取一开始就处于有效确认窗口的首轮答复。`unclear_closed` 统计模糊表达后未领取、未留问题的次数，`unclear_exits` 还要求模型正确返回 `unclear`。`rejected` 为明确拒绝命中数。`change_exits` 统计把改口按拒绝或含糊处理并退出的次数。
 - `ordinary_routed / ordinary` 只检查普通插问的路由、协议和退出。`text_hits / text_checks` 仅检查有限的内容线索。旧题的 `passed_cases` 仍要求选择、重问和纠正，不能据此直接给 E 组打分。
 
+### C2.3 连续对话与串行时延
+
+从仓库根目录执行。以下命令只回放标准决策，不访问网络。`continuity` 的入参见[连续对白](../../scripts/voice-studio/task-continuity.json)，`latency` 的抽样编号见[串行对照脚本](../../scripts/volcengine_confirmation_latency.py)。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite continuity
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite latency
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_continuity.py
+```
+
+以下两条命令使用 `ARK_API_KEY`，会产生方舟费用。先完成串行对照再跑连续对话，不用启动通话服务。输出按行记录 JSON，原始日志只放本地 `log/`。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite latency --jobs 1 --repeat 4 --live
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite continuity --jobs 4 --repeat 3 --live
+```
+
+- `latency` 按组交错，逐题交换对照组与 E 的请求顺序。`ordinary`、`proposal` 对照当前前台输入，`answer`、`interruption` 对照 D。`first_ms` 是首个文本或工具增量，`last_argument_ms` 是双方均有工具参数时的最后一个参数增量。按题号和轮次剔除不完整的整对，保留慢请求和路由错误。计时不要混入并发请求或单题冷启动补测。
+- `continuity` 支持 `--group timeout` 或 `--case 614`。按 `trial`、`case` 和 `step` 检查对话。`held` 是模拟暂存范围，`active` 是模拟任务表，`effect` 是模拟回执对应的变更。流错误排除整通模拟对话，补测须从第一轮开始。`ok` 只表示路由、协议及状态通过。文本关键词仅供排查。
+- 先看 `passed_proposals / proposals` 判断取消、改查请求有没有正确进入确认，再看 `correct_claims / expected_claims` 判断应执行的操作是否获得授权。`missed_windows` 统计确认窗口与预期不符的话轮，其中应授权的话轮计入 `missed_claim_windows`。`residual` 统计应结束却仍有待确认或暂存的话轮。
+
+详见[设计边界](DESIGN.md#c23-连续对话与时延验证)和[实测结果](PROGRESS.md#c23-连续对话与时延验证)。
+
 ## 前台路由回归
 
 在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 28 个固定样本调用真实方舟模型（含 4 个网页调查样本），可能产生费用，不执行模型提出的工具调用。

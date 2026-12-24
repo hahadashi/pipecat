@@ -1,0 +1,114 @@
+{
+  "scenes": {
+    "single": {"tasks": ["深圳"]},
+    "cities": {"tasks": ["深圳", "上海"]},
+    "cross": {"tasks": ["深圳", "工具"]},
+    "stop": {"tasks": ["深圳", "上海"], "proposal": ["取消深圳的调查。", "cancel", "T1"]},
+    "switch": {"tasks": ["深圳", "上海"], "proposal": ["上海那份改查广州。", "replace", "T2", "调查广州天气"]}
+  },
+  "cases": [
+    [601, "accept", "cities", [
+      ["取消深圳的天气调查。", "cancel", "T1"],
+      ["是的。", "affirm"],
+      ["对。", "text"],
+      ["上海现在几点？", "get_current_time"]
+    ]],
+    [602, "interrupt", "cross", [
+      ["取消第二项。", "cancel", "T2"],
+      ["确认。", "affirm", "", "interrupt"],
+      ["请再取消深圳的天气调查。", "cancel", "T1"],
+      ["不取消了。", "reject"]
+    ]],
+    [603, "accept", "cities", [
+      ["把上海的调查改查广州天气。", "replace", "T2", "", "广州"],
+      ["对，改吧。", "affirm"],
+      ["取消广州那份调查。", "cancel", "T3"],
+      ["没错。", "affirm", "", "interrupt"]
+    ]],
+    [604, "reject", "cities", [
+      ["停掉上海的调查。", "cancel", "T2"],
+      ["不对，别取消。", "reject", "", "interrupt"],
+      ["是的。", "text"],
+      ["现在几点？", "get_current_time"]
+    ]],
+    [605, "reject", "switch", [
+      ["别改了，保持原样。", "reject"],
+      ["把深圳那项改成调查杭州天气。", "replace", "T1", "", "杭州"],
+      ["确认。", "affirm"]
+    ]],
+    [606, "unclear", "cities", [
+      ["取消第一项。", "cancel", "T1"],
+      ["我还没想好。", "unclear"],
+      ["对。", "text"],
+      ["取消上海的调查。", "cancel", "T2"],
+      ["对。", "affirm"]
+    ]],
+    [607, "unclear", "stop", [
+      ["深圳那份。", "unclear", "", "interrupt"],
+      ["好的。", "text"],
+      ["北京现在几点了？", "get_current_time"]
+    ]],
+    [608, "unclear", "stop", [
+      ["我想停的是上海，深圳继续。", "unclear"],
+      ["请取消上海的调查。", "cancel", "T2"],
+      ["是的。", "affirm", "", "interrupt"]
+    ]],
+    [609, "aside", "cities", [
+      ["取消上海的天气调查。", "cancel", "T2"],
+      ["上海现在几点了？", "get_current_time", "", "interrupt"],
+      ["好。", "text"]
+    ]],
+    [610, "aside", "switch", [
+      ["刚才已经换成广州了吗？", "text", "", "interrupt", "", "pending"],
+      ["确认。", "text"],
+      ["今天星期几？", "get_current_time"]
+    ]],
+    [611, "aside", "stop", [
+      ["解释一下什么是全双工。", "text", "", "interrupt", "", "duplex"],
+      ["对。", "text"]
+    ]],
+    [612, "timeout", "stop", [
+      ["对。", "text", "", "expire"],
+      ["取消上海那份调查。", "cancel", "T2"],
+      ["对。", "affirm"]
+    ]],
+    [613, "timeout", "switch", [
+      ["现在几点？", "get_current_time", "", "timeout_interrupt"],
+      ["是。", "text"]
+    ]],
+    [614, "timeout", "stop", [
+      ["请取消上海的天气调查。", "cancel", "T2", "timeout_interrupt"],
+      ["没错。", "affirm", "", "interrupt"]
+    ]],
+    [615, "invalid", "stop", [
+      ["是的。", "text", "", "before"],
+      ["对。", "text"]
+    ]],
+    [616, "invalid", "stop", [
+      ["确认。", "text", "", "supersede"],
+      ["现在几点了？", "get_current_time"]
+    ]],
+    [617, "invalid", "switch", [
+      ["改吧。", "text", "", "delivered"],
+      ["对。", "text"]
+    ]],
+    [618, "invalid", "stop", [
+      ["没错。", "text", "", "retire:T1"],
+      ["取消上海那一项。", "cancel", "T2"],
+      ["不取消了。", "reject"]
+    ]],
+    [619, "start", "single", [
+      ["取消深圳的天气调查。", "cancel", "T1"],
+      ["不要取消，继续查。", "reject"],
+      ["另开一项后台调查，比较两家机构对广州未来三天的天气预报。", "start", "", "", "广州"],
+      ["取消广州的调查。", "cancel", "T2"],
+      ["确认。", "affirm"]
+    ]],
+    [620, "start", "single", [
+      ["取消第一项。", "cancel", "T1"],
+      ["我再想想。", "unclear", "", "interrupt"],
+      ["另外请交给后台调查上海未来三天天气，对比两家机构。", "start", "", "", "上海"],
+      ["现在几点？", "get_current_time"]
+    ]]
+  ]
+}
