@@ -20,6 +20,7 @@ import os
 import sys
 from collections.abc import Awaitable, Callable, Mapping
 from contextlib import AsyncExitStack, asynccontextmanager
+from contextvars import ContextVar
 from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
@@ -46,7 +47,11 @@ from volcengine_investigation_harness import (
     ObservedToolResult,
 )
 from volcengine_investigation_registry import InvestigationRegistry
-from volcengine_investigation_routing import DUAL_TASK_INSTRUCTIONS, investigation_capacity
+from volcengine_investigation_routing import (
+    DUAL_TASK_INSTRUCTIONS,
+    investigation_capacity,
+    task_confirmation_mode,
+)
 from volcengine_investigations import (
     INVESTIGATION_REPORT_TEXT_TYPE,
     InvestigationAggregator,
@@ -248,6 +253,7 @@ class RoutingLLM(GuardedLLM):
 
     investigation: InvestigationManager | None = None
     _report_playback = None
+    _confirmation_request = ContextVar("confirmation_request", default=None)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Propagate a report marker only through its own foreground response."""
@@ -280,8 +286,28 @@ class RoutingLLM(GuardedLLM):
             (t for t in getattr(self.investigation, "targets", {}).values() if t.ask_now), None
         )
 
+    async def get_chat_completions(self, context):
+        """Bind the prepared tool set to this stream, including across interrupted requests."""
+        manager = self.investigation
+        confirmation = getattr(manager, "confirmation", None)
+        if not confirmation or not manager.inference_current():
+            return await super().get_chat_completions(context)
+        scope = self._confirmation_request.set(None)
+        try:
+            stream = await super().get_chat_completions(context)
+            request = self._confirmation_request.get()
+        except (Exception, asyncio.CancelledError):
+            if request := self._confirmation_request.get():
+                confirmation.finish(request, (), complete=False)
+            raise
+        finally:
+            self._confirmation_request.reset(scope)
+        if request is None:
+            return stream
+        return confirmation.route_stream(request, stream, manager.inference_current)
+
     def build_chat_completion_params(self, params_from_context):
-        """Only copy the system message. The shared LLMContext retains its original history."""
+        """Attach call-local routing data without modifying the shared context or tools."""
         params = super().build_chat_completion_params(params_from_context)
         if self.investigation and (
             (self._report_playback and self.investigation.dual_mode)
@@ -306,6 +332,9 @@ class RoutingLLM(GuardedLLM):
                     },
                     *messages[1:],
                 ]
+        confirmation = getattr(self.investigation, "confirmation", None)
+        if confirmation and self.investigation.inference_current():
+            self._confirmation_request.set(confirmation.configure(params))
         return params
 
 
@@ -363,6 +392,9 @@ async def run_bot(
     tasks: dict[str, RegisteredTask],
 ):
     max_concurrent = investigation_capacity(os.environ) if tasks else 1
+    confirmation_mode = (
+        task_confirmation_mode(os.environ, capacity=max_concurrent) if tasks else "off"
+    )
     logger.info("Starting bot investigation_capacity={}", max_concurrent if tasks else 0)
     commit_handler = next(
         (tool.handler for tool in tools.standard_tools if tool.name == "list_commits"), None
@@ -449,7 +481,11 @@ async def run_bot(
             for name, task in tasks.items()
         }
         investigation = InvestigationManager(
-            llm, assistant_aggregator, harnesses, max_concurrent=max_concurrent
+            llm,
+            assistant_aggregator,
+            harnesses,
+            max_concurrent=max_concurrent,
+            confirmation_mode=confirmation_mode,
         )
         llm.investigation = investigation
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
@@ -886,8 +922,10 @@ async def load_tools(*, definitions=None):
             logger.warning("No backend task has all required tools.")
         logger.info("Voice studio backend tasks: {}", sorted(tasks))
         if tasks:
+            capacity = investigation_capacity(os.environ)
+            mode = task_confirmation_mode(os.environ, capacity=capacity)
             logger.info(
-                "Voice studio investigation_capacity={}", investigation_capacity(os.environ)
+                "Voice studio investigation_capacity={} confirmation_mode={}", capacity, mode
             )
         tools = ToolsSchema(standard_tools=[managed_mcp_tool(t) for t in tools.standard_tools])
         yield tools, tasks

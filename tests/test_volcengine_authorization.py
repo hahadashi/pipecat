@@ -138,9 +138,12 @@ async def test_structural_policy_never_asks_language_guards(bench, monkeypatch):
         "fresh_instruction",
         "supported_target",
         "literal_support",
-        "original_subject",
+        "eligible_subject",
     ):
         monkeypatch.setattr(bench.p, key, unexpected)
+        monkeypatch.setattr(bench.auth.policy, key, unexpected)
+    monkeypatch.setattr(bench.auth.policy, "original_subject", unexpected)
+    monkeypatch.setattr(bench.auth.policy, "affirmation_reason", unexpected)
     step = bench.p.Step
     steps = [
         step("天气预报先停一个。", "cancel"),

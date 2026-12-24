@@ -184,6 +184,16 @@ def offline_bot(app, monkeypatch):
 
 
 @pytest.mark.asyncio
+async def test_dual_call_cannot_silently_bypass_requested_confirmation(offline_bot, monkeypatch):
+    setup, _, call = offline_bot
+    monkeypatch.setenv("VOLCENGINE_INVESTIGATION_MAX_CONCURRENT", "2")
+    monkeypatch.setenv("VOLCENGINE_TASK_CONFIRMATION_MODE", "single")
+    with pytest.raises(ValueError, match="VOLCENGINE_TASK_CONFIRMATION_MODE"):
+        await call(AsyncMock())
+    setup["RoutingLLM"].assert_not_called()
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("capacity", [None, "1", "2"])
 async def test_call_capacity_controls_tool_and_system_prompt(offline_bot, monkeypatch, capacity):
     setup, _, call = offline_bot
@@ -194,6 +204,7 @@ async def test_call_capacity_controls_tool_and_system_prompt(offline_bot, monkey
     await call(AsyncMock())
     frontend = setup["RoutingLLM"]
     manager = frontend.return_value.investigation
+    assert manager.confirmation is None
     instructions = frontend.call_args.kwargs["settings"].system_instruction
     dual = capacity == "2"
     assert manager.dual_mode == dual

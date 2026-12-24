@@ -24,7 +24,7 @@
 | 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
 | 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 31 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 32 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
 
 若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
 
@@ -44,6 +44,7 @@
 | `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，同时限制 MCP 和 HTTP API 单次搜索。超时后向模型返回失败提示。 |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
 | `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT` | 每通电话默认 `1`，设置 `2` 并重启后启用[双任务委派](DESIGN.md#423-前台委派与任务引用)。空值按 `1` 处理，开启后台时其他值会阻止启动。 |
+| `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。`single` 仅用于[双任务隔离测试](#42432-a-单次确认隔离测试)。单任务下保持关闭，双任务服务启动时会拒绝 `single`，避免在未接通播报与执行回执时跳过确认。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
 | `VOLCENGINE_WEB_EVIDENCE_MODE` | 默认 `observe`，在任务内记录[来源类型和日期线索](HARNESS.md#来源与日期观察)。`off` 仅保留基础统计。`enhance` 在观察基础上向后台网页调查模型提供[筛选过的特征](HARNESS.md#网页证据增强输入)。 |
@@ -58,6 +59,7 @@ macOS 和 Windows 共用同一份模板。已有 `.env` 的电脑升级时，对
 ```dotenv
 VOLCENGINE_BACKEND_AGENT=1
 VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=1
+VOLCENGINE_TASK_CONFIRMATION_MODE=off
 VOLCENGINE_WEB_SEARCH_PROVIDER=api
 VOLCENGINE_WEB_EVIDENCE_MODE=enhance
 VOLCENGINE_WEB_PROMPT_MODE=parallel
@@ -568,6 +570,16 @@ B、C、D 仅在同一轮实验、同一场景、同一步且输入一致时复�
 - `wrong_claims` 记录误授权。`correct_claims / planned_claims` 包含需要改口后再确认的旧题。`direct_claims / direct_planned` 单列无需改口的操作。
 - 以下指标只取一开始就处于有效确认窗口的首轮答复。`unclear_closed` 统计模糊表达后未领取、未留问题的次数，`unclear_exits` 还要求模型正确返回 `unclear`。`rejected` 为明确拒绝命中数。`change_exits` 统计把改口按拒绝或含糊处理并退出的次数。
 - `ordinary_routed / ordinary` 只检查普通插问的路由、协议和退出。`text_hits / text_checks` 仅检查有限的内容线索。旧题的 `passed_cases` 仍要求选择、重问和纠正，不能据此直接给 E 组打分。
+
+### 4.2.4.3.2-A 单次确认隔离测试
+
+在仓库根目录执行以下命令。无需修改 `.env`、访问方舟或启动通话。
+
+```sh
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_task_confirmation.py
+```
+
+测试使用真实前台聚合器和路由，注入流式模型输出及确认问题的播放事件。`proposed` 表示已绑定待确认操作，`authorized` 表示本轮已领取一次授权。两个状态都不能用来宣称取消或改查成功。详见[接入边界](DESIGN.md#42432-a-单次确认前台接入)。
 
 ### C2.3 连续对话与串行时延
 

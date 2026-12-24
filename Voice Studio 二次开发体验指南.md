@@ -24,7 +24,7 @@
 .\scripts\voice-studio\setup-windows.ps1
 ```
 
-安装脚本会创建独立的 Python 环境 `.venv`。如果根目录还没有 `.env`，脚本会从 [env.example](env.example) 复制 Voice Studio 的 10 组共 31 项配置，密钥和令牌留空。已有 `.env` 不会被覆盖，升级时可对照[换机配置说明](docs/voice-studio/README.md#新电脑的调查配置)补齐缺项。
+安装脚本会创建独立的 Python 环境 `.venv`。如果根目录还没有 `.env`，脚本会从 [env.example](env.example) 复制 Voice Studio 的 10 组共 32 项配置，密钥和令牌留空。已有 `.env` 不会被覆盖，升级时可对照[换机配置说明](docs/voice-studio/README.md#新电脑的调查配置)补齐缺项。
 
 ## 2. 配置语音和模型
 

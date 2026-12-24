@@ -10,7 +10,7 @@ import re
 import unicodedata
 from collections.abc import Mapping
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from typing import TYPE_CHECKING, Literal
 
 if TYPE_CHECKING:
     from .volcengine_investigation_registry import InvestigationRef
@@ -23,6 +23,22 @@ def investigation_capacity(env: Mapping[str, str]) -> int:
     if raw not in ("1", "2"):
         raise ValueError(f"{key} 仅支持 1 或 2")
     return int(raw)
+
+
+def task_confirmation_mode(
+    env: Mapping[str, str], *, capacity: int, isolated: bool = False
+) -> Literal["off", "single"]:
+    """Keep the isolated single-question experiment out of calls without playback support."""
+    key = "VOLCENGINE_TASK_CONFIRMATION_MODE"
+    mode = env.get(key, "").strip().lower() or "off"
+    if mode not in ("off", "single"):
+        raise ValueError(f"{key} 仅支持 off 或 single")
+    if mode == "off" or capacity != 2:
+        return "off"
+    if not isolated:
+        # Falling back would allow a real cancellation without the requested confirmation.
+        raise ValueError(f"{key}=single 仅用于隔离测试，启动双任务通话请设为 off")
+    return "single"
 
 
 DUAL_REFERENCE_RULES = (

@@ -64,6 +64,8 @@ flowchart TD
 
 ## 前台决策与任务执行架构
 
+本节展示真实通话路径。取消和改查的[单次确认分支](#42432-a-单次确认前台接入)目前仅在隔离测试中启用。
+
 ### 四条执行路径
 
 **阶段 3.2.2.4.3。** 前台 LLM 根据对话和可用工具选择下一步。直接生成答案、调用同步工具、调用异步工具、委派后台调查这四条路径可以在一次交互中先后出现。下图展示常见的成功路径。普通工具的结果经聚合器回到同一个前台模型，委派分支的取消、拒绝和澄清见[委派请求有效性校验](#委派请求有效性校验)。
@@ -677,7 +679,7 @@ flowchart TD
 
 ### 4.2.4.2 待确认操作状态机
 
-**仅独立验证，通话流程尚未接入。** [PendingActionManager](../../examples/voice/volcengine_pending_action.py) 在一通电话内最多保存一项取消或改查提议。它只读任务注册表，接收调用方已经分类的答复。下图为默认规则。D 组对重复追问和纠正的限制见[一次澄清与有限确认](#c224-一次澄清与有限确认)。现有 `delegate`、后台执行和播报路径保持不变。
+**已接入隔离前台，真实通话尚未启用。** [PendingActionManager](../../examples/voice/volcengine_pending_action.py) 在一通电话内最多保存一项取消或改查提议。它只读任务注册表，接收调用方已经分类的答复。下图为默认规则。D 组对重复追问和纠正的限制见[一次澄清与有限确认](#c224-一次澄清与有限确认)。真实通话的 `delegate`、后台执行和播报路径保持不变。
 
 ```mermaid
 flowchart TD
@@ -967,7 +969,7 @@ flowchart TD
 
 ### E 组单次确认
 
-**仅用于独立评测。** E 与 D 使用相同的提议输入和目标校验。取消或改查无法唯一绑定原任务时，E 不进入选择题，不暂存候选结果。操作和目标均明确时才提问一次，保留原任务版本和改查内容。用户可在提问首帧后打断。开口只记录时机，空转写沿用原超时规则。
+**评测策略与[隔离前台](#42432-a-单次确认前台接入)共享授权检查。** E 与 D 使用相同的提议输入和目标校验。取消或改查无法唯一绑定原任务时，E 不进入选择题，不暂存候选结果。操作和目标均明确时才提问一次，保留原任务版本和改查内容。用户可在提问首帧后打断。开口只记录时机，空转写沿用原超时规则。
 
 | 有效答复 | 模型输出 | 程序处理 |
 | --- | --- | --- |
@@ -1000,6 +1002,31 @@ flowchart LR
 模拟回执只取自通过校验的实际决策。取消移除对应版本，改查分配新编号，新增受两个名额限制。原始任务和模型回复只在组内作为下一轮的上下文，不写入评测行。模拟事件可让任务退出、换版或先交付。超时后回复走普通路由，打断超时说明时只把说明前缀写入历史。计时单独进行，避免把其他组的采样时间计入确认窗口。
 
 [串行时延对照](README.md#c23-连续对话与串行时延)只比较实际提交给模型的输入。普通问答及首次提议使用现行前台作对照，已进入确认的答复和插问使用 D 组作对照。两边独立推理，计时含网络，不含语音和工具执行。未接入真实通话，结果见[进度记录](PROGRESS.md#c23-连续对话与时延验证)。
+
+### 4.2.4.3.2-A 单次确认前台接入
+
+**范围。** `VOLCENGINE_TASK_CONFIRMATION_MODE` 默认为 `off`。只有隔离入口显式传入 `isolated=True`、容量为 2 且模式为 `single` 时启用。此时即便只剩一项调查，取消和改查仍须确认。单任务模式沿用原逻辑。真实双任务服务若误配 `single` 会拒绝启动，避免静默退回可直接执行的路径。
+
+```mermaid
+flowchart LR
+    U(用户本轮转写) --> F(前台 LLM)
+    F -->|普通问答、新建、重播| N(原有路径)
+    F -->|取消或改查| V{原任务明确且有效}
+    V -->|否| X(不领取)
+    V -->|是| P(绑定版本和改查内容)
+    P -->|模拟提问首帧后作答| R(本轮确认工具)
+    P -->|抢答或过期| X
+    R -->|同意且复核通过| A(领取一次授权)
+    R -->|拒绝、含糊或失效| X
+    R -->|独立插问| N
+```
+
+1. `InvestigationUserAggregator` 记录用户开口时的任务引用和确认问题播放状态。停说与最终转写可以先后到达。只有本轮有效转写能进入推理，空转写不能授权。
+2. `RoutingLLM` 在本次请求副本上切换工具。当前任务主题和改查内容作为参考数据随用户原话传入，去掉历史委派、确认调用及其配对回执，保留普通工具结果和共享历史。常规轮的 `delegate` 可提出变更，答复轮以 `resolve_pending_action` 替换它，只接收 `reply=affirm/reject/unclear`。普通问答和普通工具仍可使用。
+3. `SingleConfirmation` 在原生工具分发前检查流式分片、调用数量、参数结构和话轮。只有完整、唯一且无混合文本的变更调用可以建立提议。提问首帧后可打断作答，答复不得更换原任务或改查内容。用户另问、重复字段、超时、换版、结论已发首帧、断流或挂断均不能领取旧操作。
+4. `proposed` 表示待确认，`authorized` 表示一次性领取。原生回调直接要求取消或改查会被拦截。此阶段无真实提问音频、任务变更、结果暂存或成功回执。普通文本仍流式返回，不能据此判断任务已变更。漏提议和口头误报需在后续单独验收。
+
+见[隔离测试](README.md#42432-a-单次确认隔离测试)和[验证边界](PROGRESS.md#42432-a-单次确认隔离回归)。
 
 ## Harness 通用化方向
 
@@ -1059,9 +1086,11 @@ flowchart TD
 | [volcengine_intent_arbitration.py](../../examples/voice/volcengine_intent_arbitration.py) | 独立请求、结构化分类、结果校验、超时和过期丢弃。 |
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigation_routing.py](../../examples/voice/volcengine_investigation_routing.py) | 前台双任务提示词、容量校验和任务引用与原话的核对。 |
-| [volcengine_pending_action.py](../../examples/voice/volcengine_pending_action.py) | 独立管理取消与改查提议、确认语首帧与打断、答复和一次性领取，尚未接入通话。 |
+| [volcengine_pending_action.py](../../examples/voice/volcengine_pending_action.py) | 管理取消与改查提议、确认语首帧与打断、答复和一次性领取。 |
+| [volcengine_task_confirmation.py](../../examples/voice/volcengine_task_confirmation.py) | 每通隔离会话的任务快照、动态工具、流式校验及授权结果。 |
+| [volcengine_confirmation_policy.py](../../examples/voice/volcengine_confirmation_policy.py) | 前台实验与评测共用的提议、目标和答复复核逻辑。 |
 | [volcengine_authorization.py](../../scripts/volcengine_authorization.py) | 仅供评测。构造分阶段工具输入，使用独立状态机对比原话复核、结构校验和有限确认。 |
-| [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则只供[对照脚本](../../scripts/volcengine-task-benchmark.py)使用。 |
+| [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则用于[对照脚本](../../scripts/volcengine-task-benchmark.py)和隔离前台。 |
 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 通话内任务引用、执行与交付记录、有效性校验和历史快照。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付与唯一汇报播放通道。 |
 | [volcengine_output_guard.py](../../examples/voice/volcengine_output_guard.py) | 前台和后台的流式 DSML 拦截、澄清问句检查和兜底。 |

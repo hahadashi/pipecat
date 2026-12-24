@@ -67,6 +67,7 @@ if __package__:
     from .volcengine_investigation_routing import TaskChoice, matches_request, task_labels
     from .volcengine_request_tracker import RequestTracker
     from .volcengine_target_context import Candidate
+    from .volcengine_task_confirmation import SingleConfirmation
     from .volcengine_task_definition import delegation_tool
     from .volcengine_task_topics import observe_proposal
 else:
@@ -82,6 +83,7 @@ else:
     from volcengine_investigation_routing import TaskChoice, matches_request, task_labels
     from volcengine_request_tracker import RequestTracker
     from volcengine_target_context import Candidate
+    from volcengine_task_confirmation import SingleConfirmation
     from volcengine_task_definition import delegation_tool
     from volcengine_task_topics import observe_proposal
 
@@ -153,6 +155,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self.on_playback_finished: Callable[[InvestigationRef], None] | None = None
         self.targets = {}
         self.tracker: RequestTracker | None = None
+        self.confirmation: SingleConfirmation | None = None
         self.inference_origin = ContextVar("investigation_origin", default=None)
         self._tracked_reply_turn = None
         self._turn = 0
@@ -205,6 +208,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
         """Close delivery as soon as the user starts, before the transcript arrives."""
         self._turn += 1
         self.transcript_text = ""
+        if self.confirmation:
+            self.confirmation.begin_turn(self._turn)
         # Interrupting an already playing report can retire it. Keep the choices
         # from the instant of speech so an ambiguous request cannot switch owners.
         self.input_choices = tuple(
@@ -230,6 +235,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
             return
         self._input_open = False
         if not has_reply:
+            if self.confirmation:
+                self.confirmation.submit(turn, "")
             self._waiting_for_reply = False
         await self.recheck_delivery()
 
@@ -931,6 +938,8 @@ class InvestigationUserAggregator(LLMUserAggregator):
         if frame_cls is UserStartedSpeakingFrame:
             self._delivery_turn = self._delivery.start_user_input()
             self._requested_reply = False
+        elif frame_cls is UserStoppedSpeakingFrame and self._delivery.confirmation:
+            self._delivery.confirmation.speech_stopped(self._delivery_turn)
         await super().broadcast_frame(frame_cls, **kwargs)
 
     async def push_context_frame(self, direction: FrameDirection = FrameDirection.DOWNSTREAM):
@@ -942,6 +951,8 @@ class InvestigationUserAggregator(LLMUserAggregator):
             if isinstance(text, str) and text.strip():
                 self._delivery.transcript_turn = self._delivery.current_turn
                 self._delivery.transcript_text = text
+                if self._delivery.confirmation:
+                    self._delivery.confirmation.submit(self._delivery.current_turn, text)
                 tracker = self._delivery.tracker
                 if tracker:
                     # Snapshot the presented order before begin_turn can change focus.
@@ -995,6 +1006,7 @@ class InvestigationManager:
         harnesses: dict[str, investigation_harness.InvestigationHarness],
         *,
         max_concurrent: int = 1,
+        confirmation_mode: str = "off",
     ):
         """Supervise independent investigations within one voice session.
 
@@ -1003,9 +1015,12 @@ class InvestigationManager:
             aggregator: The call's shared output and registry.
             harnesses: Registered task types, with a fresh worker per invocation.
             max_concurrent: Number of open investigations allowed on this call.
+            confirmation_mode: Enable isolated single-question routing in dual mode.
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
+        if confirmation_mode not in ("off", "single"):
+            raise ValueError("Unknown task confirmation mode")
         self._max_concurrent = max_concurrent
         self._reference_terms = {}
         self._last_action_turn: int | None = None
@@ -1024,6 +1039,11 @@ class InvestigationManager:
         aggregator.tracker = RequestTracker.for_harnesses(harnesses)
         aggregator.on_playback_finished = self._retire_finished if max_concurrent > 1 else None
         self.registry = aggregator.registry
+        self.confirmation = aggregator.confirmation = (
+            SingleConfirmation(self.registry, self._reference_terms)
+            if self.dual_mode and confirmation_mode == "single"
+            else None
+        )
         self._cleanup: set[asyncio.Task] = set()
 
     def _admission_blocker(self) -> str | None:
@@ -1081,6 +1101,10 @@ class InvestigationManager:
             origin = self._request_state()
         return self._aggregator.track_inference(origin)
 
+    def inference_current(self) -> bool:
+        """Check the captured turn, generation and candidate order before applying a decision."""
+        return self._aggregator.inference_origin.get() == self._request_state()
+
     async def _delegate_from_inference(self, params: FunctionCallParams):
         origin = self._aggregator.inference_origin.get()
         # Compare before any mutation, including cancellation. Validation and
@@ -1097,6 +1121,15 @@ class InvestigationManager:
             return
         args = params.arguments
         operation = args.get("operation")
+        if self.confirmation and (
+            operation in ("cancel", "replace") or self.confirmation.actions.pending
+        ):
+            # A native tool callback must never bypass the per-completion decision.
+            await params.result_callback(
+                {"status": "confirmation_required"},
+                properties=FunctionCallResultProperties(run_llm=False),
+            )
+            return
         if not self.dual_mode:
             if "investigation_ref" in args:
                 await params.result_callback({"status": "invalid_operation_or_request"})
@@ -1221,6 +1254,8 @@ class InvestigationManager:
 
     def invalidate(self, reason: str, *, ref: InvestigationRef | None = None) -> int | None:
         """Revoke one exact admission. Only disconnect can revoke the whole session."""
+        if reason == "disconnected" and self.confirmation:
+            self.confirmation.close()
         if self.registry.closed:
             return None
         if reason == "disconnected":

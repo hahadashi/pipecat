@@ -11,6 +11,7 @@ from collections import Counter
 from typing import Literal
 
 import volcengine_confirmation as protocol
+import volcengine_confirmation_policy as policy
 import volcengine_intent
 from jsonschema import Draft202012Validator
 from volcengine_confirmation import Conversation, Step
@@ -186,34 +187,14 @@ class BoundedConversation(StructuralConversation):
         if token is None:
             return self._proposal(text, op, label)
 
-        operation = token.operation
-        if op == "affirm" and protocol.affirmative(text, operation):
-            return "clear", "affirm"
-        clause = protocol.requested_clause(text)
-        if protocol.PRESERVE.search(clause) and not protocol.fresh_instruction(text, operation):
-            return "unknown", "preserve_only"
-        # "不用再查" is a cancellation, not a second request to "再查".
-        rest = protocol.CANCEL_INSTRUCTION.sub("", text) if operation == "cancel" else text
-        if protocol.OTHER_REQUEST.search(rest):
-            return "unknown", "other_request"
-        if token.replacement:
-            _, *change = protocol.CHANGE_TO.split(clause, maxsplit=1)
-            if change:
-                destination = change[0].strip(" ，,。！!")
-                if not destination or destination not in token.replacement.request:
-                    return "unknown", "replacement_conflict"
-            elif op == "affirm":
-                return "unknown", "unsupported_affirm"
         if op == "affirm":
-            # A matching label in the tool call alone cannot authorize a longer reply.
-            if protocol.fresh_instruction(text, token.operation) and self._supported(
-                text, token.operation, token.selected_ref, token.candidates
-            ):
-                return "clear", "named_affirm"
-            return "unknown", "unsupported_affirm"
+            reason = policy.affirmation_reason(text, token, self.scene.terms)
+            return ("clear" if reason in ("affirm", "named_affirm") else "unknown"), reason
+        if reason := policy.reply_veto(text, token, affirm=False):
+            return "unknown", reason
         if op in ("select", "correct"):
             text = protocol.correction_subject(text)
-            if protocol.INSTRUCTION_VETO.search(text):
+            if policy.INSTRUCTION_VETO.search(text):
                 return "unknown", "conflicting_instruction"
             if self._supported(text, token.operation, self.ref(label), token.candidates):
                 return "clear", op
@@ -271,13 +252,7 @@ class MinimalConversation(BoundedConversation):
         del fields["investigation_ref"]
         fields["reply"]["enum"] = ["affirm", "reject", "unclear"]
         function["description"] = "只答复当前确认问题。只传reply，不换目标，不执行操作。"
-        return (
-            protocol.ROUTING
-            + protocol.REPLY
-            + "打断提问也能作答。仅当整句话明确同意上一问的操作、原任务及改查内容时用affirm。"
-            "否定或要求继续原任务用reject。犹豫、改口、换目标、冲突或只提到名称用unclear。"
-            "只调一次工具，不附文字，不追问。对独立问题直接回答或用普通工具，不用确认工具。"
-        )
+        return policy.SINGLE_REPLY
 
     def _resolve(self, token, decision) -> tuple[Resolution, str]:
         if token and (
