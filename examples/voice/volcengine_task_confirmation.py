@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Per-call routing for a single confirmation question, without execution or audio."""
+"""Per-call routing for a single confirmation question without executing a change."""
 
 import json
 from copy import deepcopy
@@ -87,17 +87,18 @@ class ConfirmationDecision:
 class SingleConfirmation:
     """Connect finalized user turns to one bound proposal and an optional one-shot claim."""
 
-    def __init__(self, registry: InvestigationRegistry, terms: dict, *, loop=None):
+    def __init__(self, registry: InvestigationRegistry, terms: dict, *, loop=None, on_end=None):
         """Create an isolated controller for a dual-capacity call.
 
         Args:
             registry: Call-local investigation references and delivery states.
             terms: Business names supplied by the registered task definitions.
             loop: Optional monotonic clock and timer owner for deterministic replay.
+            on_end: Synchronous notification for the call's speech scheduler.
         """
         self.registry = registry
         self.terms = terms
-        self.actions = PendingActionManager(registry, bounded=True, loop=loop)
+        self.actions = PendingActionManager(registry, bounded=True, loop=loop, on_end=on_end)
         self._number = 0
         self._speech = None
         self._current = None

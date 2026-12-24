@@ -581,6 +581,18 @@ B、C、D 仅在同一轮实验、同一场景、同一步且输入一致时复�
 
 测试使用真实前台聚合器和路由，注入流式模型输出及确认问题的播放事件。`proposed` 表示已绑定待确认操作，`authorized` 表示本轮已领取一次授权。两个状态都不能用来宣称取消或改查成功。详见[接入边界](DESIGN.md#42432-a-单次确认前台接入)。
 
+### 4.2.4.3.2-B 确认播报隔离测试
+
+在仓库根目录执行以下命令。测试接入实际的 Pipecat 帧队列、火山 TTS 适配器和输出回调，使用本地模拟的模型与合成服务回包，另以 SmallWebRTC 输出轨道验证插话。无需配置密钥或启动服务。
+
+```sh
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_confirmation_playback.py
+```
+
+日志中查看 `task_confirmation`。`speech=question` 表示操作确认问题，`speech=timeout` 表示未收到答复后的提示。`queued` 仅代表排队，`first_frame` 才表示输出开始。`finished`、`interrupted`、`withdrawn` 和 `failed` 分别表示播完、播报中打断、首帧前撤回和失败。
+
+收到 `end=no_response` 时旧操作已经失效。提示期间可以直接问“现在几点了”，不需要先回应旧问题。真实通话仍保持 `off`，详见[播放时序](DESIGN.md#42432-b-确认问题与超时提示播报)。
+
 ### C2.3 连续对话与串行时延
 
 从仓库根目录执行。以下命令只回放标准决策，不访问网络。`continuity` 的入参见[连续对白](../../scripts/voice-studio/task-continuity.json)，`latency` 的抽样编号见[串行对照脚本](../../scripts/volcengine_confirmation_latency.py)。

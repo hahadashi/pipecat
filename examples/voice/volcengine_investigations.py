@@ -56,6 +56,7 @@ from pipecat.workers.llm.backend_llm_worker import BackendToolCall
 
 if __package__:
     from . import volcengine_investigation_harness as investigation_harness
+    from .volcengine_confirmation_playback import ConfirmationPlayback
     from .volcengine_delegation_coordinator import DecisionWindow
     from .volcengine_investigation_registry import (
         DeliveryState,
@@ -65,6 +66,7 @@ if __package__:
         InvestigationSnapshot,
     )
     from .volcengine_investigation_routing import TaskChoice, matches_request, task_labels
+    from .volcengine_pending_action import ActionEnd, PendingTaskAction
     from .volcengine_request_tracker import RequestTracker
     from .volcengine_target_context import Candidate
     from .volcengine_task_confirmation import SingleConfirmation
@@ -72,6 +74,7 @@ if __package__:
     from .volcengine_task_topics import observe_proposal
 else:
     import volcengine_investigation_harness as investigation_harness
+    from volcengine_confirmation_playback import ConfirmationPlayback
     from volcengine_delegation_coordinator import DecisionWindow
     from volcengine_investigation_registry import (
         DeliveryState,
@@ -81,6 +84,7 @@ else:
         InvestigationSnapshot,
     )
     from volcengine_investigation_routing import TaskChoice, matches_request, task_labels
+    from volcengine_pending_action import ActionEnd, PendingTaskAction
     from volcengine_request_tracker import RequestTracker
     from volcengine_target_context import Candidate
     from volcengine_task_confirmation import SingleConfirmation
@@ -156,6 +160,9 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self.targets = {}
         self.tracker: RequestTracker | None = None
         self.confirmation: SingleConfirmation | None = None
+        self._prompt: ConfirmationPlayback | None = None
+        self._notice: ActionEnd | None = None
+        self._notice_timer: asyncio.TimerHandle | None = None
         self.inference_origin = ContextVar("investigation_origin", default=None)
         self._tracked_reply_turn = None
         self._turn = 0
@@ -210,6 +217,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self.transcript_text = ""
         if self.confirmation:
             self.confirmation.begin_turn(self._turn)
+            # Snapshot the first-frame boundary before revoking queued audio.
+            self.interrupt_prompt()
         # Interrupting an already playing report can retire it. Keep the choices
         # from the instant of speech so an ambiguous request cannot switch owners.
         self.input_choices = tuple(
@@ -242,7 +251,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
 
     def discard_result(self, entry: Investigation) -> bool:
         """Revoke this record and signal when another report needs a wakeup."""
-        freed = False
+        freed = self._check_prompt_target()
         if self._reservation and self._reservation.report.ref == entry.ref:
             self._reservation = None
             freed = True
@@ -362,8 +371,14 @@ class InvestigationAggregator(LLMAssistantAggregator):
             attempt = self._attempt
             if attempt and frame.metadata.get("audio_playback") is attempt.playback:
                 attempt.playback.mark_started()
+            if self._prompt and frame.metadata.get("audio_playback") is self._prompt:
+                self._prompt.mark_started()
         if isinstance(frame, TTSStoppedFrame):
-            self._finish_playback(frame.metadata.get("audio_playback"))
+            playback = frame.metadata.get("audio_playback")
+            if isinstance(playback, ConfirmationPlayback):
+                self.finish_prompt(playback)
+            else:
+                self._finish_playback(playback)
         await super().process_frame(frame, direction)
         if isinstance(frame, LLMFullResponseEndFrame):
             # The output transport forwards this marker in order, behind the reply's audio.
@@ -420,8 +435,81 @@ class InvestigationAggregator(LLMAssistantAggregator):
             self._input_open
             or self._waiting_for_reply
             or self._bot_speaking
+            or self._prompt is not None
             or any(target.pending for target in self.targets.values())
         )
+
+    def _release_prompt(self) -> None:
+        self._prompt = None
+        if self._notice_timer:
+            self._notice_timer.cancel()
+            self._notice_timer = None
+
+    def _expire_notice(self, prompt: ConfirmationPlayback) -> None:
+        if self._prompt is prompt:
+            self.finish_prompt(prompt, failed=True)
+            self.create_task(self.recheck_delivery(), name="confirmation-notice-expired")
+
+    def interrupt_prompt(self) -> None:
+        """Revoke even a prompt not yet picked up by TTS. Never replay it."""
+        self._notice = None
+        if prompt := self._prompt:
+            self._release_prompt()
+            prompt.cancelled = True
+            prompt.log("interrupted" if prompt.started else "withdrawn")
+
+    def _check_prompt_target(self) -> bool:
+        if self.confirmation:
+            # Reading pending expires a question whose target just left the registry.
+            _ = self.confirmation.actions.pending
+            if self._prompt and not self._prompt.valid():
+                self.interrupt_prompt()
+                return True
+        return False
+
+    def confirmation_ended(self, event: ActionEnd) -> bool:
+        """Withdraw obsolete playback and return whether the scheduler needs waking."""
+        if not self._queue_speech or not self.confirmation:
+            return False
+        logger.info("task_confirmation turn={} end={}", event.turn, event.reason)
+        released = False
+        if (
+            self._prompt
+            and self._prompt.question
+            and (self._prompt.question.action_id == event.action_id)
+        ):
+            self.interrupt_prompt()
+            released = True
+        if event.turn == self._turn and self.confirmation.actions.can_announce_timeout(event):
+            self._notice = event
+            return True
+        return event.reason in ("playback_timeout", "playback_failed") or (
+            released and event.reason not in ("turn_changed", "disconnected")
+        )
+
+    def finish_prompt(self, prompt: ConfirmationPlayback, *, failed: bool = False) -> None:
+        """Commit only fully played speech, without changing the investigation focus."""
+        if self._prompt is not prompt:
+            return
+        self._release_prompt()
+        if prompt.finish(failed=failed):
+            self._context.add_message({"role": "assistant", "content": prompt.text})
+
+    def accept_prompt(self, prompt: ConfirmationPlayback) -> bool:
+        """Only this call's current question or timeout may create a TTS context."""
+        return self._prompt is prompt and prompt.turn == self._turn and prompt.valid()
+
+    def _prompt_due(self) -> PendingTaskAction | ActionEnd | None:
+        if not self.confirmation or not self._queue_speech or self.registry.closed:
+            return None
+        actions = self.confirmation.actions
+        action = actions.pending
+        if action and action.question_playback == "pending" and action.question_turn == self._turn:
+            return action
+        if self._notice and actions.can_announce_timeout(self._notice):
+            return self._notice
+        self._notice = None
+        return None
 
     def _prepared_speech_callback(
         self, frame: InvestigationResultFrame
@@ -432,9 +520,13 @@ class InvestigationAggregator(LLMAssistantAggregator):
 
     def _can_deliver_result(self, frame: InvestigationResultFrame) -> bool:
         # The user-side turn can close before this aggregator receives the stop frame.
-        return self._can_deliver() and (
-            not self._user_speaking
-            or (not frame.retry and self._prepared_speech_callback(frame) is not None)
+        return (
+            self._can_deliver()
+            and not self._prompt_due()
+            and (
+                not self._user_speaking
+                or (not frame.retry and self._prepared_speech_callback(frame) is not None)
+            )
         )
 
     def _expired_draft(self, frame: InvestigationResultFrame) -> bool:
@@ -494,7 +586,30 @@ class InvestigationAggregator(LLMAssistantAggregator):
             raise
 
     async def recheck_delivery(self) -> None:
-        """Wake one ready result when both the foreground and output channel permit it."""
+        """Reserve the shared output channel before yielding to either queue."""
+        if (
+            self.confirmation
+            and self._can_deliver()
+            and not self._user_speaking
+            and not self._attempt
+            and (source := self._prompt_due())
+        ):
+            assert self.confirmation and self._queue_speech
+            self._notice = None
+            self._prompt = prompt = ConfirmationPlayback(self.confirmation.actions, source)
+            # Questions already have a playback deadline. A notice outlives the action
+            # and must release the channel even if no output stop ever arrives.
+            if prompt.notice:
+                self._notice_timer = asyncio.get_running_loop().call_later(
+                    12, self._expire_notice, prompt
+                )
+            prompt.log("queued")
+            try:
+                await self._queue_speech(prompt.frame())
+            except (Exception, asyncio.CancelledError):
+                self.finish_prompt(prompt, failed=True)
+                raise
+            return
         if reservation := self._reserve_next():
             await self._enqueue_reserved(reservation)
 
@@ -664,6 +779,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
             entry.delivery.playback_state = "playing"
             entry.delivery.retry_requested = False
             self._log_playback(attempt, "delivered")
+            self._check_prompt_target()
 
     def _finish_playback(self, playback: AudioPlayback | None) -> None:
         """Release only the attempt whose stop reached the output side of the pipeline."""
@@ -807,6 +923,11 @@ class InvestigationTTS(VolcengineTTSService):
     def _startup_buffer_ms(self, context_id: str) -> int:
         return self._report_startup_buffer_ms if context_id == self._report_context_id else 0
 
+    def _on_synthesis_error(self, context_id: str) -> None:
+        playback = self._playbacks.get(context_id)
+        if isinstance(playback, ConfirmationPlayback):
+            self._delivery.finish_prompt(playback, failed=True)
+
     async def process_frame(self, frame: Frame, direction: FrameDirection):
         """Revalidate queued results before starting interruptible synthesis."""
         if isinstance(frame, InvestigationResultFrame):
@@ -833,9 +954,22 @@ class InvestigationTTS(VolcengineTTSService):
                 await self._append_report_sentences(frame.report)
             return
         if isinstance(frame, (TTSSpeakFrame, LLMFullResponseStartFrame)):
-            self._creating_playback = frame.metadata.get("audio_playback")
+            playback = frame.metadata.get("audio_playback")
+            if isinstance(playback, ConfirmationPlayback):
+                if playback.submitted:
+                    return
+                if not self._delivery.accept_prompt(playback):
+                    self._delivery.finish_prompt(playback, failed=True)
+                    await self._delivery.recheck_delivery()
+                    return
+                playback.submitted = True
+            self._creating_playback = playback
             try:
                 await super().process_frame(frame, direction)
+            except (Exception, asyncio.CancelledError):
+                if isinstance(playback, ConfirmationPlayback):
+                    self._delivery.finish_prompt(playback, failed=True)
+                raise
             finally:
                 self._creating_playback = None
             return
@@ -861,6 +995,9 @@ class InvestigationTTS(VolcengineTTSService):
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         self._stream_report = self._stream_context_id = None
+        for playback in self._playbacks.values():
+            if isinstance(playback, ConfirmationPlayback):
+                self._delivery.finish_prompt(playback, failed=True)
         await super()._handle_interruption(frame, direction)
         self._playbacks.clear()
 
@@ -1040,11 +1177,21 @@ class InvestigationManager:
         aggregator.on_playback_finished = self._retire_finished if max_concurrent > 1 else None
         self.registry = aggregator.registry
         self.confirmation = aggregator.confirmation = (
-            SingleConfirmation(self.registry, self._reference_terms)
+            SingleConfirmation(
+                self.registry, self._reference_terms, on_end=self._confirmation_ended
+            )
             if self.dual_mode and confirmation_mode == "single"
             else None
         )
         self._cleanup: set[asyncio.Task] = set()
+
+    def _confirmation_ended(self, event: ActionEnd) -> None:
+        if self._aggregator.confirmation_ended(event):
+            wake = self._frontend.create_task(
+                self._aggregator.recheck_delivery(), name=f"confirmation-end-{event.turn}"
+            )
+            self._cleanup.add(wake)
+            wake.add_done_callback(self._cleanup.discard)
 
     def _admission_blocker(self) -> str | None:
         """Count occupied slots independently of records retained for playback."""
@@ -1255,6 +1402,7 @@ class InvestigationManager:
     def invalidate(self, reason: str, *, ref: InvestigationRef | None = None) -> int | None:
         """Revoke one exact admission. Only disconnect can revoke the whole session."""
         if reason == "disconnected" and self.confirmation:
+            self._aggregator.interrupt_prompt()
             self.confirmation.close()
         if self.registry.closed:
             return None

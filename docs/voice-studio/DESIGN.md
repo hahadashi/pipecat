@@ -733,7 +733,7 @@ flowchart LR
     style X fill:#fff7ed,stroke:#fdba74,color:#9a3412
 ```
 
-后续接入的事件顺序如下。
+[隔离前台的播放适配](#42432-b-确认问题与超时提示播报)按以下顺序处理事件。
 
 1. 提问时创建 `pending` 快照，默认 12 秒内须播完或被用户打断。只在该问题的首帧交给输出轨道时调用 `question_started`，保留返回的 `playing` 快照供结束回调使用。首帧不会延长播放期限。
 2. 用户插话时，先同步调用 `begin_turn`，再清空剩余音频。若返回 `interrupted` 快照，用它接收这一轮定稿。原播报的结束、失败和超时回调已过期，不能清除或延长当前提议。状态机本身不操作音频队列。
@@ -806,7 +806,7 @@ flowchart LR
 
 30、3、8 秒为独立模块的可配置初值，尚未按实网耗时调优。迟迟没有判停、ASR 未回、推理超时和播报失败都能释放提议，各自记录原因。只有确实未收到答复的 `no_response` 才可提示用户。若目标已退出、被替换、无结论失败或已发出汇报首帧，优先判为失效。
 
-**通知与打断。** `on_end` 在清除快照、计时器及建议暂存后通知一次。`last_end` 只保存最近一次结束的标识、轮次、操作和原因。接入通话时，先结束确认并恢复普通路由，提示语另行排队，播放前调用 `can_announce_timeout`。用户已经开口则撤回提示。播放中按现有规则打断、清空且不续播。有有效转写就正常推理，无有效转写不触发推理。实际播报、前台上下文同步和结论队列调度仍待接入。
+**通知与打断。** `on_end` 在清除快照、计时器及建议暂存后通知一次。`last_end` 只保存最近一次结束的标识、轮次、操作和原因。[隔离前台](#42432-b-确认问题与超时提示播报)先结束确认并恢复普通路由，提示语另行排队，播放前调用 `can_announce_timeout`。用户已经开口则撤回提示。播放中按现有规则打断、清空且不续播。有有效转写就正常推理，无有效转写不触发推理。
 
 **重新提议。** [评测协调逻辑](../../scripts/volcengine_confirmation.py)先检查本轮原话是否包含新的取消或修改指令，再核对本轮开口时捕获的可操作引用。仅肯定、询问状态和旧编号不能复用已结束的操作。上一份候选主题仅用于排除已退出的目标，不能成为新的授权依据。例：深圳天气已退出，只剩上海天气，不能因二者都含“天气”而把原操作转给上海。明确提出取消上海的请求可建立全新提议。文字规则仍需覆盖更多口语表达，参见[离线验证](PROGRESS.md#42431-a-确认超时与失效保护)。
 
@@ -1028,6 +1028,45 @@ flowchart LR
 
 见[隔离测试](README.md#42432-a-单次确认隔离测试)和[验证边界](PROGRESS.md#42432-a-单次确认隔离回归)。
 
+### 4.2.4.3.2-B 确认问题与超时提示播报
+
+**隔离管线已接入，真实通话仍关闭。** 委派受理后的“我去查一下”是任务确认语。本节处理的是取消或改查前的提问，例如“深圳天气，确认取消吗？”。问题直接取自已绑定的提议，无需再次推理。先说原目标，同名时补充固定任务编号。改查还要读出冻结的新请求。
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant F as 前台与确认状态机
+    participant T as TTS
+    participant O as 输出轨道
+    F->>T: 本轮结束后提交一次确认问题
+    alt 首帧前用户开口
+        U->>F: 开口
+        F->>O: 作废提议并撤回音频
+    else 开始输出
+        T->>O: 带本次播放标识的音频
+        O->>F: 首帧已发出
+        alt 用户打断提问
+            U->>F: 开口，保留本轮答复资格
+            F->>O: 清除余音，旧停止帧失效
+        else 正常播完
+            O->>F: 对应的停止帧到达，开始等待开口
+            alt 12 秒内开口
+                U->>F: 匹配下一轮最终转写
+            else 未收到答复
+                F->>F: 清除提议，恢复正常路由
+                F->>T: 通道空闲时提示保持原安排
+                U->>F: 可随时打断，有效转写走普通请求
+            end
+        end
+    end
+```
+
+**播放归属。** `InvestigationAggregator` 等本轮前台输出结束并占用语音通道后提交 `TTSSpeakFrame`。`InvestigationTTS` 在合成前复核归属，按合成上下文把 `ConfirmationPlayback` 传给音频和停止帧。SmallWebRTC 以 `RawAudioTrack.recv()` 消费首帧为准，其他输出使用成功写入回调。TTS 首包、音频入队、其他语句的停止帧均不能开启答复窗口。只有本次输出完全结束，才把提问或提示写入助手历史一次。被打断的提问由状态机向下一轮提供原操作，不把整句话写成已播完。
+
+**撤回与超时。** 开口先记录状态，再撤回待播音频。合成发送或接收失败、空音频、播放超过 12 秒都会终止提议。正常播完另计 12 秒等开口，按[分阶段时限](#42431-a-确认超时与失效保护)处理判停、空转写和定稿。只有 `no_response` 可以排队提示“我还没收到你的确认，先保持原来的安排。”新话轮、原任务失效或挂断会撤回提示。提示独立于确认状态，排队后另有 12 秒保护时间，避免丢失停止帧时占住通道。
+
+**交付边界。** 提问和提示占用语音通道期间，调查可以继续执行，汇报按原队列等待。提问结束后不独占通道，原任务的汇报首帧会使提议失效。定向暂存、真实变更回执与真人收听验证仍待后续完成。见[回归范围](PROGRESS.md#42432-b-确认播报与打断回归)。
+
 ## Harness 通用化方向
 
 **已实现。** 按来源绑定已发现的处理函数，工具齐全的任务独立注册。前台看到一个带类型的 `delegate`，每种类型对应一个 Harness，每次运行创建单独的 Worker、证据策略与缓存。切换目标前先验证类型和请求，校验失败时原任务继续。
@@ -1088,6 +1127,7 @@ flowchart TD
 | [volcengine_investigation_routing.py](../../examples/voice/volcengine_investigation_routing.py) | 前台双任务提示词、容量校验和任务引用与原话的核对。 |
 | [volcengine_pending_action.py](../../examples/voice/volcengine_pending_action.py) | 管理取消与改查提议、确认语首帧与打断、答复和一次性领取。 |
 | [volcengine_task_confirmation.py](../../examples/voice/volcengine_task_confirmation.py) | 每通隔离会话的任务快照、动态工具、流式校验及授权结果。 |
+| [volcengine_confirmation_playback.py](../../examples/voice/volcengine_confirmation_playback.py) | 生成问题与超时提示，绑定输出首帧、停止帧和对应确认快照。 |
 | [volcengine_confirmation_policy.py](../../examples/voice/volcengine_confirmation_policy.py) | 前台实验与评测共用的提议、目标和答复复核逻辑。 |
 | [volcengine_authorization.py](../../scripts/volcengine_authorization.py) | 仅供评测。构造分阶段工具输入，使用独立状态机对比原话复核、结构校验和有限确认。 |
 | [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则用于[对照脚本](../../scripts/volcengine-task-benchmark.py)和隔离前台。 |

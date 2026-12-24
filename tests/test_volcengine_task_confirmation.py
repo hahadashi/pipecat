@@ -78,7 +78,9 @@ def chunk(*calls, text=None, finish=None):
 
 
 class Call:
-    def __init__(self, app, scenario="two_web"):
+    def __init__(
+        self, app, scenario="two_web", *, queue_speech=None, using_track=True, pipeline=False
+    ):
         tasks = {WEB: app["RegisteredTask"](app["BRAVE_RESEARCH"], ())}
         if scenario == "mixed":
             tasks["github_research"] = app["RegisteredTask"](app["GITHUB_RESEARCH"], ())
@@ -90,20 +92,25 @@ class Call:
                 system_instruction=app["frontend_instructions"](tools, tasks, max_concurrent=2),
             ),
         )
-        self.llm.push_frame = AsyncMock()
+        if not pipeline:
+            self.llm.push_frame = AsyncMock()
         self.llm.run_function_calls = AsyncMock()
         self.llm.start_ttfb_metrics = self.llm.stop_ttfb_metrics = self.llm.stop_ttfat_metrics = (
             AsyncMock()
         )
         self.registry = app["InvestigationRegistry"]()
         self.ctx = LLMContext()
-        self.out = app["InvestigationAggregator"](self.ctx, self.registry)
+        self.out = app["InvestigationAggregator"](
+            self.ctx, self.registry, queue_speech, track_confirms_playback=using_track
+        )
         mode = task_confirmation_mode({KEY: "single"}, capacity=2, isolated=True)
         self.manager = app["InvestigationManager"](
             self.llm, self.out, tasks, max_concurrent=2, confirmation_mode=mode
         )
         self.manager.delegate = AsyncMock()
         self.llm.investigation = self.manager
+        if pipeline:
+            self.llm.add_event_handler("on_before_push_frame", self.out.observe_llm_output)
         self.user = app["InvestigationUserAggregator"](
             self.ctx, LLMUserAggregatorParams(), self.out
         )

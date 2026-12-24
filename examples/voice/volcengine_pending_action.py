@@ -198,6 +198,7 @@ class PendingActionManager:
             and event is self.last_end
             and event.reason == "no_response"
             and event.turn == self._turn
+            and (event.selected_ref is None or self._eligible(event.selected_ref))
         )
 
     def _invalid_target(self, ref: InvestigationRef) -> EndReason | None:

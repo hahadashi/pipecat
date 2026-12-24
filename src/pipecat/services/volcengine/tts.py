@@ -148,6 +148,9 @@ class VolcengineTTSService(TTSService):
         """Return how much synthesized speech to collect before playback for this context."""
         return 0
 
+    def _on_synthesis_error(self, context_id: str) -> None:
+        """Notify a playback owner before a failed or partial context emits its stop frame."""
+
     async def _receive_audio(self, context_id: str, session: _Synthesis):
         buffered: list[TTSAudioRawFrame] = []
         buffering = session.startup_buffer_bytes > 0
@@ -211,6 +214,7 @@ class VolcengineTTSService(TTSService):
                         await self.append_to_audio_context(context_id, frame)
         except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
             if self._sessions.get(context_id) is session:
+                self._on_synthesis_error(context_id)
                 self._log_synthesis_end(context_id, session, exc)
                 await self.push_error(
                     error_msg=f"Volcengine TTS receive failed: {type(exc).__name__}"
@@ -277,6 +281,7 @@ class VolcengineTTSService(TTSService):
             )
             await self.start_tts_usage_metrics(text)
         except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
+            self._on_synthesis_error(context_id)
             await self._close_session(context_id)
             await self.push_error(error_msg=f"Volcengine TTS send failed: {type(exc).__name__}")
         yield None
@@ -291,6 +296,7 @@ class VolcengineTTSService(TTSService):
         try:
             await _send(session.socket, _FINISH_SESSION, session.session_id)
         except (OSError, WebSocketException):
+            self._on_synthesis_error(context_id)
             await self._close_session(context_id)
             await self.remove_audio_context(context_id)
 
