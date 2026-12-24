@@ -10,10 +10,13 @@ import asyncio
 from collections import deque
 from dataclasses import dataclass, field
 from datetime import UTC, datetime
+from time import monotonic
 from typing import TYPE_CHECKING, Literal
 from uuid import uuid4
 
 if TYPE_CHECKING:
+    from pipecat.pipeline.worker import PipelineWorker
+
     from .volcengine_investigations import InvestigationResultFrame
 
 HISTORY_LIMIT = 10
@@ -85,6 +88,14 @@ class DeliveryState:
         )
 
 
+@dataclass(frozen=True, slots=True)
+class QueuedStart:
+    """Keep only the originating pipeline while a validated request awaits a slot."""
+
+    parent: "PipelineWorker" = field(repr=False)
+    since: float = field(default_factory=monotonic)
+
+
 @dataclass(slots=True)
 class Investigation:
     """The supervised execution and confirmed output of a single investigation."""
@@ -100,6 +111,8 @@ class Investigation:
     report_state: ReportState = "pending"
     result: str | None = field(default=None, repr=False)
     delivery: DeliveryState = field(default_factory=DeliveryState)
+    waiting: QueuedStart | None = field(default=None, repr=False)
+    started_at: datetime | None = None
 
     @property
     def task_id(self) -> str:
@@ -124,6 +137,8 @@ class Investigation:
     @property
     def occupies_slot(self) -> bool:
         """Reserve capacity through worker exit and the first frame of any owed report."""
+        if self.waiting is not None:
+            return False
         return not self.execution_done or not (
             self.delivery.delivered or self.failed_without_report
         )
@@ -140,6 +155,7 @@ class InvestigationSnapshot:
     resumed_from: int | None
     targets: TargetKeys
     created_at: datetime
+    started_at: datetime | None
     retired_at: datetime
     reason: str
     execution_done: bool
@@ -269,7 +285,7 @@ class InvestigationRegistry:
 
     def mark_submitted(self, ref: InvestigationRef, result: str) -> None:
         """Keep the final output, including a possible failure explanation."""
-        if entry := self.get(ref):
+        if (entry := self.get(ref)) and not entry.waiting:
             entry.report_state = "submitted"
             entry.result = result
 
@@ -296,6 +312,7 @@ class InvestigationRegistry:
                 resumed_from=entry.resumed_from,
                 targets=entry.targets,
                 created_at=entry.created_at,
+                started_at=entry.started_at,
                 retired_at=datetime.now(UTC),
                 reason=reason,
                 execution_done=entry.execution_done,

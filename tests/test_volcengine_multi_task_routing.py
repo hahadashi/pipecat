@@ -47,7 +47,7 @@ def test_invalid_capacity(raw):
 
 
 class Conversation(Session):
-    def __init__(self, capacity=2, *, multi_task_changes=True, parallel_starts=False):
+    def __init__(self, capacity=2, *, multi_task_changes=True, parallel_starts=False, max_queued=0):
         async def run(*args, **kwargs):
             await asyncio.Event().wait()
 
@@ -60,6 +60,7 @@ class Conversation(Session):
             max_concurrent=capacity,
             multi_task_changes=multi_task_changes,
             parallel_starts=parallel_starts,
+            max_queued=max_queued,
         )
         self.front.cancel_task.side_effect = cancel
         self.user = InvestigationUserAggregator(

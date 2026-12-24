@@ -40,6 +40,15 @@ class StartBatch:
         status = first["status"]
         if status == "delegated":
             labels = [receipt["investigation_ref"] for receipt in self.receipts.values()]
+            queued = [
+                r["investigation_ref"]
+                for r in self.receipts.values()
+                if r.get("execution_state") == "queued"
+            ]
+            if queued:
+                started = labels[: len(labels) - len(queued)]
+                running = " 和 ".join(started) + " 已启动，" if started else ""
+                return f"调查已受理，{running}{'、'.join(queued)} 已排队，有空位会依次启动。"
             if len(labels) == 1:
                 return f"调查已受理，编号是 {labels[0]}，查好后我会汇报。"
             count = "两" if len(labels) == 2 else str(len(labels))
@@ -47,6 +56,14 @@ class StartBatch:
             return f"{count}项调查都已受理，编号是 {names}，我会分别汇报。"
         if status == "investigation_limit_reached":
             available = first["available"]
+            if "queue_available" in first:
+                waiting = first["queue_available"]
+                return (
+                    f"目前能启动 {available} 项，还能排队 {waiting} 项。"
+                    "这次都没受理，想优先查哪几项？"
+                    if available + waiting
+                    else "调查和排队名额都满了，这次没有受理。"
+                )
             if not available:
                 return "目前调查名额已满，新的调查还没启动，也没有排队。"
             if available == 1:

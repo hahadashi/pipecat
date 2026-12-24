@@ -25,7 +25,9 @@ flowchart TD
     Coordinator -->|可选补派| Manager
     Manager <-->|登记 · 校验 · 归档| Registry("通话内任务注册表")
     Manager -.->|实验模式 · 汇总新建回执| TTS
-    Manager --> Harness("InvestigationHarness")
+    Manager -->|立即启动| Harness("InvestigationHarness")
+    Manager -->|可选 · 已受理待执行| FIFO("按受理顺序等待")
+    FIFO -->|名额释放| Harness
     Harness <-->|工具事件与汇报| Worker("后台 Worker · 独立上下文")
     Worker <-->|代码调查| Git("GitHub 只读工具")
     Worker <-->|网页调查| Web("Brave MCP 或 HTTP API")
@@ -44,7 +46,7 @@ flowchart TD
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class STT,LLM,TTS,History,Context front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class Manager,Registry,Harness,Worker,Evidence task
+    class Manager,Registry,Harness,Worker,Evidence,FIFO task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
     class Gate decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
@@ -86,7 +88,9 @@ flowchart TD
     D -->|操作、请求与任务引用| M("调查管理器校验")
     R -.->|GitHub 插话且漏派| C("协调器复核原请求")
     C -->|resume 或 revise 且符合条件| M
-    M -->|受理新版本| H("Harness")
+    M -->|立即启动| H("Harness")
+    M -->|启用等待队列且暂时满额| J("已受理 · 等待执行")
+    J -->|按受理顺序补位| H
     M -->|默认模式 · 解释回执| P
     M -->|实验模式 · 本地汇总新建回执| O
     M -->|重试暂停的汇报| B
@@ -106,7 +110,7 @@ flowchart TD
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
     class F,S,A,R front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
-    class D,M,H,W,G,E task
+    class D,M,H,W,G,E,J task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
     class B decision
     linkStyle default stroke:#8195AE,stroke-width:1.6px
@@ -523,7 +527,7 @@ flowchart LR
 
 ### 4.2.1 多任务受理与生命周期
 
-**开放范围。** [工作台入口](../../examples/voice/volcengine-cascade.py)从 `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT` 读取每通电话的调查名额。默认 `1` 保留 [4.0 的受理规则](#阶段-40-单任务受理规则)，显式设为 `2` 开启[双任务前台](#423-前台委派与任务引用)。修改后重启，通话中不能切换。底层管理器只接受整数 1 和 2。
+**开放范围。** [工作台入口](../../examples/voice/volcengine-cascade.py)从 `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT` 读取每通电话的调查名额。默认 `1` 保留 [4.0 的受理规则](#阶段-40-单任务受理规则)，显式设为 `2` 开启[双任务前台](#423-前台委派与任务引用)。修改后重启，通话中不能切换。底层管理器只接受整数 1 和 2。下图是默认不开启排队的路径。[4.3.3.2 等待队列](#任务等待队列与调度器)可额外受理尚未启动的任务。
 
 例如，第一轮让后台分析一笔 GitHub 提交，第二轮要求另外做一项网页调研。双任务模式下，两次独立的 `start` 可以分别启动 A、B。两项都查 GitHub 或都查网页也适用。若 B 先查完，A 仍能继续运行，两个版本的结论各自保存。
 
@@ -544,24 +548,25 @@ flowchart LR
     class RA,RB,O result
 ```
 
-**一个名额对应一项尚在执行或仍欠用户汇报的调查。** [注册表](../../examples/voice/volcengine_investigation_registry.py)按 `task_id` 和 `version` 校验身份。更大的版本号只代表较晚受理。每个 Worker 拥有自己的上下文、缓存、证据和预算。通话共享的播放尝试继续按播放对象确认首帧。
+**已启动的调查仍在执行或还欠用户汇报时，占一个执行名额。** [注册表](../../examples/voice/volcengine_investigation_registry.py)按 `task_id` 和 `version` 校验身份。更大的版本号只代表较晚受理。每个 Worker 拥有自己的上下文、缓存、证据和预算。通话共享的播放尝试继续按播放对象确认首帧。
 
 | 双任务模式下 A 的状态 | A 占用调查名额 | A 的记录如何处理 |
 | --- | --- | --- |
+| 已受理，正在排队 | 否 | 只占一个等待位，保留编号和目标 |
 | Worker 尚未退出，包括已开播但仍在生成或清理 | 是 | 等待 Worker 结束，保留已确认的首帧 |
 | 执行结束，结论在途、暂存、合成中或因无声暂停 | 是 | 保留待交付结果。指定重试仅重新交付原稿 |
 | 执行结束，已发出服务端首帧，正在播报 | 否 | 允许新建，保留 A 的播放记录，继续独占播报通道 |
 | 执行结束，首帧后播完或被打断 | 否 | 归档一次，迟到的首帧和结束回调失效 |
 | 退出时没有提交任何汇报 | 否 | 归档为失败。若已提交失败说明，仍按待交付结果处理 |
-| 明确取消或成功替换 | 否 | 撤销指定版本，归档并异步清理。其他任务继续 |
+| 明确取消或成功替换 | 默认不占。启用排队后，未退出的 Worker 仍占用 | 撤销指定版本，归档并异步清理。其他任务继续 |
 
-例如 A 已结束执行、正在播报，B 仍在查，此时 C 可以受理。注册表会暂时同时保留 A、B、C，只有 B 和 C 占用调查名额。因此用 `occupies_slot` 统计占用，不能用注册表长度。通话内最多保留 10 项只读历史，退出时撤销所有活动引用、清空历史并等待本地取消完成。
+例如 A 已结束执行、正在播报，B 仍在查，此时 C 可以受理。注册表会暂时同时保留 A、B、C，只有 B 和 C 占用调查名额。调度器按活动记录的 `occupies_slot` 和排队模式下仍在清理的旧 Worker 统计占用。通话内最多保留 10 项只读历史，退出时撤销所有活动引用、清空历史并等待本地取消完成。
 
 **请求如何生效**
 
-- **新建。** 同一次前台推理的旧请求仍须通过话轮和请求快照检查。两个名额均占用时返回 `investigation_limit_reached`，不触发澄清、不消耗版本，也不排队。
+- **新建。** 同一次前台推理的旧请求仍须通过话轮和请求快照检查。默认关闭排队时，两个名额均占用则返回 `investigation_limit_reached`，不触发澄清、不消耗版本，也不排队。
 - **修改。** 内部调用 `delegate(params, target_ref=ref)` 时由程序传入已解析的引用。双任务模式下，取消、改查和重试都要求指定引用。有任务但缺少引用时返回 `investigation_target_required`，无任务时返回 `no_investigation`，过期引用返回 `stale_request`。不能仅凭任务类型、序号或最新版本修改记录。
-- **替换。** 可复用被替换任务占用的名额。若该任务已释放名额，必须重新检查容量。目标校验和新 Worker 调度都成功后才切换记录。失败时保留原调查。取消 A 时保留 B 仍绑定的已验证目标。
+- **替换。** 排队关闭时可复用被替换任务占用的名额。若该任务已释放名额，必须重新检查容量。目标校验和新 Worker 调度都成功后才切换记录。失败时保留原调查。取消 A 时保留 B 仍绑定的已验证目标。
 - **自动补派。** 双任务模式下只要还有登记中的调查，协调器就返回 `occupied`。即使有空位也不把同一意图自动当成第二项调查。
 
 ### 4.2.2 多结果交付调度
@@ -620,7 +625,7 @@ sequenceDiagram
 | `1`（缺省） | `off` | 校验后直接操作 | 校验指定目标后操作 |
 | `1` | `single` | 校验后询问一次 | 校验指定目标后询问一次 |
 
-[注册表](../../examples/voice/volcengine_investigation_registry.py)里的有效调查在尚未发出汇报首帧且没有无结果失败时可以变更。已查完但仍在等待播报的报告也计入。正在播报的任务可能尚未结束执行，仍占名额，但已不在这个候选集合里。名额、可变更目标和播放通道各自判断。
+[注册表](../../examples/voice/volcengine_investigation_registry.py)里的有效调查在尚未发出汇报首帧且没有无结果失败时可以变更。已受理的排队任务、已查完但仍在等待播报的报告也计入。正在播报的任务可能尚未结束执行，仍占名额，但已不在这个候选集合里。名额、可变更目标和播放通道各自判断。
 
 设为 `0` 后，用户开口时和执行前必须有同一个唯一目标，比较任务 ID 和版本。开口时有两项，即使转写期间只剩一项，本轮也不执行取消或改查。前台从本轮的工具参数中移除这两个选项，管理器同时拒绝越过提示词的调用。拒绝多项中的变更时返回 `multi_task_change_disabled`。下一轮重新取快照。新建、查进度、暂停后的重播、语音打断及挂断清理继续按各自的规则处理。
 
@@ -650,7 +655,7 @@ flowchart TD
     V -->|是| O{"操作"}
     O -->|独立新建| A{"请求、目标和名额均符合？"}
     A -->|否| N("未启动，不排队")
-    A -->|是| G("按调用顺序注册并启动")
+    A -->|是| G("按顺序注册 · 立即启动或排队")
     N --> P
     O -->|改查或取消| B{"变更开关允许本轮操作？"}
     B -->|否| K("说明限制，保留原调查")
@@ -675,7 +680,7 @@ flowchart TD
 
 | 操作 | 双任务下的输入 | 生效条件与结果 |
 | --- | --- | --- |
-| `start` | 新业务和完整请求，省略 `investigation_ref` | 只在有空位时受理，返回 `delegated`、业务和新编号。满额返回 `investigation_limit_reached`，不排队、不覆盖。 |
+| `start` | 新业务和完整请求，省略 `investigation_ref` | 可用名额足够时返回 `delegated`、业务和新编号。启用排队时区分立即启动和等待。合计不足则返回 `investigation_limit_reached`，保留已有调查。 |
 | `replace` | 旧 `investigation_ref`、新业务和完整请求 | 旧引用仍有效，且满足[替换规则](#421-多任务受理与生命周期)。成功回执同时给出 `replaced_ref` 和新编号。 |
 | `cancel` | 旧 `investigation_ref` | 只撤销指定调查。只有 `cancelled` 回执能确认取消。 |
 | `retry_delivery` | 旧 `investigation_ref` | 仅对有完整稿且因无音频而暂停的汇报安排重播，不重做调查。 |
@@ -692,11 +697,39 @@ flowchart TD
 
 1. **收齐调用。** [流式处理](../../examples/voice/volcengine_multi_start.py)按调用索引拼接分片。截断、缺少索引、调用 ID 重复、参数 JSON 损坏或重复键、混入变更或其他工具时，整组不下发，不截取有效前缀。含委派的响应不播报模型附带文字。单次取消、改查和重播沿用原处理流程。
 2. **一起校验。** [管理器](../../examples/voice/volcengine_investigations.py)通过 `StartBatch` 共享本次响应的调用表。第一个回调复核话轮和推理快照，再逐项检查业务、参数和目标。每项使用原候选信息的独立副本。同业务规范化请求重复、校验后请求重复或目标重叠，整批拒绝。单项需要澄清且有空位时，保留原始候选供下一轮纠正。多项校验失败不改写原来的选择。
-3. **按剩余名额决定是否受理。** 调用数不受两个名额的解析限制。若全部新建需要的名额超过可用数，每项都返回 `investigation_limit_reached` 和 `available`。有空位则询问优先级，满额则说明未启动、未排队。三项请求遇到两个空位时，三项均未启动。保留已有调查，拒绝不消耗编号。
-4. **注册后启动。** [注册表](../../examples/voice/volcengine_investigation_registry.py)以 `prepare_batch` 暂拟连续编号，所有 Worker 在同一启动信号上等待。`register_batch` 成功后才放行。任一创建或注册失败，撤销所有暂拟 Worker。受理后，各自独立执行、失败和[交付](#422-多结果交付调度)。
+3. **按剩余名额决定是否受理。** 调用数不受两个名额的解析限制。若全部新建需要的名额超过可用数，每项都返回 `investigation_limit_reached` 和 `available`。有空位则询问优先级，满额则说明未启动、未排队。默认关闭排队时，三项请求遇到两个空位，三项均未启动。保留已有调查，拒绝不消耗编号。
+4. **注册后启动。** [注册表](../../examples/voice/volcengine_investigation_registry.py)以 `prepare_batch` 暂拟连续编号，本批需要立即执行的 Worker 在同一启动信号上等待。`register_batch` 成功后才放行。任一创建或注册失败，撤销所有暂拟 Worker。受理后，各自独立执行、失败和[交付](#422-多结果交付调度)。
 5. **逐项回执，一次反馈。** 每个原生回调按调用 ID 返回自己的真实结果，回调顺序不影响任务编号。原生聚合器触发回执处理时，核对当前话轮、全部调用 ID 和实际回执内容。齐全后本地生成一次反馈，单项也无需再请求模型。重复回调不会再次执行。新话轮可打断反馈，已受理任务保留，迟到回执不补播。
 
-**适用边界。** 开关默认关闭。开启时仍需容量为 2 且单次确认为 `off`，没有执行等待队列，名额释放条件不变。前台可调用工具的首轮响应仍须收齐后再决定是否播报，普通问答也可能等到流结束。模型漏调工具、误把多份报告合成一项或只输出口头承诺时，程序无法凭空补齐任务。[离线回归](PROGRESS.md#通用委派受理回归)与[早期真人验收](PROGRESS.md#同轮双委派真人验收)分别记录。
+**适用边界。** 开关默认关闭。开启时仍需容量为 2 且单次确认为 `off`，等待队列另行配置，名额释放条件不变。前台可调用工具的首轮响应仍须收齐后再决定是否播报，普通问答也可能等到流结束。模型漏调工具、误把多份报告合成一项或只输出口头承诺时，程序无法凭空补齐任务。[离线回归](PROGRESS.md#通用委派受理回归)与[早期真人验收](PROGRESS.md#同轮双委派真人验收)分别记录。
+
+#### 任务等待队列与调度器
+
+**4.3.3.2 · 默认关闭。** 在 `parallel` 下把 [`VOLCENGINE_INVESTIGATION_MAX_QUEUED`](README.md#任务等待队列) 设为正整数。同轮新建按模型调用索引排列，跨轮按受理顺序排列。每通电话的[调度器](../../examples/voice/volcengine_investigation_scheduler.py)直接读取活动注册表中的等待记录。等待任务有固定的编号、原话轮、已校验的请求和目标，不创建 Worker，不占执行名额。挂断即清空，不跨通话恢复。
+
+```mermaid
+flowchart LR
+    A("整批新建已通过参数和目标校验") --> B{"执行和等待名额合计够用？"}
+    B -->|否| C("整批拒绝 · 保留已有任务")
+    B -->|是| D("按顺序注册 · 统一反馈")
+    D -->|有执行名额| E("启动 Worker")
+    D -->|其余| F("等待队列")
+    F -->|按顺序补位| E
+    E -->|执行退出| G{"已送首帧或无需汇报？"}
+    G -->|否| H("继续占位，等待首帧")
+    H -->|首帧送出| J("释放名额")
+    G -->|是| J
+    J -.->|复查队首| F
+    classDef job fill:#E0F6EE,stroke:#59B399,color:#115344
+    classDef check fill:#FFF3D7,stroke:#DFA849,color:#774407
+    class D,E,F,J job
+    class B,G check
+```
+
+- **受理与回执。** 已有队首优先。新的一批只要超过空闲执行名额与剩余等待位之和，就整批拒绝，返回 `available` 和 `queue_available`，不消耗编号。调度或注册阶段失败会撤销本批临时 Worker。成功时每项均为 `delegated`，`execution_state` 区分受理当时的 `running` 和 `queued`。当前排位以最新任务表为准。
+- **自动补位。** Worker 退出和汇报首帧都触发复查，两个条件齐备才能释放有报告的名额。无需等待播完，也无需用户再开口。补位沿用原任务身份和目标，不重新校验新话轮的候选，不重新委派。若首帧前打断或合成无声，原结论继续占位。补位本身不抢播，结果仍按[就绪顺序](#422-多结果交付调度)逐份交付。
+- **变更与退出。** 沿用[变更开关](#多任务变更开关)和引用校验。取消排队项只移除该项，后续编号不变。取消运行项立即撤销其交付权，等 Worker 清理退出才补位。改查不进入等待队列，也不能抢占已有等待项的名额。替换仍在运行的任务需要额外空位，名额不足时保留原任务。自动补派不排队。
+- **异常。** 无报告失败在退出后腾出名额。已受理的排队任务若创建 Worker 失败，只归档该任务，记录失败并尝试通知页面，继续调度下一项。未设置排队超时。如果两个名额都在等首帧，队列也会等待。执行退出即释放名额及待交付结果积压控制留给 4.3.3.3。
 
 #### 后续演进 · 按展示列表解析序号（未实施）
 
@@ -1244,6 +1277,8 @@ flowchart TD
 | [volcengine_confirmation_policy.py](../../examples/voice/volcengine_confirmation_policy.py) | 前台实验与评测共用的提议、目标和答复复核逻辑。 |
 | [volcengine_authorization.py](../../scripts/volcengine_authorization.py) | 仅供评测。构造分阶段工具输入，使用独立状态机对比原话复核、结构校验和有限确认。 |
 | [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则用于[对照脚本](../../scripts/volcengine-task-benchmark.py)和单次确认前台。 |
+| [volcengine_investigation_scheduler.py](../../examples/voice/volcengine_investigation_scheduler.py) | 计算可用名额、按受理顺序选择等待任务、跟踪撤销后仍在清理的 Worker。 |
+| [volcengine_multi_start.py](../../examples/voice/volcengine_multi_start.py) | 收齐同轮调用并按各项受理回执汇总一次语音反馈。 |
 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 通话内任务引用、执行与交付记录、有效性校验和历史快照。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、确认后执行、版本与话轮校验、操作回执、前台结果交付与共享播报通道。 |
 | [volcengine_output_guard.py](../../examples/voice/volcengine_output_guard.py) | 前台和后台的流式 DSML 拦截、澄清问句检查和兜底。 |

@@ -51,6 +51,7 @@ from volcengine_investigation_routing import (
     DUAL_TASK_INSTRUCTIONS,
     enable_parallel_starts,
     investigation_capacity,
+    investigation_queue_capacity,
     multi_start_enabled,
     multi_task_changes,
     restrict_changes,
@@ -379,7 +380,7 @@ class RoutingLLM(GuardedLLM):
             and messages
             and isinstance(messages[0].get("content"), str)
         ):
-            enable_parallel_starts(params)
+            enable_parallel_starts(params, max_queued=self.investigation.max_queued)
         confirmation = getattr(self.investigation, "confirmation", None)
         if confirmation and self.investigation.inference_current():
             self._confirmation_request.set(confirmation.configure(params, change_blocker=blocker))
@@ -529,6 +530,9 @@ async def run_bot(
             )
             for name, task in tasks.items()
         }
+        parallel = multi_start_enabled(
+            os.environ, capacity=max_concurrent, confirmation=confirmation_mode
+        )
         investigation = InvestigationManager(
             llm,
             assistant_aggregator,
@@ -536,9 +540,8 @@ async def run_bot(
             max_concurrent=max_concurrent,
             confirmation_mode=confirmation_mode,
             multi_task_changes=allow_changes,
-            parallel_starts=multi_start_enabled(
-                os.environ, capacity=max_concurrent, confirmation=confirmation_mode
-            ),
+            parallel_starts=parallel,
+            max_queued=investigation_queue_capacity(os.environ, parallel_starts=parallel),
         )
         llm.investigation = investigation
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
@@ -590,6 +593,8 @@ async def run_bot(
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
 
     if investigation is not None:
+        if investigation.max_queued:
+            investigation.publish_receipt = worker.rtvi.send_server_message
         if investigation.confirmation:
             investigation.attach_confirmation_worker(
                 worker, publish=worker.rtvi.send_server_message
@@ -981,12 +986,14 @@ async def load_tools(*, definitions=None):
         if tasks:
             capacity = investigation_capacity(os.environ)
             mode = task_confirmation_mode(os.environ, capacity=capacity)
+            parallel = multi_start_enabled(os.environ, capacity=capacity, confirmation=mode)
             logger.info(
-                "Voice studio investigation_capacity={} confirmation_mode={} multi_task_changes={} parallel_starts={}",
+                "Voice studio investigation_capacity={} confirmation_mode={} multi_task_changes={} parallel_starts={} max_queued={}",
                 capacity,
                 mode,
                 int(multi_task_changes(os.environ)),
-                int(multi_start_enabled(os.environ, capacity=capacity, confirmation=mode)),
+                int(parallel),
+                investigation_queue_capacity(os.environ, parallel_starts=parallel),
             )
         tools = ToolsSchema(standard_tools=[managed_mcp_tool(t) for t in tools.standard_tools])
         yield tools, tasks

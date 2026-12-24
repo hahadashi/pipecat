@@ -268,6 +268,7 @@ def main():
     if env.get("VOLCENGINE_BACKEND_AGENT") == "1":
         from volcengine_investigation_routing import (
             investigation_capacity,
+            investigation_queue_capacity,
             multi_start_enabled,
             multi_task_changes,
             task_confirmation_mode,
@@ -277,10 +278,11 @@ def main():
             capacity = investigation_capacity(env)
             multi_task_changes(env)
             confirmation = task_confirmation_mode(env, capacity=capacity)
-            multi_start_enabled(env, capacity=capacity, confirmation=confirmation)
+            parallel = multi_start_enabled(env, capacity=capacity, confirmation=confirmation)
+            queued = investigation_queue_capacity(env, parallel_starts=parallel)
         except ValueError as exc:
             sys.exit(str(exc))
-        print(f"每通电话的后台调查名额上限为 {capacity}。")
+        print(f"每通电话的后台调查名额上限为 {capacity}，最多排队 {queued} 项。")
     if env.get("BRAVE_API_KEY", "").strip():
         try:
             node_entrypoint()

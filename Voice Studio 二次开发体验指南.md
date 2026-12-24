@@ -24,7 +24,7 @@
 .\scripts\voice-studio\setup-windows.ps1
 ```
 
-安装脚本会创建独立的 Python 环境 `.venv`。如果根目录还没有 `.env`，脚本会从 [env.example](env.example) 复制 Voice Studio 的 10 组共 34 项配置，密钥和令牌留空。已有 `.env` 不会被覆盖，升级时可对照[换机配置说明](docs/voice-studio/README.md#新电脑的调查配置)补齐缺项。
+安装脚本会创建独立的 Python 环境 `.venv`。如果根目录还没有 `.env`，脚本会从 [env.example](env.example) 复制 Voice Studio 的 10 组共 35 项配置，密钥和令牌留空。已有 `.env` 不会被覆盖，升级时可对照[换机配置说明](docs/voice-studio/README.md#新电脑的调查配置)补齐缺项。
 
 ## 2. 配置语音和模型
 
@@ -132,7 +132,9 @@ VOLCENGINE_BACKEND_AGENT=1
 
 **要一次说出两项调查**，按[同轮多项委派](docs/voice-studio/README.md#同轮多项委派)设置 `VOLCENGINE_MULTI_START_MODE=parallel`，容量设为 2，确认模式保持 `off`，重启后把步骤 ① 和 ② 连起来说，最后加上“两份结果分别汇报”。预期收到两个任务编号和一句受理确认。回到分轮测试或开启单次确认前，先把该开关改回 `off` 并重启。
 
-**体验名额不足**　保持上述实验配置，另开通话说“分别调查北京、上海和深圳最近的科技展览，每个城市给一份报告”。收到优先级询问后说“先查北京和上海，分别汇报”。第一轮不启动、不排队，第二轮应听到两个任务编号。
+**体验名额不足**　保持上述实验配置，确认 `VOLCENGINE_INVESTIGATION_MAX_QUEUED=0`。另开通话说“分别调查北京、上海和深圳最近的科技展览，每个城市给一份报告”。收到优先级询问后说“先查北京和上海，分别汇报”。第一轮不启动、不排队，第二轮应听到两个任务编号。
+
+**体验自动排队**　保持并行委派开启，设置 `VOLCENGINE_INVESTIGATION_MAX_QUEUED=3` 后重启。新开通话重复上面的三城请求。若收到三个编号，前两项应启动，第三项排队。留意工作台中 T3 的“已从队列启动”，无需重复提出第三项。听完三份报告再挂断。结束体验时把等待位恢复为 `0`，再按需关闭并行委派并重启。详见[排队体验说明](docs/voice-studio/README.md#任务等待队列)。
 
 **要体验步骤 ③ 至 ⑤ 的多任务操作**，设 `VOLCENGINE_MULTI_TASK_CHANGES=1`（默认）和 `VOLCENGINE_TASK_CONFIRMATION_MODE=off`。下文另有开启单次确认的体验方式。
 

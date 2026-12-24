@@ -77,11 +77,12 @@
   tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
   tests/test_volcengine_task_topics.py tests/test_volcengine_task_benchmark.py tests/test_volcengine_confirmation.py tests/test_volcengine_intent.py tests/test_volcengine_pending_action.py tests/test_volcengine_authorization.py \
   tests/test_volcengine_continuity.py tests/test_volcengine_task_confirmation.py tests/test_volcengine_confirmation_playback.py \
-  tests/test_volcengine_confirmation_execution.py tests/test_volcengine_multi_start.py tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
+  tests/test_volcengine_confirmation_execution.py tests/test_volcengine_multi_start.py tests/test_volcengine_investigation_queue.py tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
 ```
 
+- [等待队列回归](../../tests/test_volcengine_investigation_queue.py)检查同轮与跨轮顺序、容量、异常回滚、首帧和 Worker 退出的先后顺序、取消清理与挂断。排队期间保留受理编号和目标，不得提前运行 Harness。
 - [委派反馈回归](../../tests/test_volcengine_delegation_feedback.py)使用固定的模型流式输出，经过原生工具调度和前台聚合器，对照模型输入、真实回执、任务表和 TTS 合成请求。搭配[取消问句和挂断测试](PROGRESS.md#423-通话复测与回归)执行。默认命令中已知失败按具体异常标记 `xfail(strict=True)`。用 `--runxfail` 直接检查失败，修复后移除相应标记，保留断言。
 - [交付调度回归](../../tests/test_volcengine_delivery.py)分别在入队前后、首帧前后、TTS 结束和助手停说两种先后顺序下检查唯一通道。覆盖空重述、无声合成、作废草稿、撤销与迟到帧。用原生帧队列验证第二份结论能自动接续。
 - [任务描述回归](../../tests/test_volcengine_task_topics.py)对比观察开启与禁用时的回执和活动任务。主题是非可信数据，禁止写入系统提示词、诊断日志或用作授权。修改[固定样本](../../scripts/voice-studio/task-routing.json)时运行[评测回归](../../tests/test_volcengine_task_benchmark.py)，单独核对错误操作枚举、模型提议、程序放行和实际受理。普通插问单独统计，网络失败整对剔除。

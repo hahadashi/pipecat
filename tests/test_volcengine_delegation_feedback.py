@@ -121,7 +121,8 @@ async def voice(app, request):
         api_key="offline",
         settings=app["OpenAILLMService"].Settings(system_instruction=instructions),
     )
-    parallel_starts = getattr(request, "param", False)
+    mode = getattr(request, "param", False)
+    parallel_starts = bool(mode)
     manager = InvestigationManager(
         llm,
         out,
@@ -129,6 +130,7 @@ async def voice(app, request):
         max_concurrent=2,
         parallel_starts=parallel_starts,
         multi_task_changes=not parallel_starts,
+        max_queued=2 if mode == "queue" else 0,
     )
     llm.investigation = manager
     llm.add_event_handler("on_before_push_frame", out.observe_llm_output)
@@ -351,6 +353,35 @@ async def test_single_start_uses_real_receipt_even_when_it_fills_last_slot(voice
     assert "".join(blocked.speech).count("名额已满") == 1
     blocked.exclude_claim("已经开始")
     assert voice.registry.active_tasks() == active
+
+
+@pytest.mark.parametrize("voice", ["queue"], indirect=True)
+async def test_queued_admissions_speak_once_from_receipts_and_show_actual_state(voice):
+    cities = [dict(WEB, request=f"调查{city}的科技展览") for city in ("北京", "上海", "深圳")]
+    reply = await voice.say("请给三份独立报告。", ("全部启动了。", *cities), local_reply=True)
+    assert len(reply.requests) == 1
+    rules = reply.requests[0]["messages"][0]["content"]
+    assert "另可排队 2 项" in rules and "不排队" not in rules
+    assert "最多同时受理两项" not in rules
+    assert [r["execution_state"] for r in reply.receipts] == ["running", "running", "queued"]
+    assert "".join(reply.speech) == "调查已受理，T1 和 T2 已启动，T3 已排队，有空位会依次启动。"
+    over = await voice.say("再查两项。", (CODE, WEB), local_reply=True)
+    assert len(over.requests) == 1
+    state = over.requests[0]["messages"][0]["content"]
+    assert "T3 web_research" in state and "正在排队，第 1 位，尚未启动" in state
+    assert (
+        over.receipts
+        == [dict(status="investigation_limit_reached", available=0, queue_available=1)] * 2
+    )
+    assert "这次都没受理" in "".join(over.speech)
+    last = await voice.say("那只查代码。", (CODE,), local_reply=True)
+    assert last.receipts[0]["investigation_ref"] == "T4"
+    assert last.receipts[0]["execution_state"] == "queued"
+    assert "T4 已排队" in "".join(last.speech)
+    last.exclude_claim("已启动")
+    full = await voice.say("再查一项。", (WEB,), local_reply=True)
+    assert "".join(full.speech) == "调查和排队名额都满了，这次没有受理。"
+    assert voice.registry.version == 4
 
 
 @pytest.mark.parametrize("voice", [True], indirect=True)

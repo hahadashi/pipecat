@@ -46,6 +46,18 @@ def multi_start_enabled(env: Mapping[str, str], *, capacity: int, confirmation: 
     return value == "parallel"
 
 
+def investigation_queue_capacity(env: Mapping[str, str], *, parallel_starts: bool) -> int:
+    """Validate the optional per-call waiting limit independently of execution capacity."""
+    key = "VOLCENGINE_INVESTIGATION_MAX_QUEUED"
+    raw = env.get(key, "").strip() or "0"
+    if not raw.isascii() or not raw.isdecimal():
+        raise ValueError(f"{key} 仅支持非负整数")
+    limit = int(raw)
+    if limit and not parallel_starts:
+        raise ValueError(f"{key} 大于 0 时要求 VOLCENGINE_MULTI_START_MODE=parallel")
+    return limit
+
+
 def multi_task_changes(env: Mapping[str, str]) -> bool:
     """Allow targeting one of several investigations unless the call opts out."""
     key = "VOLCENGINE_MULTI_TASK_CHANGES"
@@ -94,9 +106,15 @@ _DUAL_RECEIPTS = _START_RECEIPT_RULE + (
 DUAL_TASK_INSTRUCTIONS = _DUAL_START + _DUAL_CHANGE + _DUAL_RECEIPTS
 
 
-def enable_parallel_starts(params: dict) -> None:
+def enable_parallel_starts(params: dict, *, max_queued: int = 0) -> None:
     """Apply after change restrictions, which may have rewritten the dual-task rules."""
     first, *rest = params["messages"]
+    policy = (
+        "名额不足也不要合并或截掉调查，程序按顺序安排启动和排队，合计容量不足时整批不受理。"
+        "queued 表示已受理但尚未启动。查询进度以当前任务表为准。"
+        if max_queued
+        else "名额不足也不要合并或截掉调查，程序统一受理或询问优先级，不排队。"
+    )
     content = (
         first["content"]
         .replace(_START_RECEIPT_RULE, "不能擅自替换。只按实际回执回答。")
@@ -106,11 +124,15 @@ def enable_parallel_starts(params: dict) -> None:
             "结合上文，只补全尚未受理的调查，已受理的不再新建。"
             "每项独立新调查各调用一次 delegate，在同一次模型响应中按用户顺序完整提交，"
             "每次 operation=start，各带一个 task_type 和独立完整的 request。"
-            "名额不足也不要合并或截掉调查，程序统一受理或询问优先级，不排队。"
+            f"{policy}"
             "新建时只输出工具调用，受理反馈由程序播报。"
             "不得混合新建和其他操作，不把否定、询问或改查当成新增。其余情况每轮最多一个操作。",
         )
     )
+    if max_queued:
+        content = content.replace(
+            "最多同时受理两项调查", f"最多同时执行两项调查，另可排队 {max_queued} 项"
+        )
     params["messages"] = [{**first, "content": content}, *rest]
 
 

@@ -13,6 +13,7 @@ from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
+from datetime import UTC, datetime
 from time import monotonic
 from uuid import uuid4
 
@@ -66,8 +67,10 @@ if __package__:
         InvestigationRef,
         InvestigationRegistry,
         InvestigationSnapshot,
+        QueuedStart,
     )
     from .volcengine_investigation_routing import TaskChoice, matches_request, task_labels
+    from .volcengine_investigation_scheduler import InvestigationScheduler
     from .volcengine_multi_start import StartBatch, valid_start
     from .volcengine_pending_action import ActionEnd, PendingTaskAction
     from .volcengine_request_tracker import RequestTracker
@@ -89,8 +92,10 @@ else:
         InvestigationRef,
         InvestigationRegistry,
         InvestigationSnapshot,
+        QueuedStart,
     )
     from volcengine_investigation_routing import TaskChoice, matches_request, task_labels
+    from volcengine_investigation_scheduler import InvestigationScheduler
     from volcengine_multi_start import StartBatch, valid_start
     from volcengine_pending_action import ActionEnd, PendingTaskAction
     from volcengine_request_tracker import RequestTracker
@@ -168,6 +173,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._reservation: _ReportReservation | None = None
         self._attempt: _ReportAttempt | None = None
         self._attempt_number = 0
+        self.on_report_started: Callable[[], None] | None = None
         self.on_playback_finished: Callable[[InvestigationRef], None] | None = None
         self.targets = {}
         self.tracker: RequestTracker | None = None
@@ -656,7 +662,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
     def _eligible_delivery(self, frame: InvestigationResultFrame) -> DeliveryState | None:
         """Validate again at each queue boundary, including the last hop into TTS."""
         entry = self.registry.get(frame.ref)
-        if entry is None:
+        if entry is None or entry.waiting:
             investigation_harness.log_benchmark_event(frame.task_id, "dropped")
             logger.info("investigation version={} event=result_dropped", frame.version)
             return None
@@ -823,6 +829,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
             entry.delivery.playback_state = "playing"
             entry.delivery.retry_requested = False
             self._log_playback(attempt, "delivered")
+            if self.on_report_started:
+                self.on_report_started()
             self._check_prompt_target()
 
     def _finish_playback(self, playback: AudioPlayback | None) -> None:
@@ -1204,6 +1212,7 @@ class InvestigationManager:
         confirmation_mode: str = "off",
         multi_task_changes: bool = True,
         parallel_starts: bool = False,
+        max_queued: int = 0,
     ):
         """Supervise independent investigations within one voice session.
 
@@ -1215,6 +1224,7 @@ class InvestigationManager:
             confirmation_mode: Enable single-question routing in dual mode.
             multi_task_changes: Allow changing one of several undelivered investigations.
             parallel_starts: Group independent starts from one foreground response.
+            max_queued: Additional waiting places, disabled by default.
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
@@ -1222,6 +1232,8 @@ class InvestigationManager:
             raise ValueError("Unknown task confirmation mode")
         if parallel_starts and (max_concurrent != 2 or confirmation_mode != "off"):
             raise ValueError("Parallel starts require two slots and confirmation off")
+        if type(max_queued) is not int or max_queued < 0 or (max_queued and not parallel_starts):
+            raise ValueError("max_queued must be non-negative and requires parallel starts")
         self.parallel_starts = parallel_starts
         self._batch_scope: ContextVar[StartBatch | None] = ContextVar("start_batch", default=None)
         self._batch_reply: tuple[int, StartBatch] | None = None
@@ -1244,8 +1256,12 @@ class InvestigationManager:
         aggregator.tracker = RequestTracker.for_harnesses(harnesses)
         aggregator.on_playback_finished = self._retire_finished if max_concurrent > 1 else None
         self.registry = aggregator.registry
+        self._scheduler = InvestigationScheduler(
+            self.registry, concurrent=max_concurrent, max_queued=max_queued
+        )
+        aggregator.on_report_started = self._dispatch_waiting if max_queued else None
         self._confirmation_worker: PipelineWorker | None = None
-        self._publish_receipt: Callable[[dict], Awaitable[None]] | None = None
+        self.publish_receipt: Callable[[dict], Awaitable[None]] | None = None
         self._verified_selection: _VerifiedSelection | None = None
         self.confirmation = aggregator.confirmation = (
             SingleConfirmation(
@@ -1272,7 +1288,7 @@ class InvestigationManager:
         """Connect this call's one-shot decisions to its own worker and receipt channel."""
         if self.confirmation and not self.registry.closed:
             self._confirmation_worker = worker
-            self._publish_receipt = publish
+            self.publish_receipt = publish
             self.confirmation.on_decision = self._handle_confirmation
 
     def change_blocker(self, ref: InvestigationRef | None = None) -> str | None:
@@ -1419,61 +1435,108 @@ class InvestigationManager:
             receipt.get("investigation_ref"),
             receipt.get("replaced_ref"),
         )
-        if self._publish_receipt:
-            message = self._send_receipt(feedback, receipt)
+        self._post_receipt(turn.number, feedback.text, receipt)
+        return ConfirmationDecision(reason, receipt=receipt)
+
+    def _post_receipt(self, turn: int, text: str, receipt: dict) -> None:
+        if self.publish_receipt:
+            message = self._send_receipt(turn, text, receipt)
             try:
-                task = self._frontend.create_task(
-                    message, name=f"confirmation-receipt-{turn.number}"
-                )
-            except Exception as error:
+                task = self._frontend.create_task(message, name=f"task-receipt-{turn}")
+            except (Exception, asyncio.CancelledError) as error:
                 message.close()
                 logger.warning(
-                    "task_confirmation event=receipt_schedule_failed error={}", type(error).__name__
+                    "investigation event=receipt_schedule_failed error={}", type(error).__name__
                 )
             else:
                 self._cleanup.add(task)
                 task.add_done_callback(self._cleanup.discard)
-        return ConfirmationDecision(reason, receipt=receipt)
 
-    async def _send_receipt(self, feedback: ConfirmationFeedback, receipt: dict) -> None:
+    async def _send_receipt(self, turn: int, text: str, receipt: dict) -> None:
         """A stalled client must not delay speech or hold up call teardown."""
-        if not self._publish_receipt or self.registry.closed:
+        if not self.publish_receipt or self.registry.closed:
             return
         try:
             async with asyncio.timeout(2):
-                await self._publish_receipt(
+                await self.publish_receipt(
                     {
                         "type": "voice-task-receipt",
-                        "turn": feedback.turn,
+                        "turn": turn,
                         "result": receipt,
-                        "text": feedback.text,
+                        "text": text,
                     }
                 )
         except Exception as error:
-            logger.warning(
-                "task_confirmation event=receipt_send_failed error={}", type(error).__name__
-            )
+            logger.warning("investigation event=receipt_send_failed error={}", type(error).__name__)
 
-    def _available_slots(self) -> int:
-        return self._max_concurrent - sum(e.occupies_slot for e in self.registry.active_tasks())
+    @property
+    def max_queued(self) -> int:
+        """Number of additional investigations this call may accept for later execution."""
+        return self._scheduler.max_queued
+
+    def _dispatch_waiting(self) -> None:
+        """Promote live admissions synchronously, never repeating validation or acceptance."""
+        while ready := self._scheduler.ready():
+            for entry in ready:
+                wait_ms = round((monotonic() - entry.waiting.since) * 1000)
+                gate = asyncio.Event()
+                try:
+                    self._schedule(entry.waiting.parent, entry, gate)
+                except (Exception, asyncio.CancelledError) as exc:
+                    # A later scheduling failure cannot roll back acknowledged siblings.
+                    self.registry.mark_failed(entry.ref)
+                    self.registry.invalidate(entry.ref, "failed")
+                    entry.waiting = None
+                    logger.warning(
+                        "investigation version={} event=queue_start_failed type={}",
+                        entry.version,
+                        type(exc).__name__,
+                    )
+                    investigation_harness.log_benchmark_event(entry.task_id, "queue_start_failed")
+                    self._post_receipt(
+                        entry.origin_turn,
+                        "排队后启动失败。",
+                        {"status": "start_failed", **self._reference_receipt(entry)},
+                    )
+                    continue
+                entry.waiting = None
+                self._track_worker(entry)
+                gate.set()
+                investigation_harness.log_benchmark_event(
+                    entry.task_id, "queue_started", version=entry.version, wait_ms=wait_ms
+                )
+                logger.info(
+                    "investigation version={} event=queue_started wait_ms={}",
+                    entry.version,
+                    wait_ms,
+                )
+                self._post_receipt(
+                    entry.origin_turn,
+                    "已从队列启动。",
+                    {"status": "started", **self._reference_receipt(entry)},
+                )
 
     def _admission_blocker(self) -> str | None:
         """Count occupied slots independently of records retained for playback."""
-        occupied = [entry for entry in self.registry.active_tasks() if entry.occupies_slot]
-        if len(occupied) < self._max_concurrent:
+        if self._scheduler.capacity().immediate:
             return None
         if self._max_concurrent > 1:
             return "investigation_limit_reached"
         return (
             "investigation_in_progress"
-            if not occupied[0].execution_done
+            if not self.registry.current.execution_done
             else "investigation_delivery_pending"
         )
 
     def _retire_finished(self, ref: InvestigationRef) -> None:
         """Worker exit and playback completion can arrive in either order."""
         entry = self.registry.get(ref)
-        if not entry or entry.occupies_slot or entry.delivery.playback_state == "playing":
+        if (
+            not entry
+            or entry.waiting
+            or entry.occupies_slot
+            or entry.delivery.playback_state == "playing"
+        ):
             return
         reason = "failed" if entry.failed_without_report else "completed"
         self.registry.invalidate(ref, reason)
@@ -1634,7 +1697,7 @@ class InvestigationManager:
         )
 
     def _start_batch(self, parent: PipelineWorker, calls: tuple[dict, ...]) -> tuple[dict, ...]:
-        """Validate against one target snapshot and start all workers or none."""
+        """Validate one snapshot and publish all immediate and waiting admissions or none."""
 
         def refuse(status: str, **details) -> tuple[dict, ...]:
             logger.info(
@@ -1647,7 +1710,10 @@ class InvestigationManager:
                     tracker.reset("dismissed")
             return tuple({"status": status, **details} for _ in calls)
 
-        available = self._available_slots()
+        if self.max_queued:
+            # A worker may already be done with its callback still pending.
+            self._dispatch_waiting()
+        capacity = self._scheduler.capacity()
         requests = []
         selections = []
         fingerprints = set()
@@ -1671,7 +1737,7 @@ class InvestigationManager:
                 if refusal:
                     # A single ambiguous request can be corrected in the next turn. A full
                     # channel or a rejected group must not hold up an existing report.
-                    if len(calls) == 1 and available and draft.ask_now:
+                    if len(calls) == 1 and capacity.immediate and draft.ask_now:
                         target.correction_source = draft.correction_source
                         target.clarify(refusal["reason"])
                         return refuse(**refusal)
@@ -1691,8 +1757,9 @@ class InvestigationManager:
             seen_targets.update(targets)
             requests.append((kind, request, targets))
 
-        if len(calls) > available:
-            return refuse("investigation_limit_reached", available=available)
+        if not capacity.fits(len(calls)):
+            details = {"queue_available": capacity.waiting} if self.max_queued else {}
+            return refuse("investigation_limit_reached", available=capacity.immediate, **details)
         gate = asyncio.Event()
         entries = ()
         try:
@@ -1700,9 +1767,12 @@ class InvestigationManager:
                 tuple((kind, request) for kind, request, _ in requests),
                 origin_turn=self._aggregator.current_turn,
             )
-            for entry, (_, _, targets) in zip(entries, requests, strict=True):
+            for index, (entry, (_, _, targets)) in enumerate(zip(entries, requests, strict=True)):
                 entry.targets = targets
-                self._schedule(parent, entry, gate)
+                if index < capacity.immediate:
+                    self._schedule(parent, entry, gate)
+                else:
+                    entry.waiting = QueuedStart(parent)
             self.registry.register_batch(entries)
         except (Exception, asyncio.CancelledError) as exc:
             for entry in entries:
@@ -1719,7 +1789,7 @@ class InvestigationManager:
             # Independent queries must not leave the last target as the implicit focus.
             self.targets[kind].bind(draft.bound, draft.selected if len(selections) == 1 else None)
         self._reset_request_state("start")
-        for entry in entries:
+        for entry in entries[: capacity.immediate]:
             self._track_worker(entry)
         gate.set()
         if tracker := self._aggregator.tracker:
@@ -1737,6 +1807,11 @@ class InvestigationManager:
             tracker.reset("accepted")
         for entry in entries:
             self._log_accepted(entry, "start")
+            if entry.waiting:
+                logger.info("investigation version={} event=queued", entry.version)
+                investigation_harness.log_benchmark_event(
+                    entry.task_id, "queued", version=entry.version
+                )
         logger.info(
             "investigation event=multi_start_accepted versions={} count={}",
             ",".join(str(e.version) for e in entries),
@@ -1869,17 +1944,22 @@ class InvestigationManager:
         hint = "".join(target.hint() for target in self.targets.values())
         if self.dual_mode:
             entries = self.registry.active_tasks()
-            available = self._available_slots()
-            states = "".join(
-                f"\n{entry.ref.label} {entry.task_type} 调查（版本 {entry.version}，发起话轮 {entry.origin_turn}）"
-                + ("已结束执行。" if entry.execution_done else "正在执行。")
-                + ("占名额。" if entry.occupies_slot else "已释放名额。")
-                + self._aggregator.playback_hint(entry.ref)
-                for entry in entries
-            )
+            capacity = self._scheduler.capacity()
+            queue = f"还可排队 {capacity.waiting} 项。" if self.max_queued else ""
+            states = ""
+            position = 0
+            for entry in entries:
+                states += f"\n{entry.ref.label} {entry.task_type} 调查（版本 {entry.version}，发起话轮 {entry.origin_turn}）"
+                if entry.waiting:
+                    position += 1
+                    states += f"正在排队，第 {position} 位，尚未启动。"
+                else:
+                    states += "已结束执行。" if entry.execution_done else "正在执行。"
+                    states += "占名额。" if entry.occupies_slot else "已释放名额。"
+                    states += self._aggregator.playback_hint(entry.ref)
             return (
                 f"\n本通电话累计受理 {self.registry.version} 项，仅以下活动编号可操作。"
-                f"当前任务表：容量 {self._max_concurrent}，后台调查可用名额 {available}。"
+                f"当前任务表：容量 {self._max_concurrent}，后台调查可用名额 {capacity.immediate}。{queue}"
                 + (states or "无活动调查。")
                 + self._retired_task_hint()
                 + "\n"
@@ -1905,11 +1985,11 @@ class InvestigationManager:
         """Revoke one exact admission. Only disconnect can revoke the whole session."""
         if reason == "disconnected":
             self._batch_reply = None
+            self.publish_receipt = None
         if reason == "disconnected" and self.confirmation:
             self._aggregator.interrupt_prompt()
             self.confirmation.close()
             self._confirmation_worker = None
-            self._publish_receipt = None
             self._verified_selection = None
         if self.registry.closed:
             return None
@@ -1973,6 +2053,8 @@ class InvestigationManager:
             "investigation version={} event=invalidated reason={}", previous.version, reason
         )
         investigation_harness.log_benchmark_event(previous.task_id, "invalidated", reason=reason)
+        self._scheduler.detaching(previous)
+        previous.waiting = None
         self._discard(previous)
         if previous.task is not None and not previous.execution_done:
             # Keep normal turn processing non-blocking. Only call teardown waits for cleanup.
@@ -1981,6 +2063,8 @@ class InvestigationManager:
             )
             self._cleanup.add(stopping)
             stopping.add_done_callback(self._cleanup.discard)
+        if self.max_queued and not self.registry.closed:
+            self._dispatch_waiting()
 
     async def delegate(
         self, params: FunctionCallParams, *, target_ref: InvestigationRef | None = None
@@ -2047,9 +2131,17 @@ class InvestigationManager:
                 properties=FunctionCallResultProperties(run_llm=False),
             )
             return
+        if self.max_queued and operation == "start":
+            (receipt,) = self._start_batch(params.pipeline_worker, (params.arguments,))
+            await params.result_callback(receipt)
+            return
         target = self.targets.get(task_type)
         # Replacing a playing report that already released its slot needs a free slot too.
         needs_slot = operation == "start" or not target_entry or not target_entry.occupies_slot
+        # In queue mode a live replacement cannot bypass the FIFO or borrow a
+        # still-running worker's slot before cancellation has actually completed.
+        if self.max_queued and target_entry and not target_entry.execution_done:
+            needs_slot = True
         if needs_slot and (blocker := self._admission_blocker()):
             # A rejected start must not open a new target clarification that
             # would also prevent the existing report from being released.
@@ -2107,6 +2199,8 @@ class InvestigationManager:
         result = {"status": "delegated", "version": investigation.version}
         if self.dual_mode:
             result.update(self._reference_receipt(investigation))
+            if self.max_queued:
+                result["execution_state"] = "queued" if investigation.waiting else "running"
             if previous:
                 result["replaced_ref"] = previous.ref.label
         return result
@@ -2235,6 +2329,7 @@ class InvestigationManager:
             investigation.task = self._frontend.create_task(
                 work, f"investigation-{investigation.version}"
             )
+            investigation.started_at = datetime.now(UTC)
         except (Exception, asyncio.CancelledError):
             work.close()
             raise
@@ -2242,7 +2337,13 @@ class InvestigationManager:
     def _track_worker(self, investigation: Investigation):
         if self._max_concurrent > 1:
             ref = investigation.ref
-            investigation.task.add_done_callback(lambda _: self._retire_finished(ref))
+
+            def finished(_):
+                self._retire_finished(ref)
+                if self.max_queued:
+                    self._dispatch_waiting()
+
+            investigation.task.add_done_callback(finished)
 
     @staticmethod
     def _log_accepted(investigation: Investigation, operation: str, recovery=None):

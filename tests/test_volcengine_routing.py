@@ -201,15 +201,18 @@ async def test_change_limit_is_separate_from_capacity_and_confirmation(
 
 
 @pytest.mark.asyncio
-async def test_dual_call_enables_parallel_starts_independently(offline_bot, monkeypatch):
+@pytest.mark.parametrize("waiting", [0, 3])
+async def test_dual_call_enables_parallel_starts_independently(offline_bot, monkeypatch, waiting):
     setup, _, call = offline_bot
     monkeypatch.setenv("VOLCENGINE_INVESTIGATION_MAX_CONCURRENT", "2")
     monkeypatch.setenv("VOLCENGINE_MULTI_TASK_CHANGES", "0")
     monkeypatch.setenv("VOLCENGINE_TASK_CONFIRMATION_MODE", "off")
     monkeypatch.setenv("VOLCENGINE_MULTI_START_MODE", "parallel")
+    monkeypatch.setenv("VOLCENGINE_INVESTIGATION_MAX_QUEUED", str(waiting))
     await call(AsyncMock())
     manager = setup["RoutingLLM"].return_value.investigation
     assert manager.parallel_starts and manager.limit_changes and manager.confirmation is None
+    assert manager.max_queued == waiting
 
 
 @pytest.mark.asyncio
