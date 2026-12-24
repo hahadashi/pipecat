@@ -8,7 +8,7 @@
 
 import asyncio
 import json
-from collections.abc import Awaitable, Callable
+from collections.abc import Awaitable, Callable, Coroutine
 from contextlib import contextmanager
 from contextvars import ContextVar
 from copy import deepcopy
@@ -69,7 +69,12 @@ if __package__:
         InvestigationSnapshot,
         QueuedStart,
     )
-    from .volcengine_investigation_routing import TaskChoice, matches_request, task_labels
+    from .volcengine_investigation_routing import (
+        DEFAULT_MAX_PENDING_REPORTS,
+        TaskChoice,
+        matches_request,
+        task_labels,
+    )
     from .volcengine_investigation_scheduler import InvestigationScheduler
     from .volcengine_multi_start import StartBatch, valid_start
     from .volcengine_pending_action import ActionEnd, PendingTaskAction
@@ -94,7 +99,12 @@ else:
         InvestigationSnapshot,
         QueuedStart,
     )
-    from volcengine_investigation_routing import TaskChoice, matches_request, task_labels
+    from volcengine_investigation_routing import (
+        DEFAULT_MAX_PENDING_REPORTS,
+        TaskChoice,
+        matches_request,
+        task_labels,
+    )
     from volcengine_investigation_scheduler import InvestigationScheduler
     from volcengine_multi_start import StartBatch, valid_start
     from volcengine_pending_action import ActionEnd, PendingTaskAction
@@ -173,7 +183,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._reservation: _ReportReservation | None = None
         self._attempt: _ReportAttempt | None = None
         self._attempt_number = 0
-        self.on_report_started: Callable[[], None] | None = None
+        self.on_delivery_changed: Callable[[], None] | None = None
         self.on_playback_finished: Callable[[InvestigationRef], None] | None = None
         self.targets = {}
         self.tracker: RequestTracker | None = None
@@ -829,8 +839,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
             entry.delivery.playback_state = "playing"
             entry.delivery.retry_requested = False
             self._log_playback(attempt, "delivered")
-            if self.on_report_started:
-                self.on_report_started()
+            if self.on_delivery_changed:
+                self.on_delivery_changed()
             self._check_prompt_target()
 
     def _finish_playback(self, playback: AudioPlayback | None) -> None:
@@ -858,6 +868,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if state.paused:
             self._log_playback(attempt, "retry_paused")
         self._defer_unheard(attempt, state)
+        if state.paused and self.on_delivery_changed:
+            self.on_delivery_changed()
 
     def _interrupt_report(self, *, invalidated: bool = False) -> None:
         # The audio track consumes and confirms synchronously on this same loop.
@@ -923,10 +935,12 @@ class InvestigationAggregator(LLMAssistantAggregator):
             return False
         entry.delivery.retry_requested = True
         entry.delivery.playback_state = "pending"
+        if self.on_delivery_changed:
+            self.on_delivery_changed()
         logger.info("investigation version={} event=result_retry_requested", ref.version)
         return True
 
-    def playback_hint(self, ref: InvestigationRef) -> str:
+    def playback_hint(self, ref: InvestigationRef, *, parallel: bool = False) -> str:
         """Give the model the known delivery state without inferring client audibility."""
         entry = self.registry.get(ref)
         if entry is None:
@@ -939,6 +953,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
                 return "汇报已开播，服务端播放已结束。"
             return "汇报已经开播。"
         if state.paused:
+            if parallel:
+                return "汇报未能开播，已暂停自动重试。仅明确要求重播才用 retry_delivery。"
             return (
                 "上次汇报连续未能开播，已保留结论并暂停自动重试。用户询问进度或要求新调查时，"
                 "说明情况并询问要重播还是放弃。只有用户明确要求重播才用 retry_delivery。"
@@ -946,6 +962,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if state.playback_state == "unplayed":
             return "汇报合成未产生音频，尚未开播。"
         if state.has_pending_conclusion:
+            if parallel:
+                return "结论由程序安排播报，勿重复汇报。"
             if self._held_for_confirmation(ref):
                 return "调查已完成，结论暂存，正在等待用户确认变更。不要提前汇报。"
             return (
@@ -955,6 +973,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
             )
         if self._attempt and self._attempt.ref == ref and self._attempt.mode == "foreground_llm":
             return "本次正在转述调查结论，请直接汇报。"
+        if parallel:
+            return "汇报尚未开播。"
         return "汇报尚未开播。若用户询问进度，请如实说明执行状态，保留待播结论，勿重复调查或汇报。"
 
 
@@ -1213,6 +1233,7 @@ class InvestigationManager:
         multi_task_changes: bool = True,
         parallel_starts: bool = False,
         max_queued: int = 0,
+        max_pending_reports: int = DEFAULT_MAX_PENDING_REPORTS,
     ):
         """Supervise independent investigations within one voice session.
 
@@ -1225,6 +1246,7 @@ class InvestigationManager:
             multi_task_changes: Allow changing one of several undelivered investigations.
             parallel_starts: Group independent starts from one foreground response.
             max_queued: Additional waiting places, disabled by default.
+            max_pending_reports: In parallel mode, reserve one report per launch until first audio.
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
@@ -1234,6 +1256,8 @@ class InvestigationManager:
             raise ValueError("Parallel starts require two slots and confirmation off")
         if type(max_queued) is not int or max_queued < 0 or (max_queued and not parallel_starts):
             raise ValueError("max_queued must be non-negative and requires parallel starts")
+        if type(max_pending_reports) is not int or max_pending_reports < 1:
+            raise ValueError("max_pending_reports must be a positive integer")
         self.parallel_starts = parallel_starts
         self._batch_scope: ContextVar[StartBatch | None] = ContextVar("start_batch", default=None)
         self._batch_reply: tuple[int, StartBatch] | None = None
@@ -1257,9 +1281,14 @@ class InvestigationManager:
         aggregator.on_playback_finished = self._retire_finished if max_concurrent > 1 else None
         self.registry = aggregator.registry
         self._scheduler = InvestigationScheduler(
-            self.registry, concurrent=max_concurrent, max_queued=max_queued
+            self.registry,
+            concurrent=max_concurrent,
+            max_queued=max_queued,
+            max_pending_reports=max_pending_reports if parallel_starts else None,
         )
-        aggregator.on_report_started = self._dispatch_waiting if max_queued else None
+        aggregator.on_delivery_changed = self._refresh_schedule if parallel_starts else None
+        self._status_task: asyncio.Task | None = None
+        self._status_dirty = False
         self._confirmation_worker: PipelineWorker | None = None
         self.publish_receipt: Callable[[dict], Awaitable[None]] | None = None
         self._verified_selection: _VerifiedSelection | None = None
@@ -1440,34 +1469,50 @@ class InvestigationManager:
 
     def _post_receipt(self, turn: int, text: str, receipt: dict) -> None:
         if self.publish_receipt:
-            message = self._send_receipt(turn, text, receipt)
-            try:
-                task = self._frontend.create_task(message, name=f"task-receipt-{turn}")
-            except (Exception, asyncio.CancelledError) as error:
-                message.close()
-                logger.warning(
-                    "investigation event=receipt_schedule_failed error={}", type(error).__name__
-                )
-            else:
-                self._cleanup.add(task)
-                task.add_done_callback(self._cleanup.discard)
+            payload = {"type": "voice-task-receipt", "turn": turn, "result": receipt, "text": text}
+            self._post_to_studio(self._send_to_studio(payload), f"task-receipt-{turn}")
 
-    async def _send_receipt(self, turn: int, text: str, receipt: dict) -> None:
+    def _post_to_studio(self, message: Coroutine, name: str) -> asyncio.Task | None:
+        try:
+            task = self._frontend.create_task(message, name=name)
+        except (Exception, asyncio.CancelledError) as error:
+            message.close()
+            logger.warning(
+                "investigation event=receipt_schedule_failed error={}", type(error).__name__
+            )
+            return None
+        self._cleanup.add(task)
+        task.add_done_callback(self._cleanup.discard)
+        return task
+
+    async def _send_to_studio(self, payload: dict) -> None:
         """A stalled client must not delay speech or hold up call teardown."""
         if not self.publish_receipt or self.registry.closed:
             return
         try:
             async with asyncio.timeout(2):
-                await self.publish_receipt(
-                    {
-                        "type": "voice-task-receipt",
-                        "turn": turn,
-                        "result": receipt,
-                        "text": text,
-                    }
-                )
+                await self.publish_receipt(payload)
         except Exception as error:
             logger.warning("investigation event=receipt_send_failed error={}", type(error).__name__)
+
+    def _notify_status(self) -> None:
+        """Coalesce changes for a slow display. Never queue a separate task for every event."""
+        if self.parallel_starts and self.publish_receipt and not self.registry.closed:
+            self._status_dirty = True
+            if not self._status_task or self._status_task.done():
+                self._status_task = self._post_to_studio(
+                    self._flush_status(), "investigation-status"
+                )
+
+    async def _flush_status(self) -> None:
+        while self._status_dirty and not self.registry.closed:
+            self._status_dirty = False
+            await self._send_to_studio(self._scheduler.studio_status())
+
+    def _refresh_schedule(self) -> None:
+        if self.max_queued and not self.registry.closed:
+            self._dispatch_waiting()
+        self._notify_status()
 
     @property
     def max_queued(self) -> int:
@@ -1531,17 +1576,13 @@ class InvestigationManager:
     def _retire_finished(self, ref: InvestigationRef) -> None:
         """Worker exit and playback completion can arrive in either order."""
         entry = self.registry.get(ref)
-        if (
-            not entry
-            or entry.waiting
-            or entry.occupies_slot
-            or entry.delivery.playback_state == "playing"
-        ):
-            return
-        reason = "failed" if entry.failed_without_report else "completed"
-        self.registry.invalidate(ref, reason)
-        self._discard(entry)
-        investigation_harness.log_benchmark_event(entry.task_id, "retired", reason=reason)
+        if entry and entry.can_retire:
+            reason = "failed" if entry.failed_without_report else "completed"
+            self.registry.invalidate(ref, reason)
+            self._discard(entry)
+            investigation_harness.log_benchmark_event(entry.task_id, "retired", reason=reason)
+        # A detached worker may also be the one that just freed a physical slot.
+        self._refresh_schedule()
 
     def tool(self) -> FunctionSchema:
         """Build the frontend's structured investigation tool."""
@@ -1701,7 +1742,10 @@ class InvestigationManager:
 
         def refuse(status: str, **details) -> tuple[dict, ...]:
             logger.info(
-                "investigation event=multi_start_refused reason={} count={}", status, len(calls)
+                "investigation event=multi_start_refused reason={} count={} report_limited={}",
+                status,
+                len(calls),
+                int(details.get("reason") == "report_backlog"),
             )
             if tracker := self._aggregator.tracker:
                 if status == "clarification_required":
@@ -1759,6 +1803,8 @@ class InvestigationManager:
 
         if not capacity.fits(len(calls)):
             details = {"queue_available": capacity.waiting} if self.max_queued else {}
+            if self._scheduler.workload().report_limited:
+                details["reason"] = "report_backlog"
             return refuse("investigation_limit_reached", available=capacity.immediate, **details)
         gate = asyncio.Event()
         entries = ()
@@ -1817,6 +1863,7 @@ class InvestigationManager:
             ",".join(str(e.version) for e in entries),
             len(entries),
         )
+        self._notify_status()
         return tuple(self._delegated(entry, None) for entry in entries)
 
     async def _delegate_from_inference(self, params: FunctionCallParams):
@@ -1939,6 +1986,23 @@ class InvestigationManager:
             f"\n本轮提到的 {record.ref.label} {state}，不能操作。直接说明原任务状态，不调用工具。"
         )
 
+    def _investigation_hint(self, entry: Investigation) -> str:
+        """Keep execution and speech distinct, including streaming before worker exit."""
+        if not self.parallel_starts:
+            state = "已结束执行。" if entry.execution_done else "正在执行。"
+            state += "占名额。" if entry.occupies_slot else "已释放名额。"
+        elif entry.failed_without_report:
+            return "未提交报告，正在退出。"
+        elif entry.execution_done:
+            state = "执行已结束，已释放执行名额。"
+            if entry.reserves_report:
+                state += "已完成待汇报。"
+        elif entry.delivery.delivered or entry.report_state == "submitted":
+            state = "已产生汇报，执行仍在收尾。"
+        else:
+            state = "正在执行。"
+        return state + self._aggregator.playback_hint(entry.ref, parallel=self.parallel_starts)
+
     def routing_state(self) -> str:
         """Describe current execution without injecting user text into system instructions."""
         hint = "".join(target.hint() for target in self.targets.values())
@@ -1946,6 +2010,18 @@ class InvestigationManager:
             entries = self.registry.active_tasks()
             capacity = self._scheduler.capacity()
             queue = f"还可排队 {capacity.waiting} 项。" if self.max_queued else ""
+            if self.parallel_starts:
+                load = self._scheduler.workload()
+                queue += (
+                    f"执行空位 {load.free_workers}，正在清理 {load.stopping} 项。"
+                    f"已完成待汇报 {load.pending} 项，含执行中预留共 {load.reserved}/{self._scheduler.max_pending_reports}。"
+                    "可用名额指可立即启动的数量。已完成待汇报的任务无需重新调查。"
+                )
+                if load.report_limited:
+                    queue += "未开播汇报的预留限制了新任务启动。"
+                    if self.max_queued:
+                        queue += "排队任务会自动补位。"
+
             states = ""
             position = 0
             for entry in entries:
@@ -1954,9 +2030,7 @@ class InvestigationManager:
                     position += 1
                     states += f"正在排队，第 {position} 位，尚未启动。"
                 else:
-                    states += "已结束执行。" if entry.execution_done else "正在执行。"
-                    states += "占名额。" if entry.occupies_slot else "已释放名额。"
-                    states += self._aggregator.playback_hint(entry.ref)
+                    states += self._investigation_hint(entry)
             return (
                 f"\n本通电话累计受理 {self.registry.version} 项，仅以下活动编号可操作。"
                 f"当前任务表：容量 {self._max_concurrent}，后台调查可用名额 {capacity.immediate}。{queue}"
@@ -2063,8 +2137,7 @@ class InvestigationManager:
             )
             self._cleanup.add(stopping)
             stopping.add_done_callback(self._cleanup.discard)
-        if self.max_queued and not self.registry.closed:
-            self._dispatch_waiting()
+        self._refresh_schedule()
 
     async def delegate(
         self, params: FunctionCallParams, *, target_ref: InvestigationRef | None = None
@@ -2131,18 +2204,20 @@ class InvestigationManager:
                 properties=FunctionCallResultProperties(run_llm=False),
             )
             return
-        if self.max_queued and operation == "start":
+        if self.parallel_starts and operation == "start":
             (receipt,) = self._start_batch(params.pipeline_worker, (params.arguments,))
             await params.result_callback(receipt)
             return
         target = self.targets.get(task_type)
-        # Replacing a playing report that already released its slot needs a free slot too.
-        needs_slot = operation == "start" or not target_entry or not target_entry.occupies_slot
-        # In queue mode a live replacement cannot bypass the FIFO or borrow a
-        # still-running worker's slot before cancellation has actually completed.
-        if self.max_queued and target_entry and not target_entry.execution_done:
-            needs_slot = True
-        if needs_slot and (blocker := self._admission_blocker()):
+        if operation == "replace" and target_entry and self.dual_mode:
+            blocker = (
+                None if self._scheduler.can_replace(target_entry) else "investigation_limit_reached"
+            )
+        elif operation == "start" or not target_entry or not target_entry.occupies_slot:
+            blocker = self._admission_blocker()
+        else:
+            blocker = None
+        if blocker:
             # A rejected start must not open a new target clarification that
             # would also prevent the existing report from being released.
             if self._max_concurrent == 1:
@@ -2311,6 +2386,7 @@ class InvestigationManager:
                 )
             tracker.reset("resumed" if recovery else "accepted")
         self._log_accepted(investigation, operation, recovery)
+        self._notify_status()
         return investigation
 
     def _schedule(
@@ -2339,9 +2415,16 @@ class InvestigationManager:
             ref = investigation.ref
 
             def finished(_):
+                if self.parallel_starts and not self.registry.closed:
+                    investigation_harness.log_benchmark_event(
+                        ref.task_id,
+                        "worker_exited",
+                        version=ref.version,
+                        pending_report=bool(
+                            self.registry.is_active(ref) and investigation.reserves_report
+                        ),
+                    )
                 self._retire_finished(ref)
-                if self.max_queued:
-                    self._dispatch_waiting()
 
             investigation.task.add_done_callback(finished)
 
@@ -2412,7 +2495,7 @@ class InvestigationManager:
                 emit=publish,
             )
             # The harness must submit a final result before returning. Without one
-            # there will be no first-frame callback to release this slot.
+            # there will be no first-frame callback to release its report reservation.
             if self._max_concurrent > 1 and self.registry.mark_failed(ref):
                 logger.warning("investigation version={} event=missing_report", version)
         except (Exception, asyncio.CancelledError):

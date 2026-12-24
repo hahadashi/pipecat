@@ -209,10 +209,27 @@ async def test_dual_call_enables_parallel_starts_independently(offline_bot, monk
     monkeypatch.setenv("VOLCENGINE_TASK_CONFIRMATION_MODE", "off")
     monkeypatch.setenv("VOLCENGINE_MULTI_START_MODE", "parallel")
     monkeypatch.setenv("VOLCENGINE_INVESTIGATION_MAX_QUEUED", str(waiting))
+    monkeypatch.setenv("VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS", "5")
+    worker_type = setup["PipelineWorker"]
+    connected = []
+
+    async def on_started(worker, _frame):
+        manager = setup["RoutingLLM"].return_value.investigation
+        connected.append(manager.publish_receipt == worker.rtvi.send_server_message)
+
+    def make_worker(*args, **kwargs):
+        worker = worker_type(*args, **kwargs)
+        worker.add_event_handler("on_pipeline_started", on_started)
+        return worker
+
+    monkeypatch.setitem(setup, "PipelineWorker", make_worker)
     await call(AsyncMock())
     manager = setup["RoutingLLM"].return_value.investigation
     assert manager.parallel_starts and manager.limit_changes and manager.confirmation is None
     assert manager.max_queued == waiting
+    assert "预留共 0/5" in manager.routing_state()
+    assert connected == [True]
+    assert manager.registry.closed and manager.publish_receipt is None
 
 
 @pytest.mark.asyncio

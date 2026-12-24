@@ -24,7 +24,7 @@
 | 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
 | 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 35 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 36 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
 
 若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
 
@@ -45,6 +45,7 @@
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
 | `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT` | 每通电话默认 `1`，设置 `2` 并重启后启用[双任务委派](DESIGN.md#423-前台委派与任务引用)。空值按 `1` 处理，开启后台时其他值会阻止启动。 |
 | `VOLCENGINE_INVESTIGATION_MAX_QUEUED` | 每通电话额外可等待的调查数。缺省、空值或 `0` 关闭。正整数要求 `parallel`。见[任务等待队列](#任务等待队列)。 |
+| `VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS` | `parallel` 模式每通电话已启动且尚未开播的调查上限。包含执行中预留和暂停待重播的报告。缺省、空值按 `4`，只接受正整数。 |
 | `VOLCENGINE_MULTI_START_MODE` | 默认 `off`，按话轮分别委派。实验值 `parallel` 对同一响应内的新建一起校验、反馈一次。要求容量为 2、单次确认关闭。见[同轮多项委派](#同轮多项委派)。 |
 | `VOLCENGINE_MULTI_TASK_CHANGES` | 双任务下设为 `0`，仅允许取消或改查从开口到操作时均为唯一目标的同一项调查。设为 `1` 允许从多项中指定目标。缺省或空值沿用 `1`。不改变并发名额、查询进度、重播和单任务配置。 |
 | `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。容量为 2 时可显式选择 [`single` 单次确认](#42432-c-确认后执行与回执)，确认后会真实取消或改查。容量为 1 时仍关闭。仅支持 `off` 和 `single`。 |
@@ -141,7 +142,7 @@ VOLCENGINE_MULTI_TASK_CHANGES=0
 VOLCENGINE_TASK_CONFIRMATION_MODE=off
 ```
 
-[双任务受理](DESIGN.md#421-多任务受理与生命周期)需要显式配置 `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2`。服务启动日志 `Voice studio investigation_capacity=2` 表示已启用。按[双任务对白](../../Voice%20Studio%20二次开发体验指南.md#体验双任务)分轮委派。工作台回执 `T2` 对应本通电话 `version=2`，`T2 → T3` 表示成功改查。排查时用 `manager.registry.active_tasks()` 枚举记录，按 `entry.occupies_slot` 统计活动记录占用，排队开启时还要计入正在取消清理的 Worker，用 `manager.registry.get(ref)` 查询指定调查。满额时模型可能直接说明未启动，实际尝试新建时，默认模式记录 `event=start_blocked`，实验模式记录 `event=multi_start_refused`。发现 `event=target_required` 时，核对原话、候选任务和工具编号。
+[双任务受理](DESIGN.md#421-多任务受理与生命周期)需要显式配置 `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2`。服务启动日志 `Voice studio investigation_capacity=2` 表示已启用。按[双任务对白](../../Voice%20Studio%20二次开发体验指南.md#体验双任务)分轮委派。工作台回执 `T2` 对应本通电话 `version=2`，`T2 → T3` 表示成功改查。排查时用 `manager.registry.active_tasks()` 枚举记录，默认模式按 `entry.occupies_slot` 统计占用，`parallel` 模式分别检查 `entry.executing`、正在取消清理的 Worker 和 `entry.reserves_report`，用 `manager.registry.get(ref)` 查询指定调查。满额时模型可能直接说明未启动，实际尝试新建时，默认模式记录 `event=start_blocked`，实验模式记录 `event=multi_start_refused`。发现 `event=target_required` 时，核对原话、候选任务和工具编号。
 
 [任务编号](DESIGN.md#通话内固定编号)按整通电话累计，和话轮、播放先后、当前列表位置无关。T1 退出后，“第一项”仍指 T1。若助手直接说明已结束，可没有工具事件。若模型仍尝试操作，核对 `stale_request` 等拒绝回执和 T2 的后续状态，确认它未被取消、替换或重播。
 
@@ -185,13 +186,14 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 
 ### 同轮多项委派
 
-4.3.3.1 实验模式需要开启后台调查并配置对应工具。在 `.env` 中设置下面四项后重启，检查启动日志中的 `parallel_starts=1`。为单独体验新建，可另设 `VOLCENGINE_MULTI_TASK_CHANGES=0`，限制在多项调查间取消或改查。
+实验模式需要开启后台调查并配置对应工具。在 `.env` 中设置下面五项后重启，检查启动日志中的 `parallel_starts=1`。为单独体验新建，可另设 `VOLCENGINE_MULTI_TASK_CHANGES=0`，限制在多项调查间取消或改查。
 
 ```dotenv
 VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2
 VOLCENGINE_TASK_CONFIRMATION_MODE=off
 VOLCENGINE_MULTI_START_MODE=parallel
 VOLCENGINE_INVESTIGATION_MAX_QUEUED=0
+VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS=4
 ```
 
 每组用新通话，按实际工具调用数核对。只有 `delegated` 表示受理成功。每项保留独立回执，同一批只反馈一次。
@@ -204,17 +206,18 @@ VOLCENGINE_INVESTIGATION_MAX_QUEUED=0
 | 已有一项在查时说“再查北京和上海的科技展览，各给我一份报告。” | 两次新建都被拒绝，提示只剩一个名额。原调查继续。 |
 
 - 查 `event=multi_start_accepted` 的 `versions`、`count`，或 `event=multi_start_refused` 的 `reason`、`count`。调用流异常看 `event=multi_start_invalid_stream`。要求多份报告却只有一次调用，需另查模型是否合并了需求。
-- 实验模式可能延迟普通问答首播。恢复 `VOLCENGINE_MULTI_START_MODE=off` 后重启即可回退，双任务容量仍可保留。切换到单任务或 `single` 确认前也需关闭实验模式。详见[技术边界](DESIGN.md#同轮多项委派)。
+- 实验模式可能延迟普通问答首播。将等待位设为 `0` 并恢复 `VOLCENGINE_MULTI_START_MODE=off` 后重启即可回退，双任务容量仍可保留。切换到单任务或 `single` 确认前也需关闭实验模式。详见[技术边界](DESIGN.md#同轮多项委派)。
 
 ### 任务等待队列
 
-在[同轮多项委派](#同轮多项委派)配置上，只把 `VOLCENGINE_INVESTIGATION_MAX_QUEUED` 改成 `3`，重启后核对 `parallel_starts=1 max_queued=3`。这表示每通电话有 2 个执行名额和 3 个额外等待位。回退时先将等待位改回 `0`，再按需关闭 `parallel`。非法值或配置冲突会阻止启用后台调查的服务启动。
+在[同轮多项委派](#同轮多项委派)配置上，把 `VOLCENGINE_INVESTIGATION_MAX_QUEUED` 改成 `3`，重启后核对 `parallel_starts=1 max_queued=3 max_pending_reports=4`。每通电话有 2 个执行位、3 个等待位。已启动且未开播的调查最多 4 项，包含执行中的预留。非法值或配置冲突会阻止启用后台调查的服务启动。
 
 1. 新通话说“北京、上海、深圳的科技展览分别调查，每个城市一份报告”。模型发出三次新建时，T1、T2 启动，T3 排队。助手只确认一次。也可以分轮提出三项调查。
-2. 留意页面的“受理时排队”和后续“已从队列启动”。前两项中任一项执行结束且已发出汇报首帧，T3 自动启动。首帧前插话会推迟释放名额。三份报告按就绪顺序播报，不保证按编号播报。
-3. 已有两项运行、三项等待时，再提出一项新调查，预期不受理。若一次新建超出剩余总名额，整批均不受理。未识别出的意图不会自动补入队列。
+2. 在前两项调查期间插问“给我讲一段一分钟左右的睡前故事”。前台说话时，后台可以继续查。若此时一项已退出，T3 即可启动。工作台可能同时显示 T1 待汇报、T2 和 T3 执行中。留意“已从队列启动”。三份报告按就绪顺序依次播报，先查完的可以先说。
+3. 要验证积压保护，可以把 `VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS` 临时调为 `2` 后重启，重复三城请求。若两项都已结束执行但尚未开播，T3 仍排队。任一报告发出有效首帧后，T3 即可启动，无需等播完。人工很难每次命中该时间窗口，可用[积压专项测试](../../tests/test_volcengine_investigation_backlog.py)复现。
+4. 若一批新建超过当前可启动数与剩余等待位之和，整批均不受理。日志中 `event=multi_start_refused` 的 `report_limited=1` 表示汇报名额也限制了启动。未被模型拆分的请求不会自动补入队列。
 
-查看[调度规则](DESIGN.md#任务等待队列与调度器)和[离线回归](PROGRESS.md#任务等待队列回归)。排队仅在本次通话内生效。
+工作台顶部显示实时状态，历史工具行保留受理当时的状态。按 `version` 对照 `worker_exited`、`queue_started` 和同一报告的首帧事件。连续无声暂停的调查仍占用汇报名额，可按编号请求重播。挂断清空队列。恢复默认配置时将等待位设为 `0`、汇报上限设为 `4`、并行委派设为 `off` 后重启。单独关闭排队仍保留[执行与交付解耦](DESIGN.md#执行与交付解耦)。见[联合回归](PROGRESS.md#执行与交付联合回归)和[五组真人实测](PROGRESS.md#执行与交付真人验收)。
 
 ### Brave 中文检索排查
 

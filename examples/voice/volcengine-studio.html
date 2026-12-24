@@ -36,6 +36,7 @@ button:focus-visible,a:focus-visible{outline:2px solid var(--green);outline-offs
 .transcript{display:flex;flex-direction:column;min-height:450px;overflow:hidden}
 .transcript header{padding:20px 22px}
 .transcript header button{font-size:13px;padding:5px 10px}
+#investigations{padding:10px 22px;border-bottom:1px solid var(--line);font-size:13px;color:var(--muted);overflow-wrap:anywhere}
 .messages{height:376px;overflow:auto;padding:18px 22px}
 .empty{display:grid;place-items:center;height:100%;color:var(--muted);text-align:center}
 .message{border-left:2px solid #7aa963;margin:0 0 19px;padding:0 0 0 12px;overflow-wrap:anywhere;white-space:pre-wrap}
@@ -72,6 +73,7 @@ a{color:var(--green)}
   </section>
   <section class="panel transcript" aria-label="对话记录">
     <header><h2>对话记录</h2><button id="clear" disabled>清空</button></header>
+    <div id="investigations" role="status" hidden></div>
     <div class="messages" id="messages" role="log" aria-live="polite"><p class="empty">开始通话后，转写与回复会显示在这里。</p></div>
   </section>
 </main>
@@ -113,6 +115,16 @@ function delegateLabel(result) {
   return result.replaced_ref ? `${topic} · ${result.replaced_ref} → ${ref} · ` : `${topic} · ${ref} · `;
 }
 function receive({type, data}) {
+  if (type === "server-message" && data?.type === "voice-investigation-state") {
+    const panel = el("investigations");
+    const groups = [["running", "执行中"], ["waiting", "排队"], ["pending", "待汇报"], ["playing", "播报中"], ["paused", "暂停待重播"]];
+    const parts = groups.filter(([key]) => data[key]?.length).map(([key, title]) => title + " " + data[key].join("、"));
+    if (data.stopping) parts.push("清理中 " + data.stopping + " 项");
+    if (data.report_limited && data.waiting?.length) parts.push("等待汇报开播后补位");
+    panel.textContent = parts.join("　·　");
+    panel.hidden = !parts.length;
+    return;
+  }
   if (type === "server-message" && data?.type === "voice-task-receipt") {
     const row = document.createElement("div");
     row.className = "turn-timing";
@@ -172,6 +184,7 @@ function receive({type, data}) {
         : outcome === "start_failed" ? "启动失败"
         : outcome === "investigation_in_progress" ? "已有调查"
         : outcome === "investigation_delivery_pending" ? "上一项待汇报，本次未启动"
+        : data.result?.reason === "report_backlog" ? "待汇报数量受限，未受理"
         : outcome === "investigation_limit_reached" ? "调查名额不足，未排队"
         : outcome === "multi_task_change_disabled" ? "多项调查期间暂不支持取消或改查"
         : outcome === "investigation_target_required" ? "请明确指定调查"
@@ -226,6 +239,8 @@ function end(active, error = "") {
   active.stream?.getTracks().forEach(track => track.stop());
   active.peer?.close();
   audio.srcObject = null;
+  el("investigations").textContent = "";
+  el("investigations").hidden = true;
   pending = assistant = timingAnchor = null;
   awaitingAssistantTurn = false;
   for (const {status, name, kind} of toolRows.values()) status.textContent = `${kind} · ${name} · 通话已结束`;

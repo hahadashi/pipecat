@@ -63,8 +63,13 @@ def test_fifo_is_the_live_registry_even_before_callbacks_run():
 
 
 @pytest_asyncio.fixture
-async def call():
-    bot = Conversation(parallel_starts=True, max_queued=3, multi_task_changes=False)
+async def call(request):
+    bot = Conversation(
+        parallel_starts=True,
+        max_queued=3,
+        multi_task_changes=False,
+        max_pending_reports=getattr(request, "param", 4),
+    )
     try:
         await bot.say("请分别调查，独立汇报。")
         yield bot
@@ -74,6 +79,14 @@ async def call():
 
 def cities(count):
     return batch(*(dict(SEARCH, request=f"第{i}座城市的展览") for i in range(count)))
+
+
+def receipts(call):
+    return [
+        event.args[0]["result"]
+        for event in call.manager.publish_receipt.await_args_list
+        if event.args[0]["type"] == "voice-task-receipt"
+    ]
 
 
 def started(call):
@@ -109,9 +122,8 @@ async def test_reverse_native_callbacks_commit_in_model_order_or_reject_all(call
 @pytest.mark.asyncio
 @pytest.mark.parametrize("worker_first", [True, False])
 @pytest.mark.parametrize("interrupt", [True, False])
-async def test_promote_only_after_both_exit_and_first_audio_without_waiting_for_stop(
-    call, worker_first, interrupt
-):
+@pytest.mark.parametrize("call", [2, 4], indirect=True)
+async def test_promotion_depends_on_free_worker_and_report_budget(call, worker_first, interrupt):
     emitted, finish = asyncio.Event(), asyncio.Event()
     call.manager.publish_receipt = AsyncMock()
 
@@ -133,18 +145,19 @@ async def test_promote_only_after_both_exit_and_first_audio_without_waiting_for_
         finish.set()
         await a.task
     assert await call.out.accept_speech(frame)
-    assert not c.task and not d.task
+    assert bool(c.task) == (worker_first and call.manager._scheduler.max_pending_reports > 2)
+    assert not d.task
     audio = frame.metadata["audio_playback"]
     audio.mark_started()
     if not worker_first:
-        assert a.occupies_slot and not c.task
+        assert a.executing and not a.reserves_report and not c.task
         finish.set()
         await a.task
     await asyncio.sleep(0)
-    assert a.delivery.playback_state == "playing" and not a.occupies_slot
+    assert a.delivery.playback_state == "playing" and not a.executing
     assert started(call) == [1, 2, 3] and c.started_at and not c.waiting
     assert call.registry.get(a.ref) is a and not d.task
-    assert call.manager.publish_receipt.await_args.args[0]["result"]["investigation_ref"] == "T3"
+    assert receipts(call)[0]["investigation_ref"] == "T3"
     if interrupt:
         await call.interrupt()
     await call.stop_audio(frame)
@@ -154,12 +167,13 @@ async def test_promote_only_after_both_exit_and_first_audio_without_waiting_for_
     assert started(call) == [1, 2, 3] and not d.task
     assert call.registry.active_tasks() == (b, c, d)
     assert call.registry.history[0].ref == a.ref
-    assert call.manager.publish_receipt.await_count == 1
+    assert len(receipts(call)) == 1
 
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("interrupt", [False, True])
-async def test_no_audio_or_interruption_before_first_frame_does_not_release(call, interrupt):
+@pytest.mark.parametrize("call", [2], indirect=True)
+async def test_no_audio_or_interruption_before_first_frame_keeps_reservation(call, interrupt):
     async def run(*args, version, emit, **kwargs):
         if version == 2:
             await emit(InvestigationConclusion("调查结果", spoken_text="结论。"))
@@ -179,7 +193,7 @@ async def test_no_audio_or_interruption_before_first_frame_does_not_release(call
     await call.stop_audio(frame)
     audio.mark_started()
     await asyncio.sleep(0)
-    assert b.occupies_slot and not b.delivery.delivered
+    assert not b.executing and b.reserves_report and not b.delivery.delivered
     assert c.waiting and not c.task and started(call) == [1, 2]
     call.manager.invalidate("cancel", ref=b.ref)
     await asyncio.sleep(0)
@@ -329,9 +343,7 @@ async def test_promoted_worker_setup_failure_advances_fifo_without_losing_siblin
     assert call.registry.active_tasks() == (b, d) and not c.task
     assert call.registry.history[-1].reason == "failed"
     assert started(call) == [1, 2, 4]
-    assert [
-        x.args[0]["result"]["status"] for x in call.manager.publish_receipt.await_args_list
-    ] == ["start_failed", "started"]
+    assert [r["status"] for r in receipts(call)] == ["start_failed", "started"]
 
 
 @pytest.mark.asyncio
@@ -383,7 +395,8 @@ async def test_five_admissions_drain_in_fifo_with_one_output_channel(call):
         assert await call.out.accept_speech(frame)
         frame.metadata["audio_playback"].mark_started()
         await asyncio.sleep(0)
-        assert sum(e.occupies_slot for e in call.registry.active_tasks()) <= 2
+        assert sum(e.executing for e in call.registry.active_tasks()) <= 2
+        assert sum(e.reserves_report for e in call.registry.active_tasks()) <= 4
         prior = frame
     await call.stop_audio(prior)
     assert started(call) == [1, 2, 3, 4, 5]

@@ -56,6 +56,11 @@ class StartBatch:
             return f"{count}项调查都已受理，编号是 {names}，我会分别汇报。"
         if status == "investigation_limit_reached":
             available = first["available"]
+            if first.get("reason") == "report_backlog":
+                total = available + first.get("queue_available", 0)
+                if total:
+                    return f"按待汇报数量上限，目前最多能再受理 {total} 项。这次都没受理，想优先查哪几项？"
+                return "还有待汇报的调查，暂时不能再接新任务。这次没有受理。"
             if "queue_available" in first:
                 waiting = first["queue_available"]
                 return (

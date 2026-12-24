@@ -131,6 +131,7 @@ async def voice(app, request):
         parallel_starts=parallel_starts,
         multi_task_changes=not parallel_starts,
         max_queued=2 if mode == "queue" else 0,
+        max_pending_reports=1 if mode == "limited" else 4,
     )
     llm.investigation = manager
     llm.add_event_handler("on_before_push_frame", out.observe_llm_output)
@@ -353,6 +354,42 @@ async def test_single_start_uses_real_receipt_even_when_it_fills_last_slot(voice
     assert "".join(blocked.speech).count("名额已满") == 1
     blocked.exclude_claim("已经开始")
     assert voice.registry.active_tasks() == active
+
+
+@pytest.mark.parametrize("voice", ["limited"], indirect=True)
+async def test_small_report_limit_on_empty_call_does_not_invent_prior_work(voice):
+    reply = await voice.say("分别调查这两项。", (CODE, WEB), local_reply=True)
+    assert not voice.registry.version and not voice.registry.active_tasks()
+    assert all(r["available"] == 1 and r["reason"] == "report_backlog" for r in reply.receipts)
+    assert "最多能再受理 1 项" in "".join(reply.speech)
+    reply.exclude_claim("还有待汇报的调查")
+
+
+@pytest.mark.parametrize("voice", ["limited"], indirect=True)
+async def test_free_worker_with_no_report_budget_does_not_promise_a_start(voice):
+    await voice.say(CODE["request"], (CODE,), local_reply=True)
+    reply = await voice.say("再查展览。", ("已经开始了。", WEB), local_reply=True)
+    assert len(reply.requests) == 1 and voice.registry.version == 1
+    state = reply.requests[0]["messages"][0]["content"]
+    assert "执行空位 1" in state and "可用名额 0" in state and "预留共 1/1" in state
+    assert "最多同时受理两项" not in state and "排队任务会自动补位" not in state
+    assert reply.receipts == [
+        dict(status="investigation_limit_reached", reason="report_backlog", available=0)
+    ]
+    assert "".join(reply.speech).count("没有受理") == 1
+    reply.exclude_claim("已经开始")
+
+
+@pytest.mark.parametrize("voice", [True], indirect=True)
+async def test_parallel_receipt_followup_does_not_reintroduce_old_admission_rules(voice):
+    await voice.say(CODE["request"], (CODE,), local_reply=True)
+    cancel = dict(operation="cancel", investigation_ref="T2")
+    reply = await voice.say("取消第二项。", (cancel,), ("T2 不存在，没有取消。",))
+    followup = reply.requests[1]
+    assert followup["tool_choice"] == "none"
+    state = followup["messages"][0]["content"]
+    assert "本次只根据工具回执" in state and "最多同时受理两项" not in state
+    assert "每项独立新调查各调用一次" not in state
 
 
 @pytest.mark.parametrize("voice", ["queue"], indirect=True)

@@ -50,6 +50,7 @@ class Session:
         multi_task_changes=True,
         parallel_starts=False,
         max_queued=0,
+        max_pending_reports=4,
     ):
         self.out = InvestigationAggregator(
             LLMContext(), InvestigationRegistry(), queue_speech or AsyncMock()
@@ -70,6 +71,7 @@ class Session:
             multi_task_changes=multi_task_changes,
             parallel_starts=parallel_starts,
             max_queued=max_queued,
+            max_pending_reports=max_pending_reports,
         )
 
     async def submit(self, task_type, operation="start"):

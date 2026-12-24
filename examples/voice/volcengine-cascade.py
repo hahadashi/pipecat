@@ -52,6 +52,7 @@ from volcengine_investigation_routing import (
     enable_parallel_starts,
     investigation_capacity,
     investigation_queue_capacity,
+    investigation_report_capacity,
     multi_start_enabled,
     multi_task_changes,
     restrict_changes,
@@ -376,8 +377,8 @@ class RoutingLLM(GuardedLLM):
                 restrict_changes(params, blocker)
         if (
             getattr(self.investigation, "parallel_starts", False)
-            and params.get("tool_choice") != "none"
             and messages
+            and messages[0].get("role") in ("system", "developer")
             and isinstance(messages[0].get("content"), str)
         ):
             enable_parallel_starts(params, max_queued=self.investigation.max_queued)
@@ -542,6 +543,7 @@ async def run_bot(
             multi_task_changes=allow_changes,
             parallel_starts=parallel,
             max_queued=investigation_queue_capacity(os.environ, parallel_starts=parallel),
+            max_pending_reports=investigation_report_capacity(os.environ),
         )
         llm.investigation = investigation
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
@@ -593,7 +595,7 @@ async def run_bot(
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
 
     if investigation is not None:
-        if investigation.max_queued:
+        if investigation.parallel_starts:
             investigation.publish_receipt = worker.rtvi.send_server_message
         if investigation.confirmation:
             investigation.attach_confirmation_worker(
@@ -987,13 +989,15 @@ async def load_tools(*, definitions=None):
             capacity = investigation_capacity(os.environ)
             mode = task_confirmation_mode(os.environ, capacity=capacity)
             parallel = multi_start_enabled(os.environ, capacity=capacity, confirmation=mode)
+            reports = investigation_report_capacity(os.environ)
             logger.info(
-                "Voice studio investigation_capacity={} confirmation_mode={} multi_task_changes={} parallel_starts={} max_queued={}",
+                "Voice studio investigation_capacity={} confirmation_mode={} multi_task_changes={} parallel_starts={} max_queued={} max_pending_reports={}",
                 capacity,
                 mode,
                 int(multi_task_changes(os.environ)),
                 int(parallel),
                 investigation_queue_capacity(os.environ, parallel_starts=parallel),
+                reports if parallel else "off",
             )
         tools = ToolsSchema(standard_tools=[managed_mcp_tool(t) for t in tools.standard_tools])
         yield tools, tasks

@@ -151,7 +151,7 @@ def test_studio_setup_copies_only_the_studio_section_once(tmp_path, monkeypatch)
         for line in generated.splitlines()
         if line and not line.startswith("#")
     ]
-    assert len(names) == len(settings) == 35
+    assert len(names) == len(settings) == 36
     assert list(settings) == names
     assert set(script.REQUIRED) <= settings.keys()
     expected = {
@@ -166,6 +166,7 @@ def test_studio_setup_copies_only_the_studio_section_once(tmp_path, monkeypatch)
         "VOLCENGINE_BACKEND_AGENT": "1",
         "VOLCENGINE_INVESTIGATION_MAX_CONCURRENT": "1",
         "VOLCENGINE_INVESTIGATION_MAX_QUEUED": "0",
+        "VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS": "4",
         "VOLCENGINE_MULTI_TASK_CHANGES": "1",
         "VOLCENGINE_MULTI_START_MODE": "off",
         "VOLCENGINE_TASK_CONFIRMATION_MODE": "off",

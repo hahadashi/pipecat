@@ -16,6 +16,8 @@ from typing import TYPE_CHECKING, Literal
 if TYPE_CHECKING:
     from .volcengine_investigation_registry import InvestigationRef
 
+DEFAULT_MAX_PENDING_REPORTS = 4
+
 
 def investigation_capacity(env: Mapping[str, str]) -> int:
     """Validate the per-call limit shared by the launcher and the voice pipeline."""
@@ -56,6 +58,15 @@ def investigation_queue_capacity(env: Mapping[str, str], *, parallel_starts: boo
     if limit and not parallel_starts:
         raise ValueError(f"{key} 大于 0 时要求 VOLCENGINE_MULTI_START_MODE=parallel")
     return limit
+
+
+def investigation_report_capacity(env: Mapping[str, str]) -> int:
+    """Limit started investigations still owing a first frame in parallel mode."""
+    key = "VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS"
+    raw = env.get(key, "").strip() or str(DEFAULT_MAX_PENDING_REPORTS)
+    if not raw.isascii() or not raw.isdecimal() or int(raw) < 1:
+        raise ValueError(f"{key} 仅支持正整数")
+    return int(raw)
 
 
 def multi_task_changes(env: Mapping[str, str]) -> bool:
@@ -115,24 +126,27 @@ def enable_parallel_starts(params: dict, *, max_queued: int = 0) -> None:
         if max_queued
         else "名额不足也不要合并或截掉调查，程序统一受理或询问优先级，不排队。"
     )
+    capacity = "本通电话最多同时执行两项调查" + (
+        f"，另可排队 {max_queued} 项" if max_queued else ""
+    )
+    rules = (
+        capacity + "。以当前任务表为准，已完成待汇报不占执行位，启动还受未开播数量限制。"
+        "独立调查直接委派，不必等待前一项汇报。定位提交、搜集资料交给后台。"
+        "按用户要独立汇报的调查结果数决定新建数量。综合对比、多目标合成一份报告或同一项的多个分析维度，仅一次 delegate start。"
+        "结合上文，只补全尚未受理的调查，已受理的不再新建。"
+        "每项独立新调查各调用一次 delegate，在同一次模型响应中按用户顺序完整提交，"
+        "每次 operation=start，各带一个 task_type 和独立完整的 request。"
+        f"{policy}"
+        "新建时只输出工具调用，受理反馈由程序播报。"
+        "不得混合新建和其他操作，不把否定、询问或改查当成新增。其余情况每轮最多一个操作。普通插问不影响调查。"
+    )
+    if params.get("tool_choice") == "none":
+        rules = "本次只根据工具回执或指定结果回答，不发起新调查。"
     content = (
         first["content"]
+        .replace(_DUAL_START, rules)
         .replace(_START_RECEIPT_RULE, "不能擅自替换。只按实际回执回答。")
-        .replace(
-            _SINGLE_START_RULE,
-            "按用户要独立汇报的调查结果数决定新建数量。综合对比、多目标合成一份报告或同一项的多个分析维度，仅一次 delegate start。"
-            "结合上文，只补全尚未受理的调查，已受理的不再新建。"
-            "每项独立新调查各调用一次 delegate，在同一次模型响应中按用户顺序完整提交，"
-            "每次 operation=start，各带一个 task_type 和独立完整的 request。"
-            f"{policy}"
-            "新建时只输出工具调用，受理反馈由程序播报。"
-            "不得混合新建和其他操作，不把否定、询问或改查当成新增。其余情况每轮最多一个操作。",
-        )
     )
-    if max_queued:
-        content = content.replace(
-            "最多同时受理两项调查", f"最多同时执行两项调查，另可排队 {max_queued} 项"
-        )
     params["messages"] = [{**first, "content": content}, *rest]
 
 

@@ -135,12 +135,29 @@ class Investigation:
         )
 
     @property
+    def executing(self) -> bool:
+        """A scheduled worker owns its execution slot through cleanup, even during speech."""
+        return self.waiting is None and not self.execution_done
+
+    @property
+    def reserves_report(self) -> bool:
+        """Reserve one potential report at launch, including while it is in transit to TTS."""
+        return (
+            self.waiting is None and not self.delivery.delivered and not self.failed_without_report
+        )
+
+    @property
     def occupies_slot(self) -> bool:
-        """Reserve capacity through worker exit and the first frame of any owed report."""
-        if self.waiting is not None:
-            return False
-        return not self.execution_done or not (
-            self.delivery.delivered or self.failed_without_report
+        """Combined admission rule used only by the original, non-parallel routes."""
+        return self.executing or self.reserves_report
+
+    @property
+    def can_retire(self) -> bool:
+        """Keep the live reference during both pending delivery and active playback."""
+        return (
+            self.execution_done
+            and not self.reserves_report
+            and self.delivery.playback_state != "playing"
         )
 
 
