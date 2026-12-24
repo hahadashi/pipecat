@@ -383,7 +383,7 @@ async def main(args):
         sys.path.insert(0, str(ROOT / "scripts"))
         if args.suite == "intent":
             from volcengine_intent import run_suite
-        elif args.suite in ("authorization", "bounded"):
+        elif args.suite in ("authorization", "bounded", "stability", "minimal"):
             from volcengine_authorization import run_suite
         else:
             from volcengine_confirmation import run_suite
@@ -444,6 +444,8 @@ if __name__ == "__main__":
             "intent",
             "authorization",
             "bounded",
+            "stability",
+            "minimal",
         ),
         default="routing",
     )

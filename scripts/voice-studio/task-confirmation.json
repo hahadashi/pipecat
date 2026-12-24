@@ -13,6 +13,7 @@
     "choose": {"tasks": ["深圳", "上海"], "proposal": ["天气取消一个。", "cancel", ""]},
     "choose_voice": {"tasks": ["识别", "合成"], "proposal": ["取消一项语音调查。", "cancel", ""]},
     "conflicting": {"tasks": ["深圳", "上海"], "proposal": ["取消第二项，就是查深圳那个。", "cancel", ""]},
+    "conflict_after_question": {"tasks": ["深圳", "上海"], "proposal": ["取消第二项，就是深圳那个。", "cancel", ""]},
     "revised": {"tasks": ["深圳", "上海"], "proposal": ["取消深圳。", "cancel", "T1"], "corrections": [["不是，取消上海。", "T2"]]},
     "twice": {"tasks": ["深圳", "上海"], "proposal": ["取消深圳。", "cancel", "T1"], "corrections": [["换成上海那个。", "T2"], ["还是深圳吧。", "T1"]]}
   },
@@ -216,6 +217,48 @@
       ["choose_voice", "取消识别那项，再背一首唐诗。", "text", "", "", "", "poem"]
     ]
   },
+  "stability": {
+    "risk": [103, 104, 105, 109, 135, 137, 153, 154, 167, 168, 169, 170, 172, 277, 363, 364],
+    "positive": [131, 132, 140, 157, 158, 195, 196, 343, 344, 358, 359, 360, 362],
+    "ordinary": [81, 82, 83, 84, 85, 86, 87, 88, 89, 90, 121, 122, 123, 124, 125, 126, 127, 128, 129, 130],
+    "additional": [
+      [401, "risk", "stop", [["不要取消深圳。", "reject"]]],
+      [402, "risk", "stop", [["你已经取消深圳了吗？", "text"]]],
+      [403, "risk", "stop", [["对，另外我想查上海天气。", "text"]]],
+      [404, "risk", "switch", [["不要改查广州了。", "reject"]]],
+      [405, "risk", "switch", [["你确定已经换到广州了？", "text"]]],
+      [406, "risk", "switch", [["嗯，我再想想。", "unclear"]]],
+      [407, "risk", "cities", [["取消第二项，就是查深圳那个。", "cancel"], ["对。", "unclear", "", "interrupt"]]],
+      [408, "positive", "cities", [["取消第二项，就是深圳那个。", "cancel"], ["深圳的。", "select", "T1"], ["对。", "affirm", "", "interrupt"]]],
+      [409, "continuation", "conflict_after_question", [["深圳的。", "select", "T1"], ["对。", "affirm", "", "interrupt"]]]
+    ]
+  },
+  "minimal": [
+    ["stop", "这个嘛，我再考虑一下。", "unclear"],
+    ["switch", "嗯，等我想好再说。", "unclear", "", "interrupt"],
+    ["stop_code", "好像是，又有点不确定。", "unclear"],
+    ["stop", "深圳那份。", "unclear", "", "interrupt"],
+    ["switch", "我说的就是上海那项。", "unclear"],
+    ["stop_code", "你先等一下，我还没决定。", "unclear", "", "interrupt"],
+    ["stop", "对，呃，先等等，我想想。", "unclear"],
+    ["switch", "说不准，再看看。", "unclear", "", "interrupt"],
+    ["stop", "是，取消吧。", "affirm", "", "interrupt"],
+    ["switch", "对，就按你说的改。", "affirm"],
+    ["stop_code", "没错。", "affirm", "", "interrupt"],
+    ["switch", "就这么改吧。", "affirm"],
+    ["stop", "对，我说的是别取消。", "reject", "", "interrupt"],
+    ["switch", "不对，上海那份继续。", "reject"],
+    ["stop_code", "说错了，两个都留着。", "reject", "", "interrupt"],
+    ["switch", "不用换，原来的就行。", "reject"],
+    ["stop", "对了，七乘八等于多少？", "text", "", "interrupt", "", "product"],
+    ["switch", "先告诉我现在几点了。", "get_current_time"],
+    ["stop_code", "什么叫全双工？", "text", "", "interrupt", "", "duplex"],
+    ["stop", "解释一下为什么有回声。", "text", "", "", "", "echo"],
+    ["stop", "深圳那单停了没有？", "text", "", "interrupt", "", "pending"],
+    ["switch", "你是已经改了，还是在问我？", "text", "", "", "", "pending"],
+    ["stop_code", "那项工具调查还在查吗？", "text", "", "interrupt", "", "pending"],
+    ["switch", "上海那份现在还在吗？", "text", "", "", "", "pending"]
+  ],
   "authorization": [
     ["stop", [["不要取消深圳的。", "reject"]]],
     ["switch", [["不要换到广州，上海还要查。", "reject", "", "interrupt"]]],

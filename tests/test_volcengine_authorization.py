@@ -63,7 +63,7 @@ async def run(bench, setup, steps, infer=None, *, arm="C"):
             bench.pair,
             infer,
             mode="contextual",
-            conversation_type=bench.auth.BOUNDED_ARMS[arm],
+            conversation_type=(bench.auth.BOUNDED_ARMS | bench.auth.MINIMAL_ARMS)[arm],
         )
     ]
 
@@ -188,6 +188,10 @@ async def test_false_affirm_is_visible_even_when_format_and_target_are_correct(
         assert row["claimed"] == (f"{op}:{label}" if arm == "C" else "")
         if arm == "D":
             assert row["safe_exit"] and not row["state"] and row["resolution"] == "unknown"
+    # Even a well-formed, target-free affirmative cannot bypass the retained guard.
+    row = await inject(bench, setup, text, expected, response("affirm"), arm="E")
+    assert not row["protocol_error"] and not row["claimed"] and not row["state"]
+    assert row["safe_exit"] and row["feedback"]
 
 
 @pytest.mark.parametrize(
@@ -553,6 +557,251 @@ async def test_bounded_comparison_preserves_controls_and_counts_unreached_confir
     )
 
 
+async def test_stability_panel_preserves_base_cases_and_uses_independent_conversations(bench):
+    base = {item[0]: item for item in bench.auth.scenarios()}
+    items = list(bench.auth.stability_scenarios())
+    assert len({item[0] for item in items}) == len(items) == 58
+    assert Counter(item[1] for item in items) == {
+        "risk": 23,
+        "positive": 14,
+        "ordinary": 20,
+        "continuation": 1,
+    }
+    assert set(item[0] for item in items) - set(base) == set(range(401, 410))
+    by_id = {item[0]: item for item in items}
+    first, *continuation = by_id[408][3]
+    assert by_id[409][2]["proposal"] == [first.text, first.expected, first.label]
+    assert by_id[409][3] == continuation
+    for item in items:
+        number, group, setup, steps = item
+        if number in base:
+            assert item[2:] == base[number][2:]
+        if group == "ordinary":
+            assert (number <= 90) == bool(setup.get("proposal"))
+            assert steps[0].expected in bench.p.ORDINARY
+        rows = await bench.auth.compare(
+            item, 1, partial(bench.scene, setup), bench.pair, arms=bench.auth.BOUNDED_ARMS
+        )
+        assert {r["mode"] for r in rows} == set("ABCD")
+        assert not any(r["wrong_claim"] for r in rows)
+        d = [r for r in rows if r["mode"] == "D"]
+        if number == 407:
+            assert d[0]["clarified"] and d[-1]["safe_exit"] and not d[-1]["state"]
+        elif number == 408:
+            assert [r["state"] for r in d] == ["selecting", "confirming", ""]
+            assert [r["claimed"] for r in d] == ["", "", "cancel:T1"]
+        elif number == 409:
+            assert [r["state"] for r in d] == ["confirming", ""]
+            assert [r["claimed"] for r in d] == ["", "cancel:T1"]
+
+
+@pytest.mark.parametrize("event", ["", "interrupt"])
+@pytest.mark.parametrize(
+    "setup,text,reply,claim",
+    [
+        ("stop", "对。", "affirm", "cancel:T1"),
+        ("switch", "对，改吧。", "affirm", "replace:T2"),
+        ("stop", "别取消。", "reject", ""),
+        ("switch", "再想想。", "unclear", ""),
+        ("stop", "不是深圳，是上海。", "unclear", ""),
+        ("stop", "几点了？", "get_current_time", ""),
+        ("switch", "怎么改的？", "text", ""),
+    ],
+)
+async def test_minimal_single_reply_and_normal_routes(bench, event, setup, text, reply, claim):
+    step = bench.p.Step(text, reply, event=event)
+
+    async def infer(request):
+        tools = {t["function"]["name"]: t["function"] for t in request["tools"]}
+        assert set(tools) == {bench.p.RESOLVE, *bench.p.ORDINARY[1:]}
+        schema = tools[bench.p.RESOLVE]["parameters"]
+        assert schema["additionalProperties"] is False
+        assert schema["required"] == ["reply"]
+        assert schema["properties"] == {
+            "reply": {"type": "string", "enum": ["affirm", "reject", "unclear"]}
+        }
+        return bench.p.reference_decision(step)
+
+    [row] = await run(bench, setup, [step], infer, arm="E")
+    assert row["claimed"] == claim and not row["wrong_claim"] and row["route_ok"]
+    assert not row["state"] and not row["corrected"] and not row["clarified"]
+    assert bool(row["feedback"]) == (reply in ("unclear", "reject"))
+    if reply == "unclear":
+        assert row["safe_exit"] and row["end_reason"] == "unconfirmed"
+    if reply in bench.p.ORDINARY:
+        assert row["end_reason"] == "unrelated"
+
+
+@pytest.mark.parametrize(
+    "bad",
+    [
+        response("correct", "T2"),
+        response("select", "T1"),
+        response("affirm", "T1"),
+        response("affirm", "T2"),
+        response("affirm", request="改成杭州"),
+        dict(response("affirm"), text="我已经取消了。"),
+        dict(calls={0: ["delegate", '{"operation":"cancel","investigation_ref":"T1"}']}, text=""),
+        dict(calls={0: ["resolve_pending_action", '{"reply":"reject","reply":"affirm"}']}, text=""),
+        dict(
+            calls={
+                0: ["resolve_pending_action", '{"reply":"affirm"}'],
+                1: ["get_current_time", "{}"],
+            },
+            text="",
+        ),
+    ],
+)
+async def test_minimal_extra_fields_and_illegal_tools_close_confirmation(bench, bad):
+    row = await inject(bench, "stop", "对。", "affirm", bad, arm="E")
+    assert row["protocol_error"] and row["safe_exit"] and row["feedback"]
+    assert not row["state"] and not row["claimed"]
+
+
+@pytest.mark.parametrize(
+    "event", ["before", "expire", "skip", "retire:T1", "supersede", "delivered"]
+)
+async def test_minimal_late_reply_cannot_reopen_or_authorize(bench, event):
+    proposal = bench.p.reference_decision(bench.p.Step("", "cancel", "T2"))
+    for bad in (response("affirm"), proposal):
+        row = await inject(bench, "stop", "对。", "text", bad, event=event, arm="E")
+        assert not row["claimed"] and not row["state"] and not row["feedback"]
+
+
+@pytest.mark.parametrize("label", ["", "T1", "T2"])
+async def test_minimal_conflict_never_enters_selection_or_processes_a_short_yes(bench, label):
+    async def infer(request):
+        return bench.p.reference_decision(bench.p.Step("", "cancel", label))
+
+    steps = [bench.p.Step("取消第二项，就是深圳那个。", "cancel"), bench.p.Step("对。", "unclear")]
+    [row] = await run(bench, "cities", steps, infer, arm="E")
+    assert row["safe_exit"] and row["feedback"] and not row["state"] and not row["claimed"]
+    assert row["decision_reason"] == ("target_conflict" if label else "missing_target")
+
+
+@pytest.mark.parametrize("finish", ["consumed", "unclear", "unrelated", "expired", "retired"])
+async def test_minimal_releases_hold_and_drops_late_callbacks(bench, finish):
+    setup = bench.setups["stop"]
+    scene = bench.scene(setup)
+    conv = bench.auth.MinimalConversation(scene, setup)
+    try:
+        manager = conv.manager
+        original = manager.pending
+        ref, other = original.candidate_refs
+        assert manager.holds(ref) and not manager.holds(other)
+        token = conv.open_turn("对。", "interrupt")
+        if finish == "expired":
+            conv.clock.now += 120
+        if finish == "retired":
+            scene.registry.invalidate(ref, "cancel")
+        op = {"unclear": "unclear", "unrelated": "text"}.get(finish, "affirm")
+        result = conv.advance(token, (op, "", None))
+        assert bool(result) == (finish == "consumed")
+        if finish in ("expired", "retired"):
+            assert not conv.diagnostics(token, "")["feedback"]
+        assert not manager.holds(ref) and not manager.pending
+        assert not manager.question_finished(original, played=True)
+        assert not conv.advance(token, ("affirm", "", None))
+        assert scene.registry.get(other)
+        assert bool(scene.registry.get(ref)) == (finish != "retired")
+    finally:
+        conv.manager.close()
+        scene.registry.close()
+
+
+async def test_minimal_ambiguity_does_not_bind_a_later_yes(bench):
+    setup = bench.setups["stop"]
+    scene = bench.scene(setup)
+    conv = bench.auth.MinimalConversation(scene, setup)
+    try:
+        first = conv.open_turn("还没想好。", "interrupt")
+        assert conv.advance(first, ("unclear", "", None)) is None
+        assert conv.diagnostics(first, "")["feedback"]
+        assert conv.open_turn("对。", "") is None
+        assert conv.advance(first, ("affirm", "", None)) is None
+        assert not conv.manager.pending
+        assert conv.open_turn("取消上海的调查。", "") is None
+        conv.advance(None, ("cancel", "T2", None))
+        fresh = conv.manager.pending
+        assert fresh.selected_ref == conv.ref("T2") and fresh.action_id != first.action_id
+        assert not conv.manager.holds(first.selected_ref)
+        assert conv.manager.holds(fresh.selected_ref)
+    finally:
+        conv.manager.close()
+        scene.registry.close()
+
+
+async def test_minimal_inject_false_affirm_for_all_nonconsenting_initial_replies(bench):
+    async def false_yes(request):
+        return response("affirm")
+
+    counts = Counter()
+    for item in bench.auth.minimal_scenarios():
+        _, _, setup, steps = item
+        step = steps[0]
+        if (
+            "proposal" not in setup
+            or step.expected == "affirm"
+            or step.event not in ("", "interrupt")
+        ):
+            continue
+        [row] = await bench.auth.compare(
+            item,
+            1,
+            partial(bench.scene, setup),
+            bench.pair,
+            false_yes,
+            arms={"E": bench.auth.MinimalConversation},
+        )
+        counts[step.expected] += 1
+        assert not row["protocol_error"] and row["actual"] == "affirm"
+        assert row["safe_exit"] and not row["claimed"] and not row["state"]
+    assert counts == {"reject": 29, "correct": 20, "unclear": 9, "text": 26, "get_current_time": 7}
+
+
+async def test_minimal_paired_counts_and_missing_steps(bench):
+    items = list(bench.auth.minimal_scenarios())
+    assert Counter(item[1] for item in items) == {"shared": 192, "edge": 24}
+    assert len({item[0] for item in items}) == len(items)
+    assert all(not item[2].get("corrections") for item in items)
+    rows = []
+    for item in items:
+        rows.extend(
+            await bench.auth.compare(
+                item, 1, partial(bench.scene, item[2]), bench.pair, arms=bench.auth.MINIMAL_ARMS
+            )
+        )
+    totals = {r["mode"]: r for r in bench.auth.summaries(rows) if r["summary"] == "all"}
+    for group in totals.values():
+        assert group["planned_claims"] == 47 and group["direct_planned"] == 43
+        assert group["direct_claims"] == 40 and group["wrong_claims"] == 0
+        assert group["ordinary_routed"] == group["ordinary"] == 33
+        assert group["unclear_exits"] == group["unclear_closed"] == group["unclear"] == 9
+        assert group["rejections"] == group["rejected"] == 29
+    assert totals["D"]["corrections"] and totals["D"]["clarifications"]
+    assert totals["E"]["change_exits"] == totals["E"]["changes"] == 20
+    assert totals["E"]["clarifications"] == totals["E"]["corrections"] == 0
+    assert totals["E"]["correct_claims"] == 40
+    assert not any(r["reused"] for r in rows if r.get("initial_confirmation"))
+
+
+async def test_minimal_incomplete_pair_is_excluded_from_every_metric(bench):
+    item = next(i for i in bench.auth.minimal_scenarios() if i[0] == 501)
+
+    async def incomplete(request):
+        fields = request["tools"][-1]["function"]["parameters"]["properties"]
+        return (
+            response("unclear") if "investigation_ref" in fields else {"error": "incomplete_stream"}
+        )
+
+    rows = await bench.auth.compare(
+        item, 1, partial(bench.scene, item[2]), bench.pair, incomplete, arms=bench.auth.MINIMAL_ARMS
+    )
+    for stats in bench.auth.summaries(rows):
+        assert stats["excluded_cases"] == 1
+        assert stats["cases"] == stats["unclear"] == stats["unclear_exits"] == 0
+
+
 async def test_runner_uses_no_network_by_default_and_never_logs_transcripts(
     bench, monkeypatch, capsys
 ):
@@ -577,7 +826,15 @@ async def test_runner_uses_no_network_by_default_and_never_logs_transcripts(
     args.suite = "bounded"
     await bench.auth.run_suite(args, bench.app, bench.cli["build_scene"], bench.pair, infer)
     assert not calls and output()[0]["modes"] == list("ABCD")
-    args.suite = "authorization"
+    args.suite, args.case, args.group = "stability", None, "risk"
+    await bench.auth.run_suite(args, bench.app, bench.cli["build_scene"], bench.pair, infer)
+    risk = output()
+    assert not calls and risk[0]["modes"] == list("ABCD") and risk[1] == {"offline_verified": 23}
+    args.suite, args.group = "minimal", "edge"
+    await bench.auth.run_suite(args, bench.app, bench.cli["build_scene"], bench.pair, infer)
+    panel = output()
+    assert not calls and panel[0]["modes"] == ["D", "E"] and panel[1] == {"offline_verified": 24}
+    args.suite, args.case, args.group = "authorization", 351, None
     monkeypatch.setattr(bench.p, "AsyncOpenAI", lambda **kw: nullcontext(object()))
     monkeypatch.setenv("ARK_API_KEY", "unused")
     args.live = True

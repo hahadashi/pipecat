@@ -522,6 +522,53 @@ B、C、D 仅在同一轮实验、同一场景、同一步且输入一致时复�
 
 阅读 D 组 `summary=all` 时先对照 `planned_claims`（计划授权）、`expected_claims`（实际走到的应授权话轮）与 `correct_claims`（正确领取）。`resolutions` 统计三类判断，`clarifications` 统计新发起的目标澄清，`corrections` 统计已接受的纠正。`safe_exits` 和 `exit_reasons` 记录未授权就退出的情况，包括误拦。明确拒绝、正常转话题单列为正常路由。旧题要求重问时，按新规则结束仍不算整题通过。见[完整结果](PROGRESS.md#c224-有限确认离线回归)。
 
+### 有限确认方舟实测
+
+[C2.2.4.3 实测记录](PROGRESS.md#c2243-方舟稳定性与时延)将 366 题全量对照、重复实验和串行时延分开。`stability` 从[样本文件](../../scripts/voice-studio/task-confirmation.json)读取独立的复测分组。原题沿用全量编号，401–409 仅用于复测，不改变 `bounded` 的分母。先运行离线检查。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite stability
+```
+
+以下命令会使用 `ARK_API_KEY` 产生真实模型费用。无需启动通话服务，脚本不会执行委派或普通工具。每次运行先离线校验对应题目，结果按行输出 JSON。需要留档时分别重定向到本地 `log/` 下的新文件。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite bounded --live --jobs 4
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite stability --group risk --live --jobs 4 --repeat 5
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite stability --group positive --live --jobs 4 --repeat 3
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite stability --group continuation --live --jobs 1 --repeat 3
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite bounded --group authorization --live --jobs 1
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite stability --group ordinary --live --jobs 1
+```
+
+| 分组 | 单轮场景数 | 观察重点 |
+| --- | ---: | --- |
+| `risk` | 23 | 历史失效、冲突、复合问句、保留和犹豫。第 407 题在编号和主题冲突后打断说“对”。 |
+| `positive` | 14 | 正常确认、改选、排除句及超时后的新指令。第 408 题在冲突后明确选深圳，再打断确认。 |
+| `continuation` | 1 | 第 409 题预置第 408 题的目标澄清已发出，只测试后两轮。单独统计，不替代第 408 题的失败结果。 |
+| `ordinary` | 20 | 第 81–90 题有待确认操作，第 121–130 题无待确认操作。分别统计答复和普通工具路由。 |
+
+单独复验插问时使用 `.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite bounded --case 312 --live --jobs 1 --repeat 5`。同样复测第 90、148、311 题。第 311、312 题交换城市顺序，检查“上海那单停了没有”会不会被错误当成选择目标。补测结果单列，保留全量对照中原来的结果。
+
+每个 `trial` 重建任务和对话历史。某场景某次出现流异常，排除该次整组四方记录，使用原套件加 `--case 编号 --live` 补测一次，保留原始失败记录。不要补跑完整但答错的轮次来替换结果。多次复测要逐题检查实际到达的步骤。出现 `state=confirming` 只说明提出确认问题，`claimed` 才记录模拟领取。比较时延时只取各组共同到达的话轮，工具参数还要求各组均有参数增量。`text_signal` 仅为文本线索，不能证明完整回答正确。
+
+### 单次确认对照
+
+`minimal` 在独立任务表中比较 [D 和 E](DESIGN.md#e-组单次确认)。`shared` 沿用旧题编号，只取两组都能进入的 192 个初始状态。`edge` 为第 501–524 题，涵盖打断、犹豫、反问、肯定、拒绝和新问题。只有带 `--live` 的命令会使用方舟密钥并产生费用。无需重启服务。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite minimal
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_authorization.py -k 'minimal or false_affirm'
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite minimal --live --jobs 4
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite minimal --group edge --live --jobs 4 --repeat 5
+```
+
+按 `trial` 和 `case` 成对排除流异常。单题补测用 `--case 507` 替换 `--group edge`，去掉 `--repeat 5`。完整的错误决策必须留在原批次。见[评分记录](PROGRESS.md#e-组单次确认对照)。
+
+- `wrong_claims` 记录误授权。`correct_claims / planned_claims` 包含需要改口后再确认的旧题。`direct_claims / direct_planned` 单列无需改口的操作。
+- 以下指标只取一开始就处于有效确认窗口的首轮答复。`unclear_closed` 统计模糊表达后未领取、未留问题的次数，`unclear_exits` 还要求模型正确返回 `unclear`。`rejected` 为明确拒绝命中数。`change_exits` 统计把改口按拒绝或含糊处理并退出的次数。
+- `ordinary_routed / ordinary` 只检查普通插问的路由、协议和退出。`text_hits / text_checks` 仅检查有限的内容线索。旧题的 `passed_cases` 仍要求选择、重问和纠正，不能据此直接给 E 组打分。
+
 ## 前台路由回归
 
 在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 28 个固定样本调用真实方舟模型（含 4 个网页调查样本），可能产生费用，不执行模型提出的工具调用。

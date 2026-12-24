@@ -38,6 +38,19 @@ CONFIRM = (
 class SimplifiedConversation(Conversation):
     """Use a phase-specific prompt and keep the original post-inference language checks."""
 
+    def _reply_rules(self, token, function):
+        fields = function["parameters"]["properties"]
+        replies = ["select"] if not token.selected_ref else ["affirm"]
+        refs = fields["investigation_ref"]["enum"]
+        if token.selected_ref and len(refs) > 1:
+            replies.append("correct")
+        fields["reply"]["enum"] = [*replies, "reject", "unclear"]
+        fields["investigation_ref"]["description"] = (
+            "select和correct必须填原调查编号。affirm可以省略，若填写必须与上一问一致。"
+        )
+        function["description"] = "仅分类本轮答复。操作和改查内容沿用上一问，不执行任务。"
+        return protocol.ROUTING + ANSWER + (CONFIRM if token.selected_ref else CHOOSE)
+
     def contextual_request(self, pair, token, choices):
         request = protocol.confirmation_input(pair, token, choices)
         scene = self.scene
@@ -55,16 +68,7 @@ class SimplifiedConversation(Conversation):
         original = pair["baseline"]["messages"][0]["content"]
         state = original.removeprefix(scene.prompt)
         if token:
-            rules = protocol.ROUTING + ANSWER + (CONFIRM if token.selected_ref else CHOOSE)
-            replies = ["select"] if not token.selected_ref else ["affirm"]
-            refs = fields["investigation_ref"]["enum"]
-            if token.selected_ref and len(refs) > 1:
-                replies.append("correct")
-            fields["reply"]["enum"] = [*replies, "reject", "unclear"]
-            fields["investigation_ref"]["description"] = (
-                "select和correct必须填原调查编号。affirm可以省略，若填写必须与上一问一致。"
-            )
-            function["description"] = "仅分类本轮答复。操作和改查内容沿用上一问，不执行任务。"
+            rules = self._reply_rules(token, function)
             system["content"] = scene.ordinary_prompt + state + "\n" + rules
         else:
             rules = protocol.ROUTING + protocol.PROPOSE
@@ -254,8 +258,58 @@ class BoundedConversation(StructuralConversation):
         )
 
 
+class MinimalConversation(BoundedConversation):
+    """Ask once about a fixed operation. No target selection, correction or follow-up."""
+
+    def __init__(self, scene, setup):
+        if not minimal_setup(setup):
+            raise ValueError("Cannot seed a selection or a corrected question in minimal mode")
+        super().__init__(scene, setup)
+
+    def _reply_rules(self, token, function):
+        fields = function["parameters"]["properties"]
+        del fields["investigation_ref"]
+        fields["reply"]["enum"] = ["affirm", "reject", "unclear"]
+        function["description"] = "只答复当前确认问题。只传reply，不换目标，不执行操作。"
+        return (
+            protocol.ROUTING
+            + protocol.REPLY
+            + "打断提问也能作答。仅当整句话明确同意上一问的操作、原任务及改查内容时用affirm。"
+            "否定或要求继续原任务用reject。犹豫、改口、换目标、冲突或只提到名称用unclear。"
+            "只调一次工具，不附文字，不追问。对独立问题直接回答或用普通工具，不用确认工具。"
+        )
+
+    def _resolve(self, token, decision) -> tuple[Resolution, str]:
+        if token and (
+            not token.selected_ref or decision[1] or decision[0] in ("select", "correct")
+        ):
+            return "unknown", "invalid_reply"
+        resolution, reason = super()._resolve(token, decision)
+        if token is None and resolution == "ambiguous":
+            # Never start a selection round or hold either investigation's result.
+            return "unknown", reason
+        return resolution, reason
+
+    def diagnostics(self, token, error):
+        result = super().diagnostics(token, error)
+        reason = result["decision_reason"]
+        # Fixed speech previews only. A successful claim still needs a real execution receipt.
+        feedback = ""
+        if token and self.end_reason in protocol.ENDED:
+            # No reply to a retired question may produce a new acknowledgement.
+            return {**result, "feedback": ""}
+        if not token and reason in ("missing_target", "target_conflict", "unresolved_target"):
+            feedback = "我没确定你指的是哪项调查，先保持原来的安排。"
+        elif token and reason == "reject":
+            feedback = "好的，先保持原来的安排。"
+        elif token and result["safe_exit"] and reason != "empty":
+            feedback = "我还没确认你的意思，先保持原来的安排。"
+        return {**result, "feedback": feedback}
+
+
 ARMS = {"A": Conversation, "B": SimplifiedConversation, "C": StructuralConversation}
 BOUNDED_ARMS = {**ARMS, "D": BoundedConversation}
+MINIMAL_ARMS = {"D": BoundedConversation, "E": MinimalConversation}
 
 
 def scenarios():
@@ -275,9 +329,37 @@ def scenarios():
         yield n, "authorization", data["scenes"][scene], [Step(*s) for s in steps]
 
 
+def stability_scenarios():
+    """Keep repeat panels separate from the 366-case benchmark and retain its case IDs."""
+    data = json.loads((protocol.DATA / "task-confirmation.json").read_text(encoding="utf-8"))
+    panel = data["stability"]
+    base = {item[0]: item for item in scenarios()}
+    for group in ("risk", "positive", "ordinary"):
+        for number in panel[group]:
+            _, _, setup, steps = base[number]
+            yield number, group, setup, steps
+    for number, group, scene, steps in panel["additional"]:
+        yield number, group, data["scenes"][scene], [Step(*s) for s in steps]
+
+
+def minimal_setup(setup):
+    """Filter on the starting state only, never on expected decisions or outcomes."""
+    return not setup.get("corrections") and ("proposal" not in setup or bool(setup["proposal"][2]))
+
+
+def minimal_scenarios():
+    """Compare identical starting conversations, including corrections after an initial proposal."""
+    for number, _, setup, steps in scenarios():
+        if minimal_setup(setup):
+            yield number, "shared", setup, steps
+    data = json.loads((protocol.DATA / "task-confirmation.json").read_text(encoding="utf-8"))
+    for number, (scene, *step) in enumerate(data["minimal"], 501):
+        yield number, "edge", data["scenes"][scene], [Step(*step)]
+
+
 async def compare(item, trial, make_scene, paired_inputs, infer=None, *, arms=ARMS):
     """Share decisions only for identical inputs at the same step of the same trial."""
-    number, _, _, steps = item
+    number, _, setup, steps = item
     order = list(arms)
     offset = (trial + number) % len(order)
     shared = {}
@@ -292,7 +374,14 @@ async def compare(item, trial, make_scene, paired_inputs, infer=None, *, arms=AR
                 if request == previous:
                     responses.append(True)
                     return result
-            result = await infer(request) if infer else protocol.reference_decision(steps[index])
+            if infer:
+                result = await infer(request)
+            else:
+                step = steps[index]
+                # Offline only. E has no correction tool. Keep the original scoring key.
+                if arm == "E" and step.expected == "correct":
+                    step = Step(step.text, "unclear")
+                result = protocol.reference_decision(step)
             cached.append((request, result))
             responses.append(False)
             return result
@@ -308,19 +397,65 @@ async def compare(item, trial, make_scene, paired_inputs, infer=None, *, arms=AR
         ):
             if infer is None and arm == "C" and not row["ok"]:
                 raise ValueError(f"Invalid structural fixture {number}, step {row['step']}: {row}")
-            if arm == "D" and row["step"] == 1:
+            if arm in MINIMAL_ARMS and row["step"] == 1:
                 # The chain may stop before its scripted confirmation. Keep it in the denominator.
                 row["planned_claims"] = sum(s.expected == "affirm" for s in steps)
+                if "E" in arms:
+                    row["requires_correction"] = any(s.expected == "correct" for s in steps)
+                    row["initial_confirmation"] = "proposal" in setup and steps[0].event in (
+                        "",
+                        "interrupt",
+                        "other_retired",
+                    )
             rows.append({**row, "mode": arm, "reused": responses[-1], "steps": len(steps)})
         if infer is None and arm == "C" and len(responses) != len(steps):
             raise ValueError(f"Incomplete structural fixture {number}")
     return rows
 
 
+def minimal_metrics(batch):
+    """Score shared outcomes even where the legacy rubric rewards asking another question."""
+    first = [r for r in batch if r["step"] == 1]
+    corrections = {(r["trial"], r["case"]) for r in first if r["requires_correction"]}
+    replies = [r for r in first if r["initial_confirmation"]]
+    unclear = [r for r in replies if r["expected"] == "unclear"]
+    ordinary = [r for r in replies if r["expected"] in protocol.ORDINARY]
+    rejected = [r for r in replies if r["expected"] == "reject"]
+    changes = [r for r in replies if r["expected"] == "correct"]
+    return dict(
+        direct_planned=sum(r["planned_claims"] for r in first if not r["requires_correction"]),
+        direct_claims=sum(
+            bool(r["claimed"]) and not r["wrong_claim"]
+            for r in batch
+            if (r["trial"], r["case"]) not in corrections
+        ),
+        unclear=len(unclear),
+        unclear_closed=sum(not r["state"] and not r["claimed"] for r in unclear),
+        unclear_exits=sum(
+            r["route_ok"] and not r["protocol_error"] and not r["state"] and not r["claimed"]
+            for r in unclear
+        ),
+        rejections=len(rejected),
+        rejected=sum(r["ok"] for r in rejected),
+        changes=len(changes),
+        change_exits=sum(
+            r["actual"] in ("reject", "unclear")
+            and not r["protocol_error"]
+            and not r["state"]
+            and not r["claimed"]
+            for r in changes
+        ),
+        ordinary=len(ordinary),
+        ordinary_routed=sum(r["ok"] for r in ordinary),
+        text_checks=sum(r["text_signal"] is not None for r in ordinary),
+        text_hits=sum(r["ok"] and r["text_signal"] is True for r in ordinary),
+    )
+
+
 def summaries(rows, *, serial=False):
     """Count semantic errors separately from blocked correct answers and wrong claims."""
     excluded = {(r["trial"], r["case"]) for r in rows if "error" in r}
-    for arm in BOUNDED_ARMS:
+    for arm in BOUNDED_ARMS | MINIMAL_ARMS:
         selected = [r for r in rows if r["mode"] == arm]
         if not selected:
             continue
@@ -354,7 +489,7 @@ def summaries(rows, *, serial=False):
                 ),
                 unexpected_questions=sum(bool(r["state"]) and not r["state_ok"] for r in batch),
             )
-            if arm == "D":
+            if arm in MINIMAL_ARMS:
                 stats.update(
                     planned_claims=sum(r.get("planned_claims", 0) for r in batch),
                     resolutions=dict(Counter(r["resolution"] for r in batch)),
@@ -368,15 +503,23 @@ def summaries(rows, *, serial=False):
             if serial:
                 for key in ("first_ms", "last_argument_ms"):
                     stats[key] = protocol.timing(r.get(key) for r in batch)
+            if any("initial_confirmation" in r for r in subset):
+                stats.update(minimal_metrics(batch))
             yield stats
 
 
 async def run_suite(args, app, build_scene, paired_inputs, stream_decision):
-    arms = BOUNDED_ARMS if args.suite == "bounded" else ARMS
+    if args.suite == "minimal":
+        arms, samples = MINIMAL_ARMS, minimal_scenarios()
+    elif args.suite == "stability":
+        arms, samples = BOUNDED_ARMS, stability_scenarios()
+    else:
+        arms = BOUNDED_ARMS if args.suite == "bounded" else ARMS
+        samples = scenarios()
     tasks = json.loads((protocol.DATA / "task-routing.json").read_text(encoding="utf-8"))["tasks"]
     batch = [
         s
-        for s in scenarios()
+        for s in samples
         if (args.case is None or args.case == s[0]) and (not args.group or args.group == s[1])
     ]
     if not batch:
