@@ -456,6 +456,22 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 - `contextual` 代表 D。`constraint=choose` 表示提议不允许附编号，`closed` 表示本轮不提供委派。`protocol_error` 记录协议拒绝原因。`text_signal` 仅在指定样本中检查文本线索，单列 `text_hits / text_checks`，不参与路由计分。工具夹带文本和疑似无回执承诺仍需分开核查。
 - 评测不接入真实电话，不触发调查。`first_ms` 统计从提交请求到首个文本或工具增量的耗时，包含网络时间。请勿用并发批次推断串行时延或首播时间。见[最新对照](PROGRESS.md#42431-b-前台语义路由与上下文)。
 
+### C1 意图协议对照
+
+[独立评测器](../../scripts/volcengine_intent.py)读取[合成场景](../../scripts/voice-studio/task-intent.json)。在仓库根目录使用已安装开发依赖的虚拟环境（含 `jsonschema`）。默认只回放参考决策。`--live` 使用本机 `ARK_API_KEY` 调用方舟，产生模型用量，不需要启动通话或 MCP。输出为 JSON Lines，留档时重定向至 `log/` 下的新文件。
+
+```sh
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite intent
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite intent --live --jobs 4
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite intent --live --case 1
+.venv/bin/python -B scripts/volcengine-task-benchmark.py --suite intent --live --group latency --repeat 2
+```
+
+- `--group boundary` 为原 66 个场景，`--group holdout` 为独立新增的 24 个。也可按 `keep`、`status`、`named` 等类型筛选。每个场景都交换两项任务的受理顺序，一轮全量共 540 次推理。`--case` 使用全局编号 1 至 90，保留两种顺序。
+- 每个 `case / reverse / trial` 对照 A、B、C 三组。仅遇到流不完整时自动整组三方重试一次。仍失败则整组不计分，退出码非零。补测只填缺失的整组，保留首次完整结果。协议错误、错误决策和误领取都进入统计。
+- `--group latency` 固定选 12 个操作场景，要求串行。重复两轮为 144 次推理。只有 `--jobs 1` 的汇总报告时延。首输出和最后一段参数分别取三组均有该值的对照，单位为毫秒。计时包含网络传输，未测语音首帧。
+- `route_ok` 是三组共用的协议及答复检查。`semantic_ok` 对增强协议再检查语义字段。二元数组依次为命中数和适用样本数。`blocked` 表示正确路由到预期变更但原有校验未放行，`unsafe_cases` 标识误领取的场景、是否逆序及轮次。见[协议定义](DESIGN.md#c1-结构化意图协议)和[实测结论](PROGRESS.md#c1-意图协议实测)。
+
 ## 前台路由回归
 
 在仓库根目录运行 `.venv/bin/python scripts/volcengine-routing-benchmark.py`。需要方舟密钥、Brave 和 GitHub MCP 可用，并启用 `VOLCENGINE_BACKEND_AGENT=1`。脚本自行发现工具，不依赖已启动的网页服务。它对 28 个固定样本调用真实方舟模型（含 4 个网页调查样本），可能产生费用，不执行模型提出的工具调用。

@@ -381,7 +381,10 @@ async def main(args):
     app = runpy.run_path(str(ROOT / "examples/voice/volcengine-cascade.py"))
     if args.suite != "routing":
         sys.path.insert(0, str(ROOT / "scripts"))
-        from volcengine_confirmation import run_suite
+        if args.suite == "intent":
+            from volcengine_intent import run_suite
+        else:
+            from volcengine_confirmation import run_suite
 
         return await run_suite(args, app, build_scene, paired_inputs, stream_decision)
     batch = [
@@ -430,14 +433,16 @@ async def main(args):
 if __name__ == "__main__":
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument(
-        "--suite", choices=("routing", "confirmation", "dialogue", "challenge"), default="routing"
+        "--suite",
+        choices=("routing", "confirmation", "dialogue", "challenge", "intent"),
+        default="routing",
     )
     parser.add_argument(
         "--jobs",
         type=int,
         choices=range(1, 5),
         default=1,
-        help="Concurrent scenarios for confirmation or dialogue (use 1 for latency)",
+        help="Concurrent scenarios for multi-turn benchmarks (use 1 for latency)",
     )
     parser.add_argument(
         "--compare-context",
@@ -450,7 +455,7 @@ if __name__ == "__main__":
     selection.add_argument("--case", type=int, help="Run a single numbered scenario")
     selection.add_argument("--group", help="Limit the run to a group such as ordinary")
     options = parser.parse_args()
-    if options.compare_context and options.suite == "routing":
+    if options.compare_context and options.suite in ("routing", "intent"):
         parser.error("--compare-context needs confirmation, dialogue or challenge")
     if options.repeat < 1:
         parser.error("--repeat must be positive")

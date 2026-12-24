@@ -75,7 +75,7 @@
   tests/test_volcengine_replay.py tests/test_volcengine_admission.py tests/test_volcengine_registry.py \
   tests/test_volcengine_request_tracker.py tests/test_volcengine_intent_arbitration.py \
   tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
-  tests/test_volcengine_task_topics.py tests/test_volcengine_task_benchmark.py tests/test_volcengine_confirmation.py tests/test_volcengine_pending_action.py \
+  tests/test_volcengine_task_topics.py tests/test_volcengine_task_benchmark.py tests/test_volcengine_confirmation.py tests/test_volcengine_intent.py tests/test_volcengine_pending_action.py \
   tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
@@ -85,6 +85,7 @@
 - [交付调度回归](../../tests/test_volcengine_delivery.py)分别在入队前后、首帧前后、TTS 结束和助手停说两种先后顺序下检查唯一通道。覆盖空重述、无声合成、作废草稿、撤销与迟到帧。用原生帧队列验证第二份结论能自动接续。
 - [任务描述回归](../../tests/test_volcengine_task_topics.py)对比观察开启与禁用时的回执和活动任务。主题是非可信数据，禁止写入系统提示词、诊断日志或用作授权。修改[固定样本](../../scripts/voice-studio/task-routing.json)时运行[评测回归](../../tests/test_volcengine_task_benchmark.py)，单独核对错误操作枚举、模型提议、程序放行和实际受理。普通插问单独统计，网络失败整对剔除。
 - [多轮路由回归](../../tests/test_volcengine_confirmation.py)同时覆盖固定状态、连续对话和强制注入错误决策。模型输入不得带评分答案。分别检查原始意图、程序状态和领取，单独统计误领取。对照组请求异常应整组排除，保留所有有效但答错的样本。禁止将评测工具注册到实际通话。见[评测命令](README.md#多轮确认评测)。
+- [意图协议回归](../../tests/test_volcengine_intent.py)按同一句话交换任务编号。基线沿用动态上下文，增强协议先校验字段再用同一状态机模拟领取。缺少任一组响应时整组三方结果不计入比较。串行时延与并发正确率分开统计。
 - [动态确认上下文](DESIGN.md#42431-b-前台语义路由与上下文)按组隔离任务表和历史，保留原始对照。覆盖超时后的首个有效话轮、同类业务通用称呼、复合插问、历史工具误调用和新增参数。路由、协议、文本线索与误领取分别记录。计时用串行，模型请求不含判分规则。
 - [确认超时与失效保护](DESIGN.md#42431-a-确认超时与失效保护)使用单调时钟和每次转换返回的新快照。覆盖到期前开口、判停和定稿乱序、空转写、超时回调迟到或重复、目标已交付、同主题任务退出后错误改派。失效后既要注入错误提议再尝试领取，也要验证有效新请求可以正常推理，明确操作可重新提议。
 - [待确认操作回归](../../tests/test_volcengine_pending_action.py)分别模拟确认问题的首帧、用户开口、播完和调查结论的首帧。交换开口与首帧的顺序，复测空转写、旧版回调、超时和并发领取。独立测试只注入已分类答复，不触发委派。接入时先记录开口，再处理音频撤回，另测语义识别、实际播放、任务变更和回执。
