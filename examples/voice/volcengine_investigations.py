@@ -67,6 +67,7 @@ if __package__:
         InvestigationSnapshot,
     )
     from .volcengine_investigation_routing import TaskChoice, matches_request, task_labels
+    from .volcengine_multi_start import StartPair, valid_start
     from .volcengine_pending_action import ActionEnd, PendingTaskAction
     from .volcengine_request_tracker import RequestTracker
     from .volcengine_target_context import Candidate, RequestSnapshot
@@ -89,6 +90,7 @@ else:
         InvestigationSnapshot,
     )
     from volcengine_investigation_routing import TaskChoice, matches_request, task_labels
+    from volcengine_multi_start import StartPair, valid_start
     from volcengine_pending_action import ActionEnd, PendingTaskAction
     from volcengine_request_tracker import RequestTracker
     from volcengine_target_context import Candidate, RequestSnapshot
@@ -1200,6 +1202,7 @@ class InvestigationManager:
         max_concurrent: int = 1,
         confirmation_mode: str = "off",
         multi_task_changes: bool = True,
+        parallel_starts: bool = False,
     ):
         """Supervise independent investigations within one voice session.
 
@@ -1210,11 +1213,17 @@ class InvestigationManager:
             max_concurrent: Number of open investigations allowed on this call.
             confirmation_mode: Enable single-question routing in dual mode.
             multi_task_changes: Allow changing one of several undelivered investigations.
+            parallel_starts: Accept a pair of independent starts from one foreground response.
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
         if confirmation_mode not in ("off", "single"):
             raise ValueError("Unknown task confirmation mode")
+        if parallel_starts and (max_concurrent != 2 or confirmation_mode != "off"):
+            raise ValueError("Parallel starts require two slots and confirmation off")
+        self.parallel_starts = parallel_starts
+        self._start_pair: ContextVar[StartPair | None] = ContextVar("start_pair", default=None)
+        self._pair_reply: tuple[int, frozenset[str], str] | None = None
         self._max_concurrent = max_concurrent
         self.limit_changes = self.dual_mode and not multi_task_changes
         self._reference_terms = {}
@@ -1503,7 +1512,191 @@ class InvestigationManager:
         """Check the captured turn, generation and candidate order before applying a decision."""
         return self._aggregator.inference_origin.get() == self._request_state()
 
+    @contextmanager
+    def start_pair_scope(self, calls):
+        """Native tool tasks inherit one response-local receipt table, never a turn-wide grant."""
+        if len(calls) != 2 or any(call.function_name != "delegate" for call in calls):
+            raise ValueError("Expected two delegate calls")
+        args = {c.tool_call_id: deepcopy(c.arguments) for c in calls}
+        if not self.parallel_starts or len(args) != 2 or not all(args):
+            raise ValueError("Invalid start pair")
+        token = self._start_pair.set(StartPair(args))
+        try:
+            yield
+        finally:
+            self._start_pair.reset(token)
+
+    def reject_multi_start(self):
+        """Prevent another inference or automatic recovery from retrying a rejected group."""
+        if self.inference_current() and not self.action_completed:
+            self._last_action_turn = self._aggregator.current_turn
+            if tracker := self._aggregator.tracker:
+                tracker.reset("dismissed")
+
+    def take_pair_reply(self, context: LLMContext) -> str | None:
+        """Consume only the native follow-up carrying both tool results from this turn."""
+        if not self._pair_reply:
+            return None
+        turn, ids, text = self._pair_reply
+        if (
+            self.registry.closed
+            or turn != self._aggregator.current_turn
+            or not self.inference_current()
+        ):
+            self._pair_reply = None
+            return None
+        found = set()
+        for msg in reversed(context.get_messages()):
+            if not isinstance(msg, dict) or msg.get("role") == "user":
+                break
+            if msg.get("role") == "tool":
+                if msg.get("content") == "IN_PROGRESS":
+                    return None
+                found.add(msg.get("tool_call_id"))
+                if len(found) == 2:
+                    break
+        if found != ids:
+            return None
+        self._pair_reply = None
+        return text
+
+    async def _pair_callback(self, pair: StartPair, params: FunctionCallParams):
+        key = params.tool_call_id
+        if key in pair.consumed or pair.arguments.get(key) != params.arguments:
+            await params.result_callback(
+                {"status": "stale_request"}, properties=FunctionCallResultProperties(run_llm=False)
+            )
+            return
+        pair.consumed.add(key)
+        if not pair.receipts:
+            if self.registry.closed or not self.inference_current() or self.action_completed:
+                pair.receipts = {k: {"status": "stale_request"} for k in pair.arguments}
+            else:
+                # The first callback commits both or neither, before any await. Its sibling
+                # must read that decision even though acceptance advanced the generation.
+                self._last_action_turn = self._aggregator.current_turn
+                results, speech = self._start_both(params.pipeline_worker, *pair.arguments.values())
+                pair.receipts = dict(zip(pair.arguments, results, strict=True))
+                self._pair_reply = (self._last_action_turn, frozenset(pair.arguments), speech)
+        result = pair.receipts[key]
+        origin = self._aggregator.inference_origin.get()
+        if (
+            result["status"] == "stale_request"
+            or self.registry.closed
+            or not origin
+            or origin[0] != self._aggregator.current_turn
+        ):
+            # A late sibling still owes its real tool receipt, but must not trigger
+            # an extra reply to whatever the caller is saying now.
+            await params.result_callback(
+                result, properties=FunctionCallResultProperties(run_llm=False)
+            )
+        else:
+            await params.result_callback(result)
+
+    def _start_both(self, parent, first, second):
+        """Validate both against the original targets, then publish before releasing either worker."""
+
+        def refuse(reason, speech="这两项调查都还没启动，请分别说明要查的内容。"):
+            logger.info("investigation event=multi_start_refused reason={}", reason)
+            if tracker := self._aggregator.tracker:
+                tracker.reset("dismissed")
+            return ({"status": reason}, {"status": reason}), speech
+
+        occupied = sum(e.occupies_slot for e in self.registry.active_tasks())
+        if occupied:
+            speech = (
+                "目前只剩一个调查名额，想优先查哪一项？"
+                if occupied == 1
+                else "目前调查名额已满，这两项都没启动，也没有排队。"
+            )
+            return refuse("investigation_limit_reached", speech)
+
+        requests = []
+        selections = []
+        fingerprints = set()
+        for args in (first, second):
+            kind = args.get("task_type")
+            request = args.get("request")
+            if not valid_start(args, self._harnesses):
+                return refuse("invalid_operation_or_request")
+            fingerprint = (kind, " ".join(request.split()).casefold())
+            if fingerprint in fingerprints:
+                return refuse("duplicate_request", "这两项调查内容重复了，请说一下要分别查什么。")
+            fingerprints.add(fingerprint)
+            request = request.strip()
+            selected = ()
+            if target := self.targets.get(kind):
+                draft = deepcopy(target)
+                request, refusal = draft.validate(args)
+                if refusal:
+                    return refuse("investigation_target_required")
+                selected = draft.accepted()
+                if not selected and (
+                    args.get("target_ids") or args.get("selection_type") == "reference"
+                ):
+                    return refuse("investigation_target_required")
+                selections.append((kind, draft))
+            elif args.get("target_ids"):
+                return refuse("investigation_target_required")
+            requests.append((kind, request, tuple((item.source, item.key) for item in selected)))
+
+        left, right = requests
+        if left[:2] == right[:2] or set(left[2]).intersection(right[2]):
+            return refuse("duplicate_request")
+        gate = asyncio.Event()
+        entries = ()
+        try:
+            entries = self.registry.prepare_pair(
+                (left[:2], right[:2]), origin_turn=self._aggregator.current_turn
+            )
+            for entry, (_, _, targets) in zip(entries, requests, strict=True):
+                entry.targets = targets
+                self._schedule(parent, entry, gate)
+            self.registry.register_pair(*entries)
+        except (Exception, asyncio.CancelledError) as exc:
+            for entry in entries:
+                if entry.task:
+                    entry.task.cancel()
+            if isinstance(exc, asyncio.CancelledError):
+                raise
+            logger.warning(
+                "investigation event=multi_start_setup_error type={}", type(exc).__name__
+            )
+            return refuse("start_failed", "这两项调查都没能启动，请稍后再试。")
+
+        for kind, draft in selections:
+            # Two independent queries must not select the last target for the next turn.
+            self.targets[kind].bind(draft.bound, draft.selected if len(selections) == 1 else None)
+        self._reset_request_state("start")
+        for entry in entries:
+            self._track_worker(entry)
+        gate.set()
+        if tracker := self._aggregator.tracker:
+            if tracker.coordinator:
+                entry = next(
+                    (e for e in entries if e.task_type == tracker.coordinator.task_type), entries[0]
+                )
+                tracker.coordinator.accepted(
+                    entry.origin_turn,
+                    entry.task_type,
+                    entry.request,
+                    [key for _, key in entry.targets],
+                    entry.version,
+                )
+            tracker.reset("accepted")
+        for entry in entries:
+            self._log_accepted(entry, "start")
+        a, b = entries
+        logger.info("investigation event=multi_start_accepted versions={},{}", a.version, b.version)
+        return (self._delegated(a, None), self._delegated(b, None)), (
+            f"两项调查都已受理，编号是 {a.ref.label} 和 {b.ref.label}，我会分别汇报。"
+        )
+
     async def _delegate_from_inference(self, params: FunctionCallParams):
+        if pair := self._start_pair.get():
+            await self._pair_callback(pair, params)
+            return
         origin = self._aggregator.inference_origin.get()
         # Compare before any mutation, including cancellation. Validation and
         # acceptance run without yielding, so a matching snapshot is still live.
@@ -1656,6 +1849,8 @@ class InvestigationManager:
 
     def invalidate(self, reason: str, *, ref: InvestigationRef | None = None) -> int | None:
         """Revoke one exact admission. Only disconnect can revoke the whole session."""
+        if reason == "disconnected":
+            self._pair_reply = None
         if reason == "disconnected" and self.confirmation:
             self._aggregator.interrupt_prompt()
             self.confirmation.close()
@@ -1945,31 +2140,14 @@ class InvestigationManager:
             origin_turn=self._aggregator.current_turn,
             resumed_from=recovery.intent.turn if recovery else None,
         )
-        # An eager task factory can enter the coroutine inside create_task().
-        # Keep the old record valid until scheduling succeeds and the new one is committed.
         registered = asyncio.Event()
-
-        async def run_registered():
-            await registered.wait()
-            if self.registry.is_active(investigation.ref):
-                await self._run(parent, investigation)
-
-        work = run_registered()
-        try:
-            investigation.task = self._frontend.create_task(
-                work, f"investigation-{investigation.version}"
-            )
-        except Exception:
-            work.close()
-            raise
+        self._schedule(parent, investigation, registered)
         try:
             previous = self.registry.register(investigation, replacing=replacing, reason=operation)
         except Exception:
             investigation.task.cancel()
             raise
-        if self._max_concurrent > 1:
-            ref = investigation.ref
-            investigation.task.add_done_callback(lambda _: self._retire_finished(ref))
+        self._track_worker(investigation)
         registered.set()
         if candidate:
             investigation.targets = ((candidate.source, candidate.key),)
@@ -1987,6 +2165,37 @@ class InvestigationManager:
                     investigation.origin_turn, task_type, request, ids, investigation.version
                 )
             tracker.reset("resumed" if recovery else "accepted")
+        self._log_accepted(investigation, operation, recovery)
+        return investigation
+
+    def _schedule(
+        self, parent: PipelineWorker, investigation: Investigation, registered: asyncio.Event
+    ):
+        # An eager task factory can enter the coroutine inside create_task().
+        # Keep the old record valid until scheduling succeeds and the new one is committed.
+
+        async def run_registered():
+            await registered.wait()
+            if self.registry.is_active(investigation.ref):
+                await self._run(parent, investigation)
+
+        work = run_registered()
+        try:
+            investigation.task = self._frontend.create_task(
+                work, f"investigation-{investigation.version}"
+            )
+        except (Exception, asyncio.CancelledError):
+            work.close()
+            raise
+
+    def _track_worker(self, investigation: Investigation):
+        if self._max_concurrent > 1:
+            ref = investigation.ref
+            investigation.task.add_done_callback(lambda _: self._retire_finished(ref))
+
+    @staticmethod
+    def _log_accepted(investigation: Investigation, operation: str, recovery=None):
+        task_type = investigation.task_type
         investigation_harness.log_benchmark_event(
             investigation.task_id,
             "accepted",
@@ -2009,7 +2218,6 @@ class InvestigationManager:
             operation,
             task_type,
         )
-        return investigation
 
     async def _run(self, parent: PipelineWorker, investigation: Investigation):
         ref = investigation.ref

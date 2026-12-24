@@ -24,7 +24,7 @@
 .\scripts\voice-studio\setup-windows.ps1
 ```
 
-安装脚本会创建独立的 Python 环境 `.venv`。如果根目录还没有 `.env`，脚本会从 [env.example](env.example) 复制 Voice Studio 的 10 组共 33 项配置，密钥和令牌留空。已有 `.env` 不会被覆盖，升级时可对照[换机配置说明](docs/voice-studio/README.md#新电脑的调查配置)补齐缺项。
+安装脚本会创建独立的 Python 环境 `.venv`。如果根目录还没有 `.env`，脚本会从 [env.example](env.example) 复制 Voice Studio 的 10 组共 34 项配置，密钥和令牌留空。已有 `.env` 不会被覆盖，升级时可对照[换机配置说明](docs/voice-studio/README.md#新电脑的调查配置)补齐缺项。
 
 ## 2. 配置语音和模型
 
@@ -129,6 +129,8 @@ VOLCENGINE_BACKEND_AGENT=1
 ### 体验双任务
 
 **只体验并行调查时**，设置 `VOLCENGINE_MULTI_TASK_CHANGES=0`，按步骤 ①、② 分轮新建两项调查。趁两份汇报都没开始时说“取消第二项”，本轮应保留两项。等一份汇报结束，若另一份还在查，再点名取消那一项。编号按本次通话的受理顺序保留。
+
+**要一次说出两项调查**，按[同轮双委派](docs/voice-studio/README.md#同轮双委派)设置 `VOLCENGINE_MULTI_START_MODE=parallel`，容量设为 2，确认模式保持 `off`，重启后把步骤 ① 和 ② 连起来说，最后加上“两份结果分别汇报”。预期收到两个任务编号和一句受理确认。回到分轮测试或开启单次确认前，先把该开关改回 `off` 并重启。
 
 **要体验步骤 ③ 至 ⑤ 的多任务操作**，设 `VOLCENGINE_MULTI_TASK_CHANGES=1`（默认）和 `VOLCENGINE_TASK_CONFIRMATION_MODE=off`。下文另有开启单次确认的体验方式。
 

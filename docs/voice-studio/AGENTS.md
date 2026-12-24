@@ -77,7 +77,7 @@
   tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
   tests/test_volcengine_task_topics.py tests/test_volcengine_task_benchmark.py tests/test_volcengine_confirmation.py tests/test_volcengine_intent.py tests/test_volcengine_pending_action.py tests/test_volcengine_authorization.py \
   tests/test_volcengine_continuity.py tests/test_volcengine_task_confirmation.py tests/test_volcengine_confirmation_playback.py \
-  tests/test_volcengine_confirmation_execution.py tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
+  tests/test_volcengine_confirmation_execution.py tests/test_volcengine_multi_start.py tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
 ```
@@ -99,6 +99,7 @@
 - [动态确认上下文](DESIGN.md#42431-b-前台语义路由与上下文)按组隔离任务表和历史，保留原始对照。覆盖超时后的首个有效话轮、同类业务通用称呼、复合插问、历史工具误调用和新增参数。路由、协议、文本线索与误领取分别记录。计时用串行，模型请求不含判分规则。
 - [确认超时与失效保护](DESIGN.md#42431-a-确认超时与失效保护)使用单调时钟和每次转换返回的新快照。覆盖到期前开口、判停和定稿乱序、空转写、超时回调迟到或重复、目标已交付、同主题任务退出后错误改派。失效后既要注入错误提议再尝试领取，也要验证有效新请求可以正常推理，明确操作可重新提议。
 - [待确认操作回归](../../tests/test_volcengine_pending_action.py)分别模拟确认问题的首帧、用户开口、播完和调查结论的首帧。交换开口与首帧的顺序，复测空转写、旧版回调、超时和并发领取。独立测试只注入已分类答复，不触发委派。接入时先记录开口，再处理音频撤回，另测语义识别、实际播放、任务变更和回执。
+- [同轮双委派回归](../../tests/test_volcengine_multi_start.py)须覆盖分片交错、名额不足、第二项失败回滚和插话。用原生聚合器核对两份回执、一次反馈及两个方向的汇报接续。默认关闭时保持原有分轮行为。
 - [双任务委派回归](../../tests/test_volcengine_multi_task_routing.py)必须经过前台工具处理函数和独立用户话轮。检查指代歧义、错误或过期编号、重复委派、执行期任务数变化、满额拒绝和单任务兼容。固定编号要覆盖 T1 退出后只剩 T2、替换为 T3、历史淘汰和重拨。模拟模型把“第一项”误填为 T2，逐项验证取消、改查、重播均无副作用。另测“第二项调查改查第一笔提交”，分开验证任务编号和提交序号。模型单点测试另外记录，不能当作真人交付验收。
 - [并发回归](../../tests/test_volcengine_concurrency.py)分别检查名额、任务引用、交付记录和播放通道。覆盖同类、跨类、反序完成、取消一项、无声重试与挂断。保留默认单任务的对照用例。
 - 调查交付回归重点看 [TestInvestigationForegroundHandoff 和 TestInvestigationEmptyTurnPipeline](../../tests/test_volcengine_investigations.py)。用 `run_test()` 构造先后顺序，断言写入内容、推理帧次数和失效版本行为。

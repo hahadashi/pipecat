@@ -89,9 +89,15 @@ async def chunks(parts: tuple, request_id: int):
             delta = SimpleNamespace(content=None, tool_calls=[tool])
         yield SimpleNamespace(model=None, usage=None, choices=[SimpleNamespace(delta=delta)])
 
+    yield SimpleNamespace(
+        model=None,
+        usage=None,
+        choices=[SimpleNamespace(delta=None, finish_reason="tool_calls" if index else "stop")],
+    )
+
 
 @pytest_asyncio.fixture
-async def voice(app):
+async def voice(app, request):
     """Replace only the provider stream, investigation work and audio synthesis."""
     registry = InvestigationRegistry()
     context = LLMContext()
@@ -115,7 +121,15 @@ async def voice(app):
         api_key="offline",
         settings=app["OpenAILLMService"].Settings(system_instruction=instructions),
     )
-    manager = InvestigationManager(llm, out, tasks, max_concurrent=2)
+    parallel_starts = getattr(request, "param", False)
+    manager = InvestigationManager(
+        llm,
+        out,
+        tasks,
+        max_concurrent=2,
+        parallel_starts=parallel_starts,
+        multi_task_changes=not parallel_starts,
+    )
     llm.investigation = manager
     llm.add_event_handler("on_before_push_frame", out.observe_llm_output)
     context.set_tools(ToolsSchema(standard_tools=[manager.tool()]))
@@ -144,7 +158,7 @@ async def voice(app):
     completion = AsyncMock()
     llm._client.chat.completions.create = completion
 
-    async def say(text: str, *responses: tuple) -> Turn:
+    async def say(text: str, *responses: tuple, local_reply=False, receipts=None) -> Turn:
         nonlocal turn
         turn = Turn()
         expected = sum(isinstance(p, dict) for response in responses for p in response)
@@ -157,10 +171,12 @@ async def voice(app):
         await worker.queue_frame(
             LLMMessagesAppendFrame(messages=[{"role": "user", "content": text}], run_llm=True)
         )
+        if receipts is not None:
+            expected = receipts
         # A tool result and the preceding response end can cross in the TTS queue.
         ends = 0
         async with asyncio.timeout(4):
-            while ends < len(responses) or len(turn.receipts) < expected:
+            while ends < len(responses) + int(local_reply) or len(turn.receipts) < expected:
                 if isinstance(await done.get(), LLMFullResponseEndFrame):
                     ends += 1
         assert len(turn.requests) == len(responses)
@@ -312,3 +328,49 @@ async def test_capacity_speech_agrees_with_current_table(voice, full):
     else:
         assert voice.registry.current.ref.label == "T3"
         reply.exclude_claim("名额已经满了")
+
+
+@pytest.mark.parametrize("voice", [True], indirect=True)
+@pytest.mark.parametrize("prefix", [(), ("两项都", "已经开始了。")])
+async def test_parallel_starts_one_local_receipt(voice, prefix):
+    reply = await voice.say(
+        "分析这个仓库，另外调研开源语音合成模型。", (*prefix, CODE, WEB), local_reply=True
+    )
+    assert [r["status"] for r in reply.receipts] == ["delegated", "delegated"]
+    assert {r["investigation_ref"] for r in reply.receipts} == {"T1", "T2"}
+    assert [e.task_type for e in voice.registry.active_tasks()] == [
+        CODE["task_type"],
+        WEB["task_type"],
+    ]
+    assert len(reply.requests) == 1
+    rules = reply.requests[0]["messages"][0]["content"]
+    assert "同一次模型响应中连续调用两次" in rules
+    assert "每轮最多发起一个委派操作" not in rules
+    assert "".join(reply.speech) == "两项调查都已受理，编号是 T1 和 T2，我会分别汇报。"
+    plain = await voice.say("说句诗。", ("床前", "明月光。"))
+    assert "".join(plain.speech) == "床前明月光。"
+    assert not plain.receipts
+
+
+@pytest.mark.parametrize("voice", [True], indirect=True)
+async def test_pair_one_free_slot_has_one_refusal_and_no_partial_start(voice):
+    await voice.say(CODE["request"], (CODE,), ("T1 已受理。",))
+    first = voice.registry.current
+    reply = await voice.say("另外再调查两个方向。", ("两项都已受理。", WEB, CODE), local_reply=True)
+    assert [r["status"] for r in reply.receipts] == ["investigation_limit_reached"] * 2
+    assert voice.registry.active_tasks() == (first,)
+    assert voice.registry.version == 1
+    assert "".join(reply.speech) == "目前只剩一个调查名额，想优先查哪一项？"
+
+
+@pytest.mark.parametrize("voice", [True], indirect=True)
+@pytest.mark.parametrize(
+    "parts",
+    [(CODE, CHANGE), (WEB, CODE, WEB), (CODE, {"operation": "cancel", "investigation_ref": "T1"})],
+)
+async def test_mixed_and_excess_operations_never_reach_handler(voice, parts):
+    reply = await voice.say("处理一下。", ("都已经办好了。", *parts), receipts=0)
+    assert voice.registry.version == 0
+    assert not reply.receipts
+    assert "没能确认" in "".join(reply.speech)
+    reply.exclude_claim("都已经办好了")

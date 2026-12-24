@@ -24,7 +24,7 @@
 | 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
 | 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 33 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 34 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
 
 若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
 
@@ -44,6 +44,7 @@
 | `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，同时限制 MCP 和 HTTP API 单次搜索。超时后向模型返回失败提示。 |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
 | `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT` | 每通电话默认 `1`，设置 `2` 并重启后启用[双任务委派](DESIGN.md#423-前台委派与任务引用)。空值按 `1` 处理，开启后台时其他值会阻止启动。 |
+| `VOLCENGINE_MULTI_START_MODE` | 默认 `off`，按话轮分别委派。实验值 `parallel` 允许同一响应发起两项独立调查，要求容量为 2、单次确认关闭。见[同轮双委派](#同轮双委派)。 |
 | `VOLCENGINE_MULTI_TASK_CHANGES` | 双任务下设为 `0`，仅允许取消或改查从开口到操作时均为唯一目标的同一项调查。设为 `1` 允许从多项中指定目标。缺省或空值沿用 `1`。不改变并发名额、查询进度、重播和单任务配置。 |
 | `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。容量为 2 时可显式选择 [`single` 单次确认](#42432-c-确认后执行与回执)，确认后会真实取消或改查。容量为 1 时仍关闭。仅支持 `off` 和 `single`。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
@@ -61,6 +62,7 @@ macOS 和 Windows 共用同一份模板。已有 `.env` 的电脑升级时，对
 VOLCENGINE_BACKEND_AGENT=1
 VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=1
 VOLCENGINE_MULTI_TASK_CHANGES=1
+VOLCENGINE_MULTI_START_MODE=off
 VOLCENGINE_TASK_CONFIRMATION_MODE=off
 VOLCENGINE_WEB_SEARCH_PROVIDER=api
 VOLCENGINE_WEB_EVIDENCE_MODE=enhance
@@ -142,7 +144,7 @@ VOLCENGINE_TASK_CONFIRMATION_MODE=off
 
 [任务编号](DESIGN.md#通话内固定编号)按整通电话累计，和话轮、播放先后、当前列表位置无关。T1 退出后，“第一项”仍指 T1。若助手直接说明已结束，可没有工具事件。若模型仍尝试操作，核对 `stale_request` 等拒绝回执和 T2 的后续状态，确认它未被取消、替换或重播。
 
-[4.2.2 交付调度](DESIGN.md#422-多结果交付调度)已完成[单任务语音回归](PROGRESS.md#422-单任务语音回归)，双任务接续仅在离线测试中验证。开启调试日志时，`event=result_reserved` 中的 `version` 表示受理顺序，`ready_sequence` 表示汇报就绪顺序。预留通道后还需核对 `result_released`、`result_delivered` 和 `result_playout_ended`。首帧仅确认服务端开始交付。遇到 `result_no_audio` 时，另一份可播结果可以先播，无声的那份等新话轮再复查。
+[4.2.2 交付调度](DESIGN.md#422-多结果交付调度)已完成[单任务语音回归](PROGRESS.md#422-单任务语音回归)，[双任务真人验收](PROGRESS.md#同轮双委派真人验收)已验证按就绪顺序接续。开启调试日志时，`event=result_reserved` 中的 `version` 表示受理顺序，`ready_sequence` 表示汇报就绪顺序。预留通道后还需核对 `result_released`、`result_delivered` 和 `result_playout_ended`。首帧仅确认服务端开始交付。遇到 `result_no_audio` 时，另一份可播结果可以先播，无声的那份等新话轮再复查。
 
 浏览器断开、空闲超时结束管线或运行器异常退出，都会[清空这通电话的调查记录](DESIGN.md#通话如何结束调查)。排查时，活动调查的 `event=invalidated reason=disconnected` 表示该调查随通话结束而失效。要区分主动挂断和空闲退出，还需核对附近的 `Client disconnected`、`Idle timeout detected` 或异常日志。
 
@@ -178,6 +180,20 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 - 只有 `result_released` 时，先看 `mode`。`foreground_llm` 需要后续 `llm_input`，`prepared_stream` 和 `prepared_text` 看 `report_text_to_tts`。再查 `synthesis_end` 和 `result_deferred`。按同一通话的 `version`、`attempt` 关联首帧，避免把插问答复的 `playout_start` 当成汇报。若已记录 `result_delivered` 仍听不到，检查打断、WebRTC 接收和浏览器播放。
 - 豆包 TTS 连接继续发送 WebSocket 心跳，并以 15 秒的消息接收超时判断连接是否还能输送数据。
 - 若豆包连接失败并报 `gaierror`，先验证 `openspeech.bytedance.com` 能否从服务进程所在环境解析，以及显式代理端口是否正在监听。
+
+### 同轮双委派
+
+4.3.2 实验模式需要开启后台调查并配置对应工具。在 `.env` 中设置下面三项后重启，检查启动日志中的 `parallel_starts=1`。为单独体验新建，可另设 `VOLCENGINE_MULTI_TASK_CHANGES=0`，限制在多项调查间取消或改查。
+
+```dotenv
+VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2
+VOLCENGINE_TASK_CONFIRMATION_MODE=off
+VOLCENGINE_MULTI_START_MODE=parallel
+```
+
+- 新通话中一次说完“帮我深入分析 pipecat-ai/pipecat 最近一次提交，再独立调查深圳周末适合亲子的室内活动，两份结果分别汇报”。预期同一话轮有两份 `delegated` 回执、一句受理反馈和两份独立汇报。看 `event=multi_start_accepted` 的两个编号，分别跟踪交付事件。
+- 说“比较深圳和广州的周末亲子活动，给我一份综合建议”，应只有一项调查。只剩一个名额时再提出两项独立调查，应先问优先级。若实际提交了两次调用，检查 `event=multi_start_refused`。若只有一次，检查 `request` 是否把两份报告合并，并核对受理回执和口头反馈。调用流异常看 `event=multi_start_invalid_stream`。
+- 实验模式可能延迟普通问答首播。恢复 `VOLCENGINE_MULTI_START_MODE=off` 后重启即可回退，双任务容量仍可保留。切换到单任务或 `single` 确认前也需关闭实验模式。详见[技术边界](DESIGN.md#同轮双委派)。
 
 ### Brave 中文检索排查
 
@@ -611,6 +627,7 @@ B、C、D 仅在同一轮实验、同一场景、同一步且输入一致时复�
 VOLCENGINE_BACKEND_AGENT=1
 VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2
 VOLCENGINE_MULTI_TASK_CHANGES=1
+VOLCENGINE_MULTI_START_MODE=off
 VOLCENGINE_TASK_CONFIRMATION_MODE=single
 ```
 

@@ -210,6 +210,29 @@ class InvestigationRegistry:
             resumed_from,
         )
 
+    def prepare_pair(
+        self, requests: tuple[tuple[str, str], tuple[str, str]], *, origin_turn: int
+    ) -> tuple[Investigation, Investigation]:
+        """Stage consecutive references without reserving either version."""
+        first, second = requests
+        a = self.prepare(*first, origin_turn=origin_turn)
+        b = Investigation(InvestigationRef(uuid4().hex, a.version + 1), *second, origin_turn)
+        return a, b
+
+    def register_pair(self, first: Investigation, second: Investigation) -> None:
+        """Publish both new records together after validating both reservations."""
+        records = {entry.task_id: entry for entry in (first, second)}
+        if (
+            self._closed
+            or len(records) != 2
+            or records.keys() & self._tasks.keys()
+            or first.version != self._version + 1
+            or second.version != first.version + 1
+        ):
+            raise ValueError("Invalid or stale investigation pair")
+        self._tasks.update(records)
+        self._version = second.version
+
     def register(
         self,
         entry: Investigation,

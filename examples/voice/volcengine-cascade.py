@@ -49,7 +49,9 @@ from volcengine_investigation_harness import (
 from volcengine_investigation_registry import InvestigationRegistry
 from volcengine_investigation_routing import (
     DUAL_TASK_INSTRUCTIONS,
+    enable_parallel_starts,
     investigation_capacity,
+    multi_start_enabled,
     multi_task_changes,
     restrict_changes,
     task_confirmation_mode,
@@ -61,6 +63,7 @@ from volcengine_investigations import (
     InvestigationTTS,
     InvestigationUserAggregator,
 )
+from volcengine_multi_start import route_starts
 from volcengine_output_guard import GuardedLLM
 from volcengine_search_provider import SearchError, SearchProvider, SearchResponse, mcp_response
 from volcengine_task_definition import RegisteredTask, TaskDefinition, register_tasks
@@ -281,7 +284,25 @@ class RoutingLLM(GuardedLLM):
         if self.investigation is None:
             return await super()._process_context(context)
         with self.investigation.inference_scope():
+            if self.investigation.parallel_starts and not self._report_playback:
+                if speech := self.investigation.take_pair_reply(context):
+                    return await self._push_llm_text(speech)
             return await super()._process_context(context)
+
+    async def run_function_calls(self, function_calls):
+        manager = self.investigation
+        if (
+            manager
+            and manager.parallel_starts
+            and len(function_calls) > 1
+            and any(call.function_name == "delegate" for call in function_calls)
+        ):
+            if self._report_playback or manager.action_completed or not manager.inference_current():
+                return
+            # The native parallel runner copies the context into both tool tasks.
+            with manager.start_pair_scope(function_calls):
+                return await super().run_function_calls(function_calls)
+        return await super().run_function_calls(function_calls)
 
     def clarification_target(self):
         return next(
@@ -291,6 +312,15 @@ class RoutingLLM(GuardedLLM):
     async def get_chat_completions(self, context):
         """Bind the prepared tool set to this stream, including across interrupted requests."""
         manager = self.investigation
+        if (
+            manager
+            and manager.parallel_starts
+            and not self._report_playback
+            and not manager.action_completed
+            and not self.clarification_target()
+            and manager.inference_current()
+        ):
+            return route_starts(await super().get_chat_completions(context), manager)
         confirmation = getattr(manager, "confirmation", None)
         if not confirmation or not manager.inference_current():
             return await super().get_chat_completions(context)
@@ -339,6 +369,13 @@ class RoutingLLM(GuardedLLM):
             blocker = self.investigation.change_blocker()
             if blocker:
                 restrict_changes(params, blocker)
+        if (
+            getattr(self.investigation, "parallel_starts", False)
+            and params.get("tool_choice") != "none"
+            and messages
+            and isinstance(messages[0].get("content"), str)
+        ):
+            enable_parallel_starts(params)
         confirmation = getattr(self.investigation, "confirmation", None)
         if confirmation and self.investigation.inference_current():
             self._confirmation_request.set(confirmation.configure(params, change_blocker=blocker))
@@ -495,6 +532,9 @@ async def run_bot(
             max_concurrent=max_concurrent,
             confirmation_mode=confirmation_mode,
             multi_task_changes=allow_changes,
+            parallel_starts=multi_start_enabled(
+                os.environ, capacity=max_concurrent, confirmation=confirmation_mode
+            ),
         )
         llm.investigation = investigation
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
@@ -938,10 +978,11 @@ async def load_tools(*, definitions=None):
             capacity = investigation_capacity(os.environ)
             mode = task_confirmation_mode(os.environ, capacity=capacity)
             logger.info(
-                "Voice studio investigation_capacity={} confirmation_mode={} multi_task_changes={}",
+                "Voice studio investigation_capacity={} confirmation_mode={} multi_task_changes={} parallel_starts={}",
                 capacity,
                 mode,
                 int(multi_task_changes(os.environ)),
+                int(multi_start_enabled(os.environ, capacity=capacity, confirmation=mode)),
             )
         tools = ToolsSchema(standard_tools=[managed_mcp_tool(t) for t in tools.standard_tools])
         yield tools, tasks

@@ -50,6 +50,15 @@ class _Response:
 
 
 _ASCII_LOWER = str.maketrans("DSML", "dsml")
+
+
+def contains_tool_markup(text: str) -> bool:
+    """Apply the same protocol guard even when pre-tool speech will be suppressed."""
+    state = _Response()
+    _, blocked = state.feed(text)
+    return blocked or "|" in state.suffix.replace("｜", "|")
+
+
 _response: ContextVar[_Response | None] = ContextVar("voice_response", default=None)
 
 

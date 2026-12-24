@@ -47,7 +47,7 @@ def test_invalid_capacity(raw):
 
 
 class Conversation(Session):
-    def __init__(self, capacity=2, *, multi_task_changes=True):
+    def __init__(self, capacity=2, *, multi_task_changes=True, parallel_starts=False):
         async def run(*args, **kwargs):
             await asyncio.Event().wait()
 
@@ -55,7 +55,12 @@ class Conversation(Session):
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
 
-        super().__init__(run, max_concurrent=capacity, multi_task_changes=multi_task_changes)
+        super().__init__(
+            run,
+            max_concurrent=capacity,
+            multi_task_changes=multi_task_changes,
+            parallel_starts=parallel_starts,
+        )
         self.front.cancel_task.side_effect = cancel
         self.user = InvestigationUserAggregator(
             self.out._context, LLMUserAggregatorParams(), self.out

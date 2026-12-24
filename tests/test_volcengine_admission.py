@@ -41,7 +41,15 @@ WEB = BRAVE_RESEARCH.name
 class Session:
     """Use real admission and delivery with a controlled worker and output track."""
 
-    def __init__(self, run, *, max_concurrent=1, queue_speech=None, multi_task_changes=True):
+    def __init__(
+        self,
+        run,
+        *,
+        max_concurrent=1,
+        queue_speech=None,
+        multi_task_changes=True,
+        parallel_starts=False,
+    ):
         self.out = InvestigationAggregator(
             LLMContext(), InvestigationRegistry(), queue_speech or AsyncMock()
         )
@@ -59,6 +67,7 @@ class Session:
             },
             max_concurrent=max_concurrent,
             multi_task_changes=multi_task_changes,
+            parallel_starts=parallel_starts,
         )
 
     async def submit(self, task_type, operation="start"):

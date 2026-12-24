@@ -35,6 +35,17 @@ def task_confirmation_mode(env: Mapping[str, str], *, capacity: int) -> Literal[
     return "single" if mode == "single" and capacity == 2 else "off"
 
 
+def multi_start_enabled(env: Mapping[str, str], *, capacity: int, confirmation: str) -> bool:
+    """Only opt dual-capacity calls without the separate confirmation protocol into pairs."""
+    key = "VOLCENGINE_MULTI_START_MODE"
+    value = env.get(key, "").strip() or "off"
+    if value not in ("off", "parallel"):
+        raise ValueError(f"{key} 仅支持 off 或 parallel")
+    if value == "parallel" and (capacity != 2 or confirmation != "off"):
+        raise ValueError(f"{key}=parallel 要求双任务容量为 2，且确认模式为 off")
+    return value == "parallel"
+
+
 def multi_task_changes(env: Mapping[str, str]) -> bool:
     """Allow targeting one of several investigations unless the call opts out."""
     key = "VOLCENGINE_MULTI_TASK_CHANGES"
@@ -51,13 +62,13 @@ DUAL_REFERENCE_RULES = (
     "简短列出编号和主题，让用户明确说出操作和编号。不可自行选择最新任务。"
 )
 
+_SINGLE_START_RULE = "每轮最多发起一个委派操作。同一句提出两项独立调查时先问先查哪项。"
 _DUAL_START = (
     "本通电话最多同时受理两项调查，可以同类。每次推理以当前任务表的可用名额、编号和状态为准。"
     "用户分轮提出独立调查（如保留原调查、另外再查）且有空位时，立即调用 delegate 的 start，"
     "省略 investigation_ref，不要询问是否替换，不要等待前一项汇报。"
     "第二项调查也直接委派，定位最新提交、搜集资料均交给新调查完成，不先在前台查询。"
-    "每轮最多发起一个委派操作。"
-    "同一句提出两项独立调查时先问先查哪项。普通插问不影响调查。"
+    f"{_SINGLE_START_RULE}普通插问不影响调查。"
 )
 _DUAL_CHANGE = (
     "start 和 replace 的 task_type 指新调查类型，request 写清目标和篇幅要求。"
@@ -79,6 +90,21 @@ _DUAL_RECEIPTS = (
     "delivery_retry_scheduled 后由程序重播。转述后台结论时仅汇报本次指定的结果，不重复其他任务。"
 )
 DUAL_TASK_INSTRUCTIONS = _DUAL_START + _DUAL_CHANGE + _DUAL_RECEIPTS
+
+
+def enable_parallel_starts(params: dict) -> None:
+    """Apply after change restrictions, which may have rewritten the dual-task rules."""
+    first, *rest = params["messages"]
+    content = first["content"].replace(
+        _SINGLE_START_RULE,
+        "按用户要独立汇报的调查结果数决定新建数量。综合对比、多目标合成一份报告或同一项的多个分析维度，仅一次 delegate start。"
+        "结合上文，明确要求两个都查时补全尚未受理的调查，已受理的不再新建。"
+        "只有两个明确独立的新调查且有两个空位时，同一次模型响应中连续调用两次 delegate，"
+        "每次 operation=start，各带一个 task_type 和独立完整的 request，不合并，不等第一项回执。"
+        "两个独立新调查但只有一个空位时先问优先哪项，不启动、不排队。其余情况每轮最多一个操作。"
+        "不得混合新建和变更，不把否定、询问或改查当成新增。工具调用前不口头承诺。",
+    )
+    params["messages"] = [{**first, "content": content}, *rest]
 
 
 def restrict_changes(params: dict, reason: str) -> None:
