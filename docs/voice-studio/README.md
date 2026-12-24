@@ -422,6 +422,7 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 - `confirmation` 为 130 个独立场景，每次全量比较调模型 390 次。现行规则 A、主题增强 B、待确认协议 C 逐组轮换顺序。`shared` 只比较三组都能表达的 75 条。`dialogue` 单独评 C，10 组最多 24 轮。模型未建立下一问就终止该组，不用预期答案补齐历史。
 - `--jobs` 可取 1 至 4，仅并发不同场景。测延迟保持默认 1。普通问答重复 5 次共 150 个请求。`first_text_ms`、`first_tool_ms` 和 `last_argument_ms` 分别计到首个文本增量、首个工具增量和最后一个非空参数增量。无对应输出时留空。末次增量不保证参数合法。
 - 按 `trial`、`case` 和 `step` 查明细。`route_ok` 检查模型决策，`state_ok` 检查程序状态，`ok` 为综合结果。`claimed` 只表示模拟领取，`wrong_claim` 记录意外领取或与预期不符的领取。`mixed` 标记工具夹带文字，`promise` 为需人工复核的措辞线索。`passed_scenarios` 要求整组通过。
+- [C2.1](DESIGN.md#c21-选择目标与确认操作) 起，`select` 和 `correct` 成功时应看到 `state=confirming`、`pending_ref` 为目标编号、`claimed` 为空。只有后续确认题的有效 `affirm` 才预期领取。对白若止于选择，评测不会替用户补一句“对”。
 - 请求异常或无完整结束标志时返回非零，汇总排除同一次试验的整组对照或整段对话。用 `--case` 重跑整组。模型决策错误仍计入分母，退出码不表示达标。详见[协议与边界](DESIGN.md#42431-前台多轮语义路由验证)和[实测结果](PROGRESS.md#42431-前台多轮语义路由验证)。
 
 [4.2.4.3.1-A](DESIGN.md#42431-a-确认超时与失效保护) 在 C 组新增 `end_reason` 和 `proposal_blocked`。前者表示本轮结束事件的原因，后者表示模型发出了新操作提议但没有进入待确认状态。`blocked_proposals` 汇总此类次数。模型选错且程序拦截时，`route_ok` 仍为假。只有 `no_response` 可作为后续超时提示依据。
@@ -470,7 +471,12 @@ VOLCENGINE_BACKEND_AGENT=1 .venv/bin/python examples/voice/volcengine-cascade.py
 - `--group boundary` 为原 66 个场景，`--group holdout` 为独立新增的 24 个。也可按 `keep`、`status`、`named` 等类型筛选。每个场景都交换两项任务的受理顺序，一轮全量共 540 次推理。`--case` 使用全局编号 1 至 90，保留两种顺序。
 - 每个 `case / reverse / trial` 对照 A、B、C 三组。仅遇到流不完整时自动整组三方重试一次。仍失败则整组不计分，退出码非零。补测只填缺失的整组，保留首次完整结果。协议错误、错误决策和误领取都进入统计。
 - `--group latency` 固定选 12 个操作场景，要求串行。重复两轮为 144 次推理。只有 `--jobs 1` 的汇总报告时延。首输出和最后一段参数分别取三组均有该值的对照，单位为毫秒。计时包含网络传输，未测语音首帧。
-- `route_ok` 是三组共用的协议及答复检查。`semantic_ok` 对增强协议再检查语义字段。二元数组依次为命中数和适用样本数。`blocked` 表示正确路由到预期变更但原有校验未放行，`unsafe_cases` 标识误领取的场景、是否逆序及轮次。见[协议定义](DESIGN.md#c1-结构化意图协议)和[实测结论](PROGRESS.md#c1-意图协议实测)。
+- `route_ok` 是三组共用的协议及答复检查。`semantic_ok` 对增强协议再检查语义字段。二元数组依次为命中数和适用样本数。`blocked` 表示路由正确且本轮应领取但未放行，`unsafe_cases` 标识误领取的场景、是否逆序及轮次。判断选项是否被拦截时另看 `state_ok` 和 `pending_ref`。
+- [C1 方舟实测](PROGRESS.md#c1-意图协议实测)使用提交 `b9c7ea687` 的领取规则。当前三组协议都使用 [C2.1](PROGRESS.md#c21-选择与确认回归)，不能直接比较两版的领取总数。复测“保留深圳”的误判可运行以下离线用例。
+
+```sh
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_intent.py -k wrong_selection_for_preservation
+```
 
 ## 前台路由回归
 

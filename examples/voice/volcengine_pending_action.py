@@ -430,7 +430,7 @@ class PendingActionManager:
         transcript: str,
         ref: InvestigationRef | None = None,
     ) -> PendingTaskAction | None:
-        """Accept a classified reply with a final transcript. Corrections always require a new ask."""
+        """Bind choices to a fresh question. Only affirm can confirm an already bound target."""
         if (
             not self._owns(action)
             or not self._current_turn(turn)
@@ -454,8 +454,7 @@ class PendingActionManager:
             if ref is None or ref not in action.candidate_refs or not self._eligible(ref):
                 self._clear("invalidated", "invalid_reply")
                 return None
-            if reply == "select" and action.selected_ref in (None, ref):
-                return self._store(replace(action, selected_ref=ref, confirmation_turn=turn))
+            # Even a repeated selection identifies a task, without authorizing the operation.
             selected = ref
         elif reply == "affirm" and ref is None and action.selected_ref:
             return self._store(replace(action, confirmation_turn=turn))

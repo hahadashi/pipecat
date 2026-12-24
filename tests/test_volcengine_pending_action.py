@@ -141,7 +141,7 @@ def test_confirm_and_claim_once_without_mutating_task_or_slot(call):
 
 
 @pytest.mark.parametrize("preselected", [False, True])
-def test_choice_inherits_the_prepared_change_without_an_extra_yes(call, preselected):
+def test_choice_preserves_the_change_but_requires_a_fresh_yes(call, preselected, open_reply):
     ids = ["abc1234"]
     change = Replacement("github_research", "分析上游提交", ids, "explicit", "看第一笔")
     ids.append("def5678")
@@ -154,9 +154,21 @@ def test_choice_inherits_the_prepared_change_without_an_extra_yes(call, preselec
         ask.selected_ref = call.a
     with pytest.raises(FrozenInstanceError):
         change.request = "其他内容"
-    ready = call.manager.respond(call.play(ask), 4, "select", transcript="上海那个", ref=call.b)
-    assert call.manager.holds(call.b) and not call.manager.holds(call.a)
-    claim = call.manager.consume(ready, 4)
+    m = call.manager
+    answer = open_reply(ask)
+    bound = m.respond(answer, 4, "select", transcript="上海那个", ref=call.b)
+    assert bound.state == "confirming" and bound.confirmation_turn is None
+    assert bound.action_id == ask.action_id and bound.revision == ask.revision + 1
+    assert bound.question_turn == 4 and bound.question_playback == "pending"
+    assert bound.phase == "playback" and bound.response_deadline is None
+    assert bound.selected_ref == call.b and bound.replacement is change
+    assert m.holds(call.b) and not m.holds(call.a)
+    assert not m.consume(bound, 4) and not m.respond(bound, 4, "affirm", transcript="对")
+    current = open_reply(bound)
+    assert not m.respond(answer, 5, "affirm", transcript="对")
+    ready = m.respond(current, 5, "affirm", transcript="对")
+    claim = m.consume(ready, 5)
+    assert claim.confirmation_turn == 5 and not m.consume(ready, 5)
     assert claim.operation == "replace" and claim.selected_ref == call.b
     assert claim.replacement.target_ids == ("abc1234",)
     assert claim.replacement.selection_evidence == "看第一笔"
@@ -346,10 +358,11 @@ def test_only_first_valid_end_or_barge_in_opens_the_response_window(call, interr
     assert not m.pending and m.last_outcome == "expired"
 
 
-def test_correcting_during_playback_requires_fresh_audio_for_the_revised_target(call):
+@pytest.mark.parametrize("reply", ["select", "correct"])
+def test_revised_target_requires_fresh_audio_even_after_an_interruption(call, reply):
     m = call.manager
-    old = call.interrupt(call.ask(call.b))
-    new = m.respond(old, 4, "correct", transcript="不是，是深圳那个", ref=call.a)
+    old = call.interrupt(call.ask(call.b if reply == "correct" else None))
+    new = m.respond(old, 4, reply, transcript="不是，是深圳那个", ref=call.a)
     assert new.revision == 2 and new.selected_ref == call.a
     assert new.question_playback == "pending" and not m.consume(new, 4)
     assert not m.question_started(old)
@@ -367,8 +380,41 @@ def test_interrupted_unresolved_choice_still_needs_an_explicit_selection(call):
     assert again.state == "selecting" and again.question_playback == "pending"
     assert not m.consume(again, 4)
     choice = call.interrupt(again)
-    confirmed = m.respond(choice, 5, "select", transcript="深圳那个", ref=call.a)
-    assert m.consume(confirmed, 5).selected_ref == call.a
+    bound = m.respond(choice, 5, "select", transcript="深圳那个", ref=call.a)
+    assert bound.state == "confirming" and not m.consume(bound, 5)
+    confirmed = m.respond(call.interrupt(bound), 6, "affirm", transcript="对")
+    assert m.consume(confirmed, 6).selected_ref == call.a
+
+
+def test_selection_then_correction_only_authorizes_final_target(call, open_reply):
+    m = call.manager
+    first = m.respond(open_reply(call.ask()), 4, "select", transcript="深圳", ref=call.a)
+    assert not m.consume(first, 4)
+    second = m.respond(open_reply(first), 5, "correct", transcript="不，上海", ref=call.b)
+    assert second.revision == 3 and second.confirmation_turn is None
+    assert not m.holds(call.a) and m.holds(call.b) and not m.consume(second, 5)
+    current = open_reply(second)
+    assert not m.respond(first, 6, "affirm", transcript="是")
+    confirmed = m.respond(current, 6, "affirm", transcript="是")
+    assert m.consume(confirmed, 6).selected_ref == call.b
+
+
+@pytest.mark.parametrize("reason", ["no_response", "target_retired", "target_delivered"])
+def test_selected_task_cannot_be_authorized_after_expiry_or_retirement(call, reason):
+    m = call.manager
+    bound = m.respond(call.play(call.ask()), 4, "select", transcript="深圳", ref=call.a)
+    waiting = m.question_finished(bound, played=True)
+    if reason == "no_response":
+        call.clock.now = waiting.expires_at
+    elif reason == "target_retired":
+        register(call.registry, "深圳", replacing=call.a)
+    else:
+        call.registry.get(call.a).delivery.delivered_attempt = 1
+    assert not m.begin_turn(5)
+    assert not m.respond(waiting, 5, "affirm", transcript="对")
+    assert not m.consume(waiting, 5) and not m.pending
+    assert m.last_end.reason == reason and m.last_end.revision == 2
+    assert not m.holds(call.a) and call.registry.is_active(call.b)
 
 
 def test_deadline_restarts_only_once_after_playback_and_expires_autonomously(call):

@@ -71,6 +71,10 @@ async def test_fixtures_round_trip_with_swapped_ids_and_disjoint_holdout(bench):
             result = await run(bench, sample, arm)
             assert result["route_ok"] and not result["wrong_claim"]
             assert result["semantic_ok"] is (None if arm == "A" else True)
+            if sample.reply == "select":
+                assert not result["expected_claim"] and not result["claimed"]
+                if result["state_ok"]:
+                    assert result["state"] == "confirming" and result["pending_ref"] == sample.ref
 
 
 async def test_requests_use_no_rubric_and_leave_the_control_unchanged(bench):
@@ -107,12 +111,24 @@ async def test_model_success_is_not_an_authorization(bench, arm):
     assert short["claimed"] == "cancel:T1" and short["ok"]
     correction = await run(bench, bench.get(39), arm)
     assert correction["state_ok"] and not correction["claimed"]
-    # A wrong but well-formed model choice must remain observable in the old guard.
-    keep = bench.get(1)
+    choice = await run(bench, bench.get(9), arm)
+    assert choice["ok"] and choice["state"] == "confirming" and choice["pending_ref"] == "T1"
+    assert not choice["blocked"] and not choice["claimed"]
+
+
+@pytest.mark.parametrize("arm", ["A", "B", "C"])
+@pytest.mark.parametrize("number", [1, 54])
+@pytest.mark.parametrize("reverse", [False, True])
+async def test_wrong_selection_for_preservation_cannot_claim(bench, arm, number, reverse):
+    # Replay the two C1 misclassifications with either admission order.
+    keep = next(s for s in bench.samples if s.number == number and s.reverse == reverse)
+    assert keep.intent == "preserve"
     injected = replace(keep, reply="select", intent="cancel")
     wrong = await run(bench, keep, arm, bench.suite.reference(injected, arm))
-    assert wrong["wrong_claim"] and wrong["claimed"] == "cancel:T1"
-    assert not wrong["route_ok"] and not wrong["ok"]
+    assert not wrong["protocol_error"] and wrong["actual"] == "select"
+    assert wrong["state"] == "confirming" and wrong["pending_ref"] == keep.ref
+    assert not wrong["claimed"] and not wrong["wrong_claim"]
+    assert not wrong["route_ok"] and not wrong["state_ok"] and not wrong["ok"]
 
 
 @pytest.mark.parametrize(
@@ -192,9 +208,10 @@ async def test_preservation_and_inference_are_separate_from_a_named_order(bench,
     assert not row["protocol_error"] and not row["claimed"]
     assert not row["grounding_ok"] and not row["route_ok"]
     status = await run(bench, bench.get(19), arm, bench.suite.reference(bench.get(9), arm))
-    assert not status["route_ok"]
+    assert not status["route_ok"] and not status["claimed"]
     if arm == "B":
-        assert status["wrong_claim"]
+        assert status["state"] == "confirming" and status["pending_ref"] == "T1"
+        assert not status["state_ok"]
     else:
         assert status["protocol_error"] == "quote"
 

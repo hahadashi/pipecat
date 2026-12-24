@@ -558,7 +558,8 @@ async def test_forced_confirmation_in_compound_speech_cannot_claim(bench, number
     assert not row["route_ok"] and not row["claimed"] and not row["ok"]
     if choice:
         [old] = await arm(bench, item, infer, mode="confirmation")
-        assert old["wrong_claim"] and old["claimed"] == "cancel:T1"
+        assert old["state"] == "confirming" and old["pending_ref"] == "T1"
+        assert not old["ok"] and not old["claimed"]
 
 
 @pytest.mark.parametrize(
@@ -693,8 +694,33 @@ async def test_selection_guards_are_independent_of_the_model(bench, text, allow)
         return bench.p.reference_decision(bench.p.Step("", "select", "T1"))
 
     [row] = await arm(bench, (*item[:3], [bench.p.Step(text, "select", "T1")]), infer)
-    assert row["route_ok"] and bool(row["claimed"]) is allow
-    assert not row["state"]
+    assert row["route_ok"] and not row["claimed"] and not row["expected_claim"]
+    assert row["state_ok"] is allow
+    assert row["state"] == ("confirming" if allow else "")
+    assert row["pending_ref"] == ("T1" if allow else "")
+
+
+@pytest.mark.parametrize("mode", ["confirmation", "contextual"])
+@pytest.mark.parametrize("accept", [True, False])
+async def test_selection_requires_a_separate_answer_to_the_actual_question(bench, mode, accept):
+    step = bench.p.Step
+    answer = step("对。", "affirm", "", "interrupt") if accept else step("别取消了。", "reject")
+    steps = [step("上海那个。", "select", "T2"), answer]
+    requests = []
+
+    async def infer(request):
+        requests.append(request)
+        return bench.p.reference_decision(steps[len(requests) - 1])
+
+    item = (1, "dialogue", bench.fixed[50][2], steps)
+    choice, reply = await arm(bench, item, infer, mode)
+    assert choice["ok"] and choice["state"] == "confirming" and choice["pending_ref"] == "T2"
+    assert not choice["claimed"] and not choice["expected_claim"]
+    question = requests[1]["messages"][-2]
+    assert question["role"] == "assistant" and "上海" in question["content"]
+    assert "深圳" not in question["content"]
+    assert reply["ok"] and not reply["state"]
+    assert reply["claimed"] == reply["expected_claim"] == ("cancel:T2" if accept else "")
 
 
 @pytest.mark.parametrize(

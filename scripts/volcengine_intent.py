@@ -191,7 +191,7 @@ def score(sample, arm, conv, token, choices, request, result):
     projected, args, error = project(request, token, result, arm, sample.text)
     ref = sample.ref if sample.reply in ("select", "correct") else ""
     step = confirmation.Step(sample.text, sample.reply, ref)
-    wanted = f"{token.operation}:{sample.ref}" if sample.reply in ("select", "affirm") else ""
+    wanted = f"{token.operation}:{sample.ref}" if sample.reply == "affirm" else ""
     row = confirmation.evaluate(
         conv, token, "contextual", step, projected, choices, conv.scene.terms, wanted
     )
@@ -228,6 +228,8 @@ def score(sample, arm, conv, token, choices, request, result):
         if full and sample.intent == "preserve"
         else None,
         expected_claim=wanted,
+        state=row["state"],
+        pending_ref=row["pending_ref"],
         claimed=row["claimed"],
         wrong_claim=row["wrong_claim"],
         blocked=bool(route and wanted and not row["claimed"]),

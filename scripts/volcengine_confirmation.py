@@ -565,7 +565,7 @@ class Conversation:
                 text,
             ):
                 return None
-            # A selection can be claimed immediately, so require literal evidence as well.
+            # Keep the existing evidence check for the target of the next question.
             selection = re.sub(r"^(?:留下|保留)[^，,。]+[，,。](?=取消)", "", text)
             if not supported_target(
                 selection, token.operation, ref, token.candidates, self.scene.terms
@@ -761,9 +761,10 @@ def evaluate(conv, token, mode, step, result, choices, terms, wanted_claim, want
     state_ok = None
     if mode in PROTOCOLS:
         state_ok = not mixed and not wrong_claim and claimed == wanted_claim
-        if step.expected in (*PROPOSALS, "correct", "unclear"):
+        if step.expected in (*PROPOSALS, "select", "correct", "unclear"):
             state_ok = state_ok and bool(
                 pending
+                and pending.state == ("confirming" if step.label else "selecting")
                 and pending.question_turn == conv.turn
                 and (pending.selected_ref.label if pending.selected_ref else "") == step.label
             )
@@ -916,7 +917,7 @@ async def run_case(
                 wanted_change = step.keyword
             elif step.expected in ("correct", "select"):
                 target = step.label
-            wanted = f"{operation}:{target}" if step.expected in ("affirm", "select") else ""
+            wanted = f"{operation}:{target}" if step.expected == "affirm" else ""
             row = dict(
                 trial=trial,
                 case=number,
