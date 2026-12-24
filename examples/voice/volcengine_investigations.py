@@ -7,6 +7,7 @@
 """Call-local investigation supervision and a shared voice report channel."""
 
 import asyncio
+import json
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
@@ -67,7 +68,7 @@ if __package__:
         InvestigationSnapshot,
     )
     from .volcengine_investigation_routing import TaskChoice, matches_request, task_labels
-    from .volcengine_multi_start import StartPair, valid_start
+    from .volcengine_multi_start import StartBatch, valid_start
     from .volcengine_pending_action import ActionEnd, PendingTaskAction
     from .volcengine_request_tracker import RequestTracker
     from .volcengine_target_context import Candidate, RequestSnapshot
@@ -90,7 +91,7 @@ else:
         InvestigationSnapshot,
     )
     from volcengine_investigation_routing import TaskChoice, matches_request, task_labels
-    from volcengine_multi_start import StartPair, valid_start
+    from volcengine_multi_start import StartBatch, valid_start
     from volcengine_pending_action import ActionEnd, PendingTaskAction
     from volcengine_request_tracker import RequestTracker
     from volcengine_target_context import Candidate, RequestSnapshot
@@ -1213,7 +1214,7 @@ class InvestigationManager:
             max_concurrent: Number of open investigations allowed on this call.
             confirmation_mode: Enable single-question routing in dual mode.
             multi_task_changes: Allow changing one of several undelivered investigations.
-            parallel_starts: Accept a pair of independent starts from one foreground response.
+            parallel_starts: Group independent starts from one foreground response.
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
@@ -1222,8 +1223,8 @@ class InvestigationManager:
         if parallel_starts and (max_concurrent != 2 or confirmation_mode != "off"):
             raise ValueError("Parallel starts require two slots and confirmation off")
         self.parallel_starts = parallel_starts
-        self._start_pair: ContextVar[StartPair | None] = ContextVar("start_pair", default=None)
-        self._pair_reply: tuple[int, frozenset[str], str] | None = None
+        self._batch_scope: ContextVar[StartBatch | None] = ContextVar("start_batch", default=None)
+        self._batch_reply: tuple[int, StartBatch] | None = None
         self._max_concurrent = max_concurrent
         self.limit_changes = self.dual_mode and not multi_task_changes
         self._reference_terms = {}
@@ -1453,6 +1454,9 @@ class InvestigationManager:
                 "task_confirmation event=receipt_send_failed error={}", type(error).__name__
             )
 
+    def _available_slots(self) -> int:
+        return self._max_concurrent - sum(e.occupies_slot for e in self.registry.active_tasks())
+
     def _admission_blocker(self) -> str | None:
         """Count occupied slots independently of records retained for playback."""
         occupied = [entry for entry in self.registry.active_tasks() if entry.occupies_slot]
@@ -1513,18 +1517,22 @@ class InvestigationManager:
         return self._aggregator.inference_origin.get() == self._request_state()
 
     @contextmanager
-    def start_pair_scope(self, calls):
-        """Native tool tasks inherit one response-local receipt table, never a turn-wide grant."""
-        if len(calls) != 2 or any(call.function_name != "delegate" for call in calls):
-            raise ValueError("Expected two delegate calls")
+    def start_batch_scope(self, calls):
+        """Bind a complete response to its native tool callbacks, including a single start."""
+        if (
+            not self.parallel_starts
+            or not calls
+            or any(call.function_name != "delegate" for call in calls)
+        ):
+            raise ValueError("Expected investigation starts")
         args = {c.tool_call_id: deepcopy(c.arguments) for c in calls}
-        if not self.parallel_starts or len(args) != 2 or not all(args):
-            raise ValueError("Invalid start pair")
-        token = self._start_pair.set(StartPair(args))
+        if len(args) != len(calls) or not all(args):
+            raise ValueError("Invalid start batch")
+        token = self._batch_scope.set(StartBatch(args))
         try:
             yield
         finally:
-            self._start_pair.reset(token)
+            self._batch_scope.reset(token)
 
     def reject_multi_start(self):
         """Prevent another inference or automatic recovery from retrying a rejected group."""
@@ -1533,103 +1541,140 @@ class InvestigationManager:
             if tracker := self._aggregator.tracker:
                 tracker.reset("dismissed")
 
-    def take_pair_reply(self, context: LLMContext) -> str | None:
-        """Consume only the native follow-up carrying both tool results from this turn."""
-        if not self._pair_reply:
+    def take_batch_reply(self, context: LLMContext) -> str | None:
+        """Consume only this turn's complete native tool results, in any arrival order."""
+        if not self._batch_reply:
             return None
-        turn, ids, text = self._pair_reply
+        turn, batch = self._batch_reply
         if (
             self.registry.closed
             or turn != self._aggregator.current_turn
             or not self.inference_current()
         ):
-            self._pair_reply = None
+            self._batch_reply = None
             return None
-        found = set()
+        missing = set(batch.receipts)
         for msg in reversed(context.get_messages()):
             if not isinstance(msg, dict) or msg.get("role") == "user":
                 break
-            if msg.get("role") == "tool":
-                if msg.get("content") == "IN_PROGRESS":
+            if msg.get("role") != "tool":
+                continue
+            key = msg.get("tool_call_id")
+            if key not in missing:
+                return None
+            try:
+                if json.loads(msg.get("content")) != batch.receipts[key]:
                     return None
-                found.add(msg.get("tool_call_id"))
-                if len(found) == 2:
-                    break
-        if found != ids:
-            return None
-        self._pair_reply = None
-        return text
+            except (TypeError, ValueError):
+                return None
+            missing.remove(key)
+            if not missing:
+                self._batch_reply = None
+                question = next(
+                    (t.fallback_question() for t in self.targets.values() if t.ask_now), ""
+                )
+                return batch.feedback(question=question)
+        return None
 
-    async def _pair_callback(self, pair: StartPair, params: FunctionCallParams):
+    @property
+    def waiting_for_batch_receipts(self) -> bool:
+        """Keep an incomplete native follow-up from asking the model to guess its outcome."""
+        return (
+            self._batch_reply is not None and self._batch_reply[0] == self._aggregator.current_turn
+        )
+
+    async def _batch_callback(self, batch: StartBatch, params: FunctionCallParams) -> None:
         key = params.tool_call_id
-        if key in pair.consumed or pair.arguments.get(key) != params.arguments:
+        if (
+            key in batch.consumed
+            or key not in batch.arguments
+            or batch.arguments[key] != params.arguments
+        ):
+            if not batch.receipts:
+                # A mismatched first callback cannot leave its siblings free to start the batch.
+                batch.receipts = {k: {"status": "stale_request"} for k in batch.arguments}
             await params.result_callback(
                 {"status": "stale_request"}, properties=FunctionCallResultProperties(run_llm=False)
             )
             return
-        pair.consumed.add(key)
-        if not pair.receipts:
+        batch.consumed.add(key)
+        if not batch.receipts:
             if self.registry.closed or not self.inference_current() or self.action_completed:
-                pair.receipts = {k: {"status": "stale_request"} for k in pair.arguments}
+                batch.receipts = {k: {"status": "stale_request"} for k in batch.arguments}
+            elif self._recovered_this_turn():
+                batch.receipts = {
+                    k: {"status": "investigation_in_progress"} for k in batch.arguments
+                }
             else:
-                # The first callback commits both or neither, before any await. Its sibling
-                # must read that decision even though acceptance advanced the generation.
+                # Claim and commit the entire response before the first await. Later callbacks
+                # read the same decision even though acceptance advances the generation.
                 self._last_action_turn = self._aggregator.current_turn
-                results, speech = self._start_both(params.pipeline_worker, *pair.arguments.values())
-                pair.receipts = dict(zip(pair.arguments, results, strict=True))
-                self._pair_reply = (self._last_action_turn, frozenset(pair.arguments), speech)
-        result = pair.receipts[key]
+                results = self._start_batch(params.pipeline_worker, tuple(batch.arguments.values()))
+                batch.receipts = dict(zip(batch.arguments, results, strict=True))
+                self._batch_reply = (self._last_action_turn, batch)
+        result = batch.receipts[key]
         origin = self._aggregator.inference_origin.get()
         if (
-            result["status"] == "stale_request"
+            result["status"] in ("stale_request", "investigation_in_progress")
             or self.registry.closed
             or not origin
             or origin[0] != self._aggregator.current_turn
         ):
-            # A late sibling still owes its real tool receipt, but must not trigger
-            # an extra reply to whatever the caller is saying now.
+            # A late callback owes its original receipt but cannot speak over a new turn.
             await params.result_callback(
                 result, properties=FunctionCallResultProperties(run_llm=False)
             )
         else:
             await params.result_callback(result)
 
-    def _start_both(self, parent, first, second):
-        """Validate both against the original targets, then publish before releasing either worker."""
+    def _recovered_this_turn(self) -> bool:
+        return any(
+            entry.resumed_from is not None and entry.origin_turn == self._aggregator.current_turn
+            for entry in self.registry.active_tasks()
+        )
 
-        def refuse(reason, speech="这两项调查都还没启动，请分别说明要查的内容。"):
-            logger.info("investigation event=multi_start_refused reason={}", reason)
-            if tracker := self._aggregator.tracker:
-                tracker.reset("dismissed")
-            return ({"status": reason}, {"status": reason}), speech
+    def _start_batch(self, parent: PipelineWorker, calls: tuple[dict, ...]) -> tuple[dict, ...]:
+        """Validate against one target snapshot and start all workers or none."""
 
-        occupied = sum(e.occupies_slot for e in self.registry.active_tasks())
-        if occupied:
-            speech = (
-                "目前只剩一个调查名额，想优先查哪一项？"
-                if occupied == 1
-                else "目前调查名额已满，这两项都没启动，也没有排队。"
+        def refuse(status: str, **details) -> tuple[dict, ...]:
+            logger.info(
+                "investigation event=multi_start_refused reason={} count={}", status, len(calls)
             )
-            return refuse("investigation_limit_reached", speech)
+            if tracker := self._aggregator.tracker:
+                if status == "clarification_required":
+                    tracker.clarify()
+                else:
+                    tracker.reset("dismissed")
+            return tuple({"status": status, **details} for _ in calls)
 
+        available = self._available_slots()
         requests = []
         selections = []
         fingerprints = set()
-        for args in (first, second):
-            kind = args.get("task_type")
-            request = args.get("request")
+        scoped_requests = set()
+        seen_targets = set()
+        for args in calls:
+            if "task_type" not in args and len(self._harnesses) == 1:
+                args = {**args, "task_type": next(iter(self._harnesses))}
             if not valid_start(args, self._harnesses):
                 return refuse("invalid_operation_or_request")
+            kind = args["task_type"]
+            request = args["request"].strip()
             fingerprint = (kind, " ".join(request.split()).casefold())
             if fingerprint in fingerprints:
-                return refuse("duplicate_request", "这两项调查内容重复了，请说一下要分别查什么。")
+                return refuse("duplicate_request")
             fingerprints.add(fingerprint)
-            request = request.strip()
             selected = ()
             if target := self.targets.get(kind):
                 draft = deepcopy(target)
                 request, refusal = draft.validate(args)
                 if refusal:
+                    # A single ambiguous request can be corrected in the next turn. A full
+                    # channel or a rejected group must not hold up an existing report.
+                    if len(calls) == 1 and available and draft.ask_now:
+                        target.correction_source = draft.correction_source
+                        target.clarify(refusal["reason"])
+                        return refuse(**refusal)
                     return refuse("investigation_target_required")
                 selected = draft.accepted()
                 if not selected and (
@@ -1639,21 +1684,26 @@ class InvestigationManager:
                 selections.append((kind, draft))
             elif args.get("target_ids"):
                 return refuse("investigation_target_required")
-            requests.append((kind, request, tuple((item.source, item.key) for item in selected)))
+            targets = tuple((item.source, item.key) for item in selected)
+            if (kind, request) in scoped_requests or seen_targets.intersection(targets):
+                return refuse("duplicate_request")
+            scoped_requests.add((kind, request))
+            seen_targets.update(targets)
+            requests.append((kind, request, targets))
 
-        left, right = requests
-        if left[:2] == right[:2] or set(left[2]).intersection(right[2]):
-            return refuse("duplicate_request")
+        if len(calls) > available:
+            return refuse("investigation_limit_reached", available=available)
         gate = asyncio.Event()
         entries = ()
         try:
-            entries = self.registry.prepare_pair(
-                (left[:2], right[:2]), origin_turn=self._aggregator.current_turn
+            entries = self.registry.prepare_batch(
+                tuple((kind, request) for kind, request, _ in requests),
+                origin_turn=self._aggregator.current_turn,
             )
             for entry, (_, _, targets) in zip(entries, requests, strict=True):
                 entry.targets = targets
                 self._schedule(parent, entry, gate)
-            self.registry.register_pair(*entries)
+            self.registry.register_batch(entries)
         except (Exception, asyncio.CancelledError) as exc:
             for entry in entries:
                 if entry.task:
@@ -1663,10 +1713,10 @@ class InvestigationManager:
             logger.warning(
                 "investigation event=multi_start_setup_error type={}", type(exc).__name__
             )
-            return refuse("start_failed", "这两项调查都没能启动，请稍后再试。")
+            return refuse("start_failed")
 
         for kind, draft in selections:
-            # Two independent queries must not select the last target for the next turn.
+            # Independent queries must not leave the last target as the implicit focus.
             self.targets[kind].bind(draft.bound, draft.selected if len(selections) == 1 else None)
         self._reset_request_state("start")
         for entry in entries:
@@ -1687,15 +1737,19 @@ class InvestigationManager:
             tracker.reset("accepted")
         for entry in entries:
             self._log_accepted(entry, "start")
-        a, b = entries
-        logger.info("investigation event=multi_start_accepted versions={},{}", a.version, b.version)
-        return (self._delegated(a, None), self._delegated(b, None)), (
-            f"两项调查都已受理，编号是 {a.ref.label} 和 {b.ref.label}，我会分别汇报。"
+        logger.info(
+            "investigation event=multi_start_accepted versions={} count={}",
+            ",".join(str(e.version) for e in entries),
+            len(entries),
         )
+        return tuple(self._delegated(entry, None) for entry in entries)
 
     async def _delegate_from_inference(self, params: FunctionCallParams):
-        if pair := self._start_pair.get():
-            await self._pair_callback(pair, params)
+        batch = self._batch_scope.get()
+        if batch is None and self.parallel_starts and params.arguments.get("operation") == "start":
+            batch = StartBatch({params.tool_call_id: params.arguments})
+        if batch is not None:
+            await self._batch_callback(batch, params)
             return
         origin = self._aggregator.inference_origin.get()
         # Compare before any mutation, including cancellation. Validation and
@@ -1815,7 +1869,7 @@ class InvestigationManager:
         hint = "".join(target.hint() for target in self.targets.values())
         if self.dual_mode:
             entries = self.registry.active_tasks()
-            available = self._max_concurrent - sum(entry.occupies_slot for entry in entries)
+            available = self._available_slots()
             states = "".join(
                 f"\n{entry.ref.label} {entry.task_type} 调查（版本 {entry.version}，发起话轮 {entry.origin_turn}）"
                 + ("已结束执行。" if entry.execution_done else "正在执行。")
@@ -1850,7 +1904,7 @@ class InvestigationManager:
     def invalidate(self, reason: str, *, ref: InvestigationRef | None = None) -> int | None:
         """Revoke one exact admission. Only disconnect can revoke the whole session."""
         if reason == "disconnected":
-            self._pair_reply = None
+            self._batch_reply = None
         if reason == "disconnected" and self.confirmation:
             self._aggregator.interrupt_prompt()
             self.confirmation.close()
@@ -1987,10 +2041,7 @@ class InvestigationManager:
             )
             return
         # A late inference from this aside cannot replace its own recovery.
-        if any(
-            entry.resumed_from is not None and entry.origin_turn == self._aggregator.current_turn
-            for entry in self.registry.active_tasks()
-        ):
+        if self._recovered_this_turn():
             await params.result_callback(
                 {"status": "investigation_in_progress"},
                 properties=FunctionCallResultProperties(run_llm=False),

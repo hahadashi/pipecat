@@ -285,8 +285,10 @@ class RoutingLLM(GuardedLLM):
             return await super()._process_context(context)
         with self.investigation.inference_scope():
             if self.investigation.parallel_starts and not self._report_playback:
-                if speech := self.investigation.take_pair_reply(context):
+                if speech := self.investigation.take_batch_reply(context):
                     return await self._push_llm_text(speech)
+                if self.investigation.waiting_for_batch_receipts:
+                    return
             return await super()._process_context(context)
 
     async def run_function_calls(self, function_calls):
@@ -294,13 +296,15 @@ class RoutingLLM(GuardedLLM):
         if (
             manager
             and manager.parallel_starts
-            and len(function_calls) > 1
-            and any(call.function_name == "delegate" for call in function_calls)
+            and any(
+                call.function_name == "delegate" and call.arguments.get("operation") == "start"
+                for call in function_calls
+            )
         ):
             if self._report_playback or manager.action_completed or not manager.inference_current():
                 return
-            # The native parallel runner copies the context into both tool tasks.
-            with manager.start_pair_scope(function_calls):
+            # The native parallel runner copies the context into every tool task.
+            with manager.start_batch_scope(function_calls):
                 return await super().run_function_calls(function_calls)
         return await super().run_function_calls(function_calls)
 

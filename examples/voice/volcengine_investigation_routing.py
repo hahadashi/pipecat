@@ -36,7 +36,7 @@ def task_confirmation_mode(env: Mapping[str, str], *, capacity: int) -> Literal[
 
 
 def multi_start_enabled(env: Mapping[str, str], *, capacity: int, confirmation: str) -> bool:
-    """Only opt dual-capacity calls without the separate confirmation protocol into pairs."""
+    """Enable batch admission only for dual capacity without the confirmation protocol."""
     key = "VOLCENGINE_MULTI_START_MODE"
     value = env.get(key, "").strip() or "off"
     if value not in ("off", "parallel"):
@@ -82,9 +82,11 @@ _DUAL_CHANGE = (
     "只有一项且未点名时，听到算了不用汇报了，应对该项调用 delegate 的 cancel。"
     f"{DUAL_REFERENCE_RULES}"
 )
-_DUAL_RECEIPTS = (
+_START_RECEIPT_RULE = (
     "满额时说明未启动也未排队，不能擅自替换。先调用再确认，只按实际回执回答。"
     "仅 delegated 表示已受理，简短确认一次并说出编号和主题。"
+)
+_DUAL_RECEIPTS = _START_RECEIPT_RULE + (
     "investigation_limit_reached 表示满额，investigation_target_required 表示未执行，需询问具体编号，"
     "stale_request 或 no_investigation 表示原目标已失效。失败时不要重试或改动其他任务。"
     "delivery_retry_scheduled 后由程序重播。转述后台结论时仅汇报本次指定的结果，不重复其他任务。"
@@ -95,14 +97,19 @@ DUAL_TASK_INSTRUCTIONS = _DUAL_START + _DUAL_CHANGE + _DUAL_RECEIPTS
 def enable_parallel_starts(params: dict) -> None:
     """Apply after change restrictions, which may have rewritten the dual-task rules."""
     first, *rest = params["messages"]
-    content = first["content"].replace(
-        _SINGLE_START_RULE,
-        "按用户要独立汇报的调查结果数决定新建数量。综合对比、多目标合成一份报告或同一项的多个分析维度，仅一次 delegate start。"
-        "结合上文，明确要求两个都查时补全尚未受理的调查，已受理的不再新建。"
-        "只有两个明确独立的新调查且有两个空位时，同一次模型响应中连续调用两次 delegate，"
-        "每次 operation=start，各带一个 task_type 和独立完整的 request，不合并，不等第一项回执。"
-        "两个独立新调查但只有一个空位时先问优先哪项，不启动、不排队。其余情况每轮最多一个操作。"
-        "不得混合新建和变更，不把否定、询问或改查当成新增。工具调用前不口头承诺。",
+    content = (
+        first["content"]
+        .replace(_START_RECEIPT_RULE, "不能擅自替换。只按实际回执回答。")
+        .replace(
+            _SINGLE_START_RULE,
+            "按用户要独立汇报的调查结果数决定新建数量。综合对比、多目标合成一份报告或同一项的多个分析维度，仅一次 delegate start。"
+            "结合上文，只补全尚未受理的调查，已受理的不再新建。"
+            "每项独立新调查各调用一次 delegate，在同一次模型响应中按用户顺序完整提交，"
+            "每次 operation=start，各带一个 task_type 和独立完整的 request。"
+            "名额不足也不要合并或截掉调查，程序统一受理或询问优先级，不排队。"
+            "新建时只输出工具调用，受理反馈由程序播报。"
+            "不得混合新建和其他操作，不把否定、询问或改查当成新增。其余情况每轮最多一个操作。",
+        )
     )
     params["messages"] = [{**first, "content": content}, *rest]
 

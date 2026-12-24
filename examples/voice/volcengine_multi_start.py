@@ -4,7 +4,7 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Assemble a single foreground completion before admitting two independent starts."""
+"""Assemble independent starts from one completion and acknowledge the whole batch."""
 
 import json
 from copy import copy
@@ -21,12 +21,44 @@ else:
 
 
 @dataclass
-class StartPair:
-    """One response, shared only by the two native callbacks spawned in its scope."""
+class StartBatch:
+    """Share one admission decision across native callbacks from the same response.
+
+    Parameters:
+        arguments: Tool arguments keyed by call ID in model order.
+        receipts: Committed results in the same order, independent of callback order.
+        consumed: Calls that have already claimed their result.
+    """
 
     arguments: dict[str, dict]
     receipts: dict[str, dict] = field(default_factory=dict)
     consumed: set[str] = field(default_factory=set)
+
+    def feedback(self, *, question: str = "") -> str:
+        """Speak only trusted admission facts, never the model's pre-tool announcement."""
+        first = next(iter(self.receipts.values()))
+        status = first["status"]
+        if status == "delegated":
+            labels = [receipt["investigation_ref"] for receipt in self.receipts.values()]
+            if len(labels) == 1:
+                return f"调查已受理，编号是 {labels[0]}，查好后我会汇报。"
+            count = "两" if len(labels) == 2 else str(len(labels))
+            names = "、".join(labels[:-1]) + " 和 " + labels[-1]
+            return f"{count}项调查都已受理，编号是 {names}，我会分别汇报。"
+        if status == "investigation_limit_reached":
+            available = first["available"]
+            if not available:
+                return "目前调查名额已满，新的调查还没启动，也没有排队。"
+            if available == 1:
+                return "目前只剩一个调查名额，想优先查哪一项？"
+            return f"目前有 {available} 个调查名额，这次还没启动，想优先查哪几项？"
+        if status == "duplicate_request":
+            return "调查内容有重复，这次还没启动。你希望分别查什么？"
+        if status in ("clarification_required", "investigation_target_required"):
+            return question or "这次调查还没启动，请再说明一下要查的目标。"
+        if status == "start_failed":
+            return "这次调查没能启动，请稍后再试。"
+        return "这次没能确认调查请求，请再说一下要查的内容。"
 
 
 def valid_start(args: dict, kinds) -> bool:
@@ -103,15 +135,17 @@ def _assembled(chunks):
         )
     ):
         raise ValueError("protocol")
-    if len(ordered) > 2 or any(call.function.name != "delegate" for call in ordered):
-        raise ValueError("mixed_or_excess")
+    if any(call.function.name != "delegate" for call in ordered):
+        raise ValueError("mixed_tools")
     ids = [call.id for call in ordered]
     if not all(isinstance(i, str) and i.strip() for i in ids) or len(set(ids)) != len(ids):
         raise ValueError("invalid_id")
     for call in ordered:
         args = json.loads(call.function.arguments, object_pairs_hook=unique_fields)
-        if not isinstance(args, dict) or (len(ordered) == 2 and args.get("operation") != "start"):
+        if not isinstance(args, dict) or (len(ordered) > 1 and args.get("operation") != "start"):
             raise ValueError("mixed_operation")
+        if args.get("operation") not in ("start", "cancel", "replace", "retry_delivery"):
+            raise ValueError("unknown_operation")
     return ordered
 
 

@@ -185,7 +185,7 @@ async def voice(app, request):
     running = asyncio.create_task(runner.run())
     try:
         await asyncio.wait_for(ready.wait(), 4)
-        yield SimpleNamespace(say=say, registry=registry)
+        yield SimpleNamespace(say=say, registry=registry, targets=manager.targets)
     finally:
         try:
             await manager.close()
@@ -331,6 +331,90 @@ async def test_capacity_speech_agrees_with_current_table(voice, full):
 
 
 @pytest.mark.parametrize("voice", [True], indirect=True)
+@pytest.mark.parametrize("task", [CODE, WEB])
+async def test_single_start_uses_real_receipt_even_when_it_fills_last_slot(voice, task):
+    first = await voice.say(
+        "先查一个方向。", (dict(WEB, request="调研智能眼镜"),), local_reply=True
+    )
+    assert first.receipts[0]["investigation_ref"] == "T1"
+    assert "".join(first.speech).count("T1") == 1
+    reply = await voice.say(task["request"], ("名额已经满了。", task), local_reply=True)
+    assert len(reply.requests) == 1
+    assert reply.receipts == [
+        dict(status="delegated", version=2, investigation_ref="T2", task_type=task["task_type"])
+    ]
+    assert "".join(reply.speech) == "调查已受理，编号是 T2，查好后我会汇报。"
+    reply.exclude_claim("名额已经满了")
+    active = voice.registry.active_tasks()
+    blocked = await voice.say("再查一下展览。", ("已经开始了。", WEB), local_reply=True)
+    assert blocked.receipts == [dict(status="investigation_limit_reached", available=0)]
+    assert "".join(blocked.speech).count("名额已满") == 1
+    blocked.exclude_claim("已经开始")
+    assert voice.registry.active_tasks() == active
+
+
+@pytest.mark.parametrize("voice", [True], indirect=True)
+@pytest.mark.parametrize("count", [3, 5])
+async def test_capacity_is_checked_after_all_native_starts_arrive(voice, count):
+    parts = [dict(WEB, request=f"调查第{i}个城市") for i in range(count)]
+    reply = await voice.say("分别调查这些城市。", ("已经安排好了。", *parts), local_reply=True)
+    assert reply.receipts == [dict(status="investigation_limit_reached", available=2)] * count
+    assert len(reply.requests) == 1
+    assert "".join(reply.speech) == "目前有 2 个调查名额，这次还没启动，想优先查哪几项？"
+    assert not voice.registry.active_tasks() and voice.registry.version == 0
+    accepted = await voice.say("先查前两个。", tuple(parts[:2]), local_reply=True)
+    assert [r["investigation_ref"] for r in accepted.receipts] == ["T1", "T2"]
+
+
+@pytest.mark.parametrize("voice", [True], indirect=True)
+@pytest.mark.parametrize(
+    "parts,status,announcement",
+    [
+        ((WEB, CODE, WEB), "duplicate_request", "重复"),
+        ((WEB, CODE, dict(WEB, request="")), "invalid_operation_or_request", "没能确认"),
+        ((dict(CODE, task_type="unknown"),), "invalid_operation_or_request", "没能确认"),
+        ((dict(CODE, target_ids=["abcdef1"]),), "investigation_target_required", "目标"),
+    ],
+)
+async def test_invalid_start_batch_has_one_local_failure(voice, parts, status, announcement):
+    reply = await voice.say("帮我调查。", ("已受理。", *parts), local_reply=True)
+    assert [r["status"] for r in reply.receipts] == [status] * len(parts)
+    assert "".join(reply.speech).count(announcement) == 1
+    reply.exclude_claim("已受理")
+    assert not voice.registry.active_tasks() and voice.registry.version == 0
+
+
+@pytest.mark.parametrize("voice", [True], indirect=True)
+async def test_single_target_clarification_preserves_choices_and_uses_one_model_call(voice):
+    from examples.voice.volcengine_target_context import Candidate
+
+    first, second = (Candidate("example/service", digit * 40, digit) for digit in "ab")
+    target = voice.targets[CODE["task_type"]]
+    target.present((first, second))
+    task = dict(CODE, request="深入分析指定提交", target_ids=[first.key])
+    reply = await voice.say("深入分析第二笔。", (task,), local_reply=True)
+    assert reply.receipts[0]["status"] == "clarification_required"
+    assert "".join(reply.speech) == "你指的是第一笔还是第二笔？"
+    assert target.pending and not voice.registry.active_tasks()
+    corrected = await voice.say(
+        "第二笔。", (dict(task, target_ids=[second.key]),), local_reply=True
+    )
+    assert corrected.receipts[0]["investigation_ref"] == "T1"
+    assert voice.registry.current.targets == ((second.source, second.key),)
+    assert not target.pending
+
+
+@pytest.mark.parametrize("voice", [True], indirect=True)
+async def test_single_change_still_uses_existing_operation_handler(voice):
+    await voice.say(CODE["request"], (CODE,), local_reply=True)
+    cancel = dict(operation="cancel", investigation_ref="T1")
+    reply = await voice.say("取消第一项。", (cancel,), ("T1 已取消。",))
+    assert reply.receipts[0]["status"] == "cancelled"
+    assert "".join(reply.speech) == "T1 已取消。"
+    assert not voice.registry.active_tasks()
+
+
+@pytest.mark.parametrize("voice", [True], indirect=True)
 @pytest.mark.parametrize("prefix", [(), ("两项都", "已经开始了。")])
 async def test_parallel_starts_one_local_receipt(voice, prefix):
     reply = await voice.say(
@@ -344,7 +428,7 @@ async def test_parallel_starts_one_local_receipt(voice, prefix):
     ]
     assert len(reply.requests) == 1
     rules = reply.requests[0]["messages"][0]["content"]
-    assert "同一次模型响应中连续调用两次" in rules
+    assert "每项独立新调查各调用一次" in rules
     assert "每轮最多发起一个委派操作" not in rules
     assert "".join(reply.speech) == "两项调查都已受理，编号是 T1 和 T2，我会分别汇报。"
     plain = await voice.say("说句诗。", ("床前", "明月光。"))
@@ -354,7 +438,7 @@ async def test_parallel_starts_one_local_receipt(voice, prefix):
 
 @pytest.mark.parametrize("voice", [True], indirect=True)
 async def test_pair_one_free_slot_has_one_refusal_and_no_partial_start(voice):
-    await voice.say(CODE["request"], (CODE,), ("T1 已受理。",))
+    await voice.say(CODE["request"], (CODE,), local_reply=True)
     first = voice.registry.current
     reply = await voice.say("另外再调查两个方向。", ("两项都已受理。", WEB, CODE), local_reply=True)
     assert [r["status"] for r in reply.receipts] == ["investigation_limit_reached"] * 2
@@ -366,9 +450,13 @@ async def test_pair_one_free_slot_has_one_refusal_and_no_partial_start(voice):
 @pytest.mark.parametrize("voice", [True], indirect=True)
 @pytest.mark.parametrize(
     "parts",
-    [(CODE, CHANGE), (WEB, CODE, WEB), (CODE, {"operation": "cancel", "investigation_ref": "T1"})],
+    [
+        (CODE, CHANGE),
+        (WEB, CODE, CHANGE),
+        (CODE, {"operation": "cancel", "investigation_ref": "T1"}),
+    ],
 )
-async def test_mixed_and_excess_operations_never_reach_handler(voice, parts):
+async def test_mixed_operations_never_reach_handler(voice, parts):
     reply = await voice.say("处理一下。", ("都已经办好了。", *parts), receipts=0)
     assert voice.registry.version == 0
     assert not reply.receipts

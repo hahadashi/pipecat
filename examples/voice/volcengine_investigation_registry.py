@@ -210,28 +210,35 @@ class InvestigationRegistry:
             resumed_from,
         )
 
-    def prepare_pair(
-        self, requests: tuple[tuple[str, str], tuple[str, str]], *, origin_turn: int
-    ) -> tuple[Investigation, Investigation]:
-        """Stage consecutive references without reserving either version."""
-        first, second = requests
-        a = self.prepare(*first, origin_turn=origin_turn)
-        b = Investigation(InvestigationRef(uuid4().hex, a.version + 1), *second, origin_turn)
-        return a, b
+    def prepare_batch(
+        self, requests: tuple[tuple[str, str], ...], *, origin_turn: int
+    ) -> tuple[Investigation, ...]:
+        """Stage consecutive references in model order without consuming versions."""
+        if self._closed:
+            raise RuntimeError("Investigation session closed")
+        if not requests:
+            raise ValueError("Empty investigation batch")
+        return tuple(
+            Investigation(InvestigationRef(uuid4().hex, version), kind, request, origin_turn)
+            for version, (kind, request) in enumerate(requests, self._version + 1)
+        )
 
-    def register_pair(self, first: Investigation, second: Investigation) -> None:
-        """Publish both new records together after validating both reservations."""
-        records = {entry.task_id: entry for entry in (first, second)}
+    def register_batch(self, entries: tuple[Investigation, ...]) -> None:
+        """Publish the entire batch only after validating every reservation."""
+        records = {entry.task_id: entry for entry in entries}
         if (
             self._closed
-            or len(records) != 2
+            or not entries
+            or len(records) != len(entries)
             or records.keys() & self._tasks.keys()
-            or first.version != self._version + 1
-            or second.version != first.version + 1
+            or any(
+                entry.version != version or entry.origin_turn != entries[0].origin_turn
+                for version, entry in enumerate(entries, self._version + 1)
+            )
         ):
-            raise ValueError("Invalid or stale investigation pair")
+            raise ValueError("Invalid or stale investigation batch")
         self._tasks.update(records)
-        self._version = second.version
+        self._version = entries[-1].version
 
     def register(
         self,

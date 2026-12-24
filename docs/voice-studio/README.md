@@ -44,7 +44,7 @@
 | `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，同时限制 MCP 和 HTTP API 单次搜索。超时后向模型返回失败提示。 |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
 | `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT` | 每通电话默认 `1`，设置 `2` 并重启后启用[双任务委派](DESIGN.md#423-前台委派与任务引用)。空值按 `1` 处理，开启后台时其他值会阻止启动。 |
-| `VOLCENGINE_MULTI_START_MODE` | 默认 `off`，按话轮分别委派。实验值 `parallel` 允许同一响应发起两项独立调查，要求容量为 2、单次确认关闭。见[同轮双委派](#同轮双委派)。 |
+| `VOLCENGINE_MULTI_START_MODE` | 默认 `off`，按话轮分别委派。实验值 `parallel` 对同一响应内的新建一起校验、反馈一次。要求容量为 2、单次确认关闭。见[同轮多项委派](#同轮多项委派)。 |
 | `VOLCENGINE_MULTI_TASK_CHANGES` | 双任务下设为 `0`，仅允许取消或改查从开口到操作时均为唯一目标的同一项调查。设为 `1` 允许从多项中指定目标。缺省或空值沿用 `1`。不改变并发名额、查询进度、重播和单任务配置。 |
 | `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。容量为 2 时可显式选择 [`single` 单次确认](#42432-c-确认后执行与回执)，确认后会真实取消或改查。容量为 1 时仍关闭。仅支持 `off` 和 `single`。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
@@ -140,7 +140,7 @@ VOLCENGINE_MULTI_TASK_CHANGES=0
 VOLCENGINE_TASK_CONFIRMATION_MODE=off
 ```
 
-[双任务受理](DESIGN.md#421-多任务受理与生命周期)需要显式配置 `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2`。服务启动日志 `Voice studio investigation_capacity=2` 表示已启用。按[双任务对白](../../Voice%20Studio%20二次开发体验指南.md#体验双任务)分轮委派。工作台回执 `T2` 对应本通电话 `version=2`，`T2 → T3` 表示成功改查。排查时用 `manager.registry.active_tasks()` 枚举记录，按 `entry.occupies_slot` 统计名额，用 `manager.registry.get(ref)` 查询指定调查。满额时模型可能直接说明未启动，只有实际尝试新建才有 `event=start_blocked`。发现 `event=target_required` 时，核对原话、候选任务和工具编号。
+[双任务受理](DESIGN.md#421-多任务受理与生命周期)需要显式配置 `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2`。服务启动日志 `Voice studio investigation_capacity=2` 表示已启用。按[双任务对白](../../Voice%20Studio%20二次开发体验指南.md#体验双任务)分轮委派。工作台回执 `T2` 对应本通电话 `version=2`，`T2 → T3` 表示成功改查。排查时用 `manager.registry.active_tasks()` 枚举记录，按 `entry.occupies_slot` 统计名额，用 `manager.registry.get(ref)` 查询指定调查。满额时模型可能直接说明未启动，实际尝试新建时，默认模式记录 `event=start_blocked`，实验模式记录 `event=multi_start_refused`。发现 `event=target_required` 时，核对原话、候选任务和工具编号。
 
 [任务编号](DESIGN.md#通话内固定编号)按整通电话累计，和话轮、播放先后、当前列表位置无关。T1 退出后，“第一项”仍指 T1。若助手直接说明已结束，可没有工具事件。若模型仍尝试操作，核对 `stale_request` 等拒绝回执和 T2 的后续状态，确认它未被取消、替换或重播。
 
@@ -181,9 +181,9 @@ rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation vers
 - 豆包 TTS 连接继续发送 WebSocket 心跳，并以 15 秒的消息接收超时判断连接是否还能输送数据。
 - 若豆包连接失败并报 `gaierror`，先验证 `openspeech.bytedance.com` 能否从服务进程所在环境解析，以及显式代理端口是否正在监听。
 
-### 同轮双委派
+### 同轮多项委派
 
-4.3.2 实验模式需要开启后台调查并配置对应工具。在 `.env` 中设置下面三项后重启，检查启动日志中的 `parallel_starts=1`。为单独体验新建，可另设 `VOLCENGINE_MULTI_TASK_CHANGES=0`，限制在多项调查间取消或改查。
+4.3.3.1 实验模式需要开启后台调查并配置对应工具。在 `.env` 中设置下面三项后重启，检查启动日志中的 `parallel_starts=1`。为单独体验新建，可另设 `VOLCENGINE_MULTI_TASK_CHANGES=0`，限制在多项调查间取消或改查。
 
 ```dotenv
 VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2
@@ -191,9 +191,17 @@ VOLCENGINE_TASK_CONFIRMATION_MODE=off
 VOLCENGINE_MULTI_START_MODE=parallel
 ```
 
-- 新通话中一次说完“帮我深入分析 pipecat-ai/pipecat 最近一次提交，再独立调查深圳周末适合亲子的室内活动，两份结果分别汇报”。预期同一话轮有两份 `delegated` 回执、一句受理反馈和两份独立汇报。看 `event=multi_start_accepted` 的两个编号，分别跟踪交付事件。
-- 说“比较深圳和广州的周末亲子活动，给我一份综合建议”，应只有一项调查。只剩一个名额时再提出两项独立调查，应先问优先级。若实际提交了两次调用，检查 `event=multi_start_refused`。若只有一次，检查 `request` 是否把两份报告合并，并核对受理回执和口头反馈。调用流异常看 `event=multi_start_invalid_stream`。
-- 实验模式可能延迟普通问答首播。恢复 `VOLCENGINE_MULTI_START_MODE=off` 后重启即可回退，双任务容量仍可保留。切换到单任务或 `single` 确认前也需关闭实验模式。详见[技术边界](DESIGN.md#同轮双委派)。
+每组用新通话，按实际工具调用数核对。只有 `delegated` 表示受理成功。每项保留独立回执，同一批只反馈一次。
+
+| 用户对白 | 预期行为 |
+| --- | --- |
+| “比较深圳和广州的周末亲子活动，给我一份综合建议。” | 一项调查、一个编号。再单独委派另一项占满名额时，应确认新编号。 |
+| “分析 pipecat-ai/pipecat 最近一次提交，再调查深圳周末的室内活动，分别汇报。” | 两份 `delegated`，确认一次，按结果就绪顺序分别汇报。 |
+| “分别调查北京、上海、深圳的科技展览，给我三份报告。” | 若模型输出三次新建，三份回执均为 `investigation_limit_reached`，可用名额为 2。先问优先级，不启动、不排队。 |
+| 已有一项在查时说“再查北京和上海的科技展览，各给我一份报告。” | 两次新建都被拒绝，提示只剩一个名额。原调查继续。 |
+
+- 查 `event=multi_start_accepted` 的 `versions`、`count`，或 `event=multi_start_refused` 的 `reason`、`count`。调用流异常看 `event=multi_start_invalid_stream`。要求多份报告却只有一次调用，需另查模型是否合并了需求。
+- 实验模式可能延迟普通问答首播。恢复 `VOLCENGINE_MULTI_START_MODE=off` 后重启即可回退，双任务容量仍可保留。切换到单任务或 `single` 确认前也需关闭实验模式。详见[技术边界](DESIGN.md#同轮多项委派)。
 
 ### Brave 中文检索排查
 
