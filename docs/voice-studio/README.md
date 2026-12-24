@@ -151,7 +151,7 @@ mkdir -p log
 | `start_blocked` | 新建被拦截，日志中的 `version` 属于原调查。看 `reason` 区分仍在执行的 `investigation_in_progress` 和已结束待开播的 `investigation_delivery_pending`。新请求不排队。自动补派遇到相同占用返回 `occupied`。 |
 | `failed_without_report` | 当前调查在提交汇报前异常退出。执行结束后可新建。若已有失败说明等待播报，按正常汇报保护。 |
 | `target_rejected` | `target_mismatch` 检查候选顺序与提交 ID，`repository_mismatch` 检查是否夹带其他仓库，`unverified_order` 检查分页、过滤条件、重复或缺失的 SHA 及同轮列表冲突。 |
-| `result_held`、`result_dropped` | 前台忙时暂存，版本失效时丢弃。 |
+| `result_held`、`result_dropped` | 前台忙或等待变更确认时暂存，版本失效时丢弃。`confirmation=True` 表示当前版本受待确认提议保护。 |
 | `result_released`、`result_deferred` | 前者允许重述或合成，后者表示首帧前保留稿件或等待定稿。结合同次尝试的开口事件或 `result_no_audio` 区分插话和无音频结束。同一版本重新放行时 `attempt` 递增。 |
 | `result_delivered`、`result_playout_ended` | 前者确认音轨送出首帧，汇报仍占用播放通道。后者表示该次服务端播放结束。不能据此推断用户实际听到的时刻。 |
 | `result_interrupted`、`result_no_audio` | 前者表示首帧后打断，不自动续播。后者表示合成结束时未确认首帧，释放播放通道并保留有效结论，下一话轮可再试。 |
@@ -603,15 +603,17 @@ VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2
 VOLCENGINE_TASK_CONFIRMATION_MODE=single
 ```
 
-照[体验对白](../../Voice%20Studio%20二次开发体验指南.md#确认后取消或改查可选)发起调查。当前只剩一项时也要确认。新建、重播或普通提问不需要这一步。提问开始出声后可以插话。等待答复期间后台继续工作，原任务若已发出汇报首帧，旧提议即失效。
+照[体验对白](../../Voice%20Studio%20二次开发体验指南.md#确认后取消或改查可选)发起调查。当前只剩一项时也要确认。新建、重播或普通提问不需要这一步。提问开始出声后可以插话，完整播完后有 12 秒等用户开口。等待期间后台继续工作，[只暂存待确认的调查结论](DESIGN.md#4244-按任务暂存调查结论)，其他调查可在通道空闲时汇报。
 
 | 观察点 | 如何判断 |
 | --- | --- |
 | `task_confirmation` 日志 | `decision=proposed` 只建立提议。`end=consumed` 或 `decision=authorized` 只表示已领取授权，仍需核对同一话轮的 `receipt`。 |
+| `decision=late_reply` | 识别到对失效问题的答复。核对 `end` 的原因、`ref` 及本轮 `receipt=not_executed`。不得出现由这条答复引起的取消或新调查。 |
+| 结果交付 | 按同一通话的 `version` 对照。T1 等待确认期间不应出现 T1 的 `result_released` 或 `result_delivered`。拒绝或超时后等前台空闲再释放，取消成功后旧稿不播。 |
 | 页面“操作回执” | `cancelled` 表示指定编号已取消。`delegated` 加 `replaced_ref` 表示原任务已由新编号替换，仍须等新调查完成。没有成功回执时不要根据口头答复判定成功。 |
 | `speech=feedback` | 与页面共用结果。`first_frame` 表示反馈开始输出，`finished` 表示完整播完。打断反馈不撤销操作。 |
 
-从仓库根目录运行以下离线回归。它使用真实任务注册表和调度器，模拟模型、工具和语音服务网络回包。详见[执行设计](DESIGN.md#42432-c-确认后执行与回执)和[回归记录](PROGRESS.md#42432-c-执行与回执回归)。
+从仓库根目录运行以下离线回归。它使用真实任务注册表和调度器，模拟模型、工具和语音服务网络回包。详见[执行设计](DESIGN.md#42432-c-确认后执行与回执)和[确认与交付回归](PROGRESS.md#4244-确认与交付回归)。
 
 ```sh
 .venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_confirmation_execution.py tests/test_volcengine_confirmation_playback.py tests/test_volcengine_task_confirmation.py tests/test_volcengine_routing.py

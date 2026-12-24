@@ -57,6 +57,12 @@ class ConfirmationFeedback:
             text = "这次操作没能完成，原调查没有变更。"
         elif status == "unknown":
             text = "暂时无法确认操作结果，请核对当前调查状态。"
+        elif status == "not_executed" and receipt.get("reason") == "target_delivered":
+            text = "这项调查已经开始汇报，刚才没有执行变更。"
+        elif status == "not_executed" and receipt.get("reason") == "no_response":
+            text = "刚才的确认已超时，没有执行变更。"
+        elif status == "not_executed" and receipt.get("reason"):
+            text = "刚才的确认已失效，没有执行变更。"
         else:
             text = "这次没有执行变更，请重新说明要操作的调查。"
         return cls(turn, text)

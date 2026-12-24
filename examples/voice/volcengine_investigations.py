@@ -480,7 +480,12 @@ class InvestigationAggregator(LLMAssistantAggregator):
         """Withdraw obsolete playback and return whether the scheduler needs waking."""
         if not self._queue_speech or not self.confirmation:
             return False
-        logger.info("task_confirmation turn={} end={}", event.turn, event.reason)
+        logger.info(
+            "task_confirmation turn={} end={} ref={}",
+            event.turn,
+            event.reason,
+            event.selected_ref.label if event.selected_ref else None,
+        )
         released = False
         if (
             self._prompt
@@ -492,6 +497,12 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if event.turn == self._turn and self.confirmation.actions.can_announce_timeout(event):
             self._notice = event
             return True
+        # A timer or withdrawal can lift a hold without a speech stop to wake us.
+        # A consumed action commits synchronously before the reply drain rechecks.
+        if event.reason not in ("consumed", "disconnected") and event.selected_ref:
+            entry = self.registry.get(event.selected_ref)
+            if entry and entry.delivery.pending_result and self._can_deliver():
+                return True
         return event.reason in ("playback_timeout", "playback_failed") or (
             released and event.reason not in ("turn_changed", "disconnected")
         )
@@ -534,10 +545,14 @@ class InvestigationAggregator(LLMAssistantAggregator):
             return self._queue_speech
         return None
 
+    def _held_for_confirmation(self, ref: InvestigationRef) -> bool:
+        return self.confirmation is not None and self.confirmation.actions.holds(ref)
+
     def _can_deliver_result(self, frame: InvestigationResultFrame) -> bool:
         # The user-side turn can close before this aggregator receives the stop frame.
         return (
             self._can_deliver()
+            and not self._held_for_confirmation(frame.ref)
             and not self._prompt_due()
             and (
                 not self._user_speaking
@@ -557,7 +572,11 @@ class InvestigationAggregator(LLMAssistantAggregator):
             return None
         if self._reservation:
             reserved = self._reservation.report
-            if self.registry.is_active(reserved.ref) and not self._expired_draft(reserved):
+            if (
+                self.registry.is_active(reserved.ref)
+                and not self._expired_draft(reserved)
+                and not self._held_for_confirmation(reserved.ref)
+            ):
                 return None
             self._reservation = None
 
@@ -674,7 +693,11 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if chosen and chosen.report is frame:
             return state
         investigation_harness.log_benchmark_event(frame.task_id, "held")
-        logger.info("investigation version={} event=result_held", frame.version)
+        logger.info(
+            "investigation version={} event=result_held confirmation={}",
+            frame.version,
+            self._held_for_confirmation(frame.ref),
+        )
         if chosen:
             await self._enqueue_reserved(chosen)
         return None
@@ -910,6 +933,8 @@ class InvestigationAggregator(LLMAssistantAggregator):
         if state.playback_state == "unplayed":
             return "汇报合成未产生音频，尚未开播。"
         if state.has_pending_conclusion:
+            if self._held_for_confirmation(ref):
+                return "调查已完成，结论暂存，正在等待用户确认变更。不要提前汇报。"
             return (
                 "调查已完成，结果尚未开播，当前回复结束后由程序安排汇报。"
                 "插问无关问题时只答插问，不提调查。问进度时说明已完成、待汇报，"
@@ -1342,6 +1367,8 @@ class InvestigationManager:
         self._last_action_turn = turn.number
         if decision.claim:
             receipt = self._execute_confirmed(decision.claim)
+        elif reason == "late_reply":
+            receipt = {"status": "not_executed", "reason": turn.previous_end}
         else:
             status = {
                 "reject": "rejected",

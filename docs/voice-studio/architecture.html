@@ -720,7 +720,7 @@
           <th scope="row"><strong>委派请求校验</strong><small>程序校验</small></th>
           <td>检查请求是否过期、任务类型是否可用。引用 GitHub 提交时，还核对序号、仓库与提交 ID。</td>
           <td>本轮原话、推理开始时的请求快照、已展示的候选顺序和当前任务状态。</td>
-          <td>通过校验的请求由<a href="#manager">管理器</a>处理，引用不明时请<a href="#agent">前台</a>澄清。双任务的主题线索只用于观察。编号与主题冲突时仍有误选风险。</td>
+          <td>通过校验的请求由<a href="#manager">管理器</a>处理。开启单次确认后，取消和改查先绑定原任务并提问。失效答复不能授权，操作反馈以实际回执为准。</td>
         </tr>
         <tr id="lifecycle">
           <th scope="row"><strong>任务生命周期</strong><small>执行状态管理</small></th>
@@ -736,7 +736,7 @@
         </tr>
         <tr id="delivery">
           <th scope="row"><strong>结果交付管理</strong><small>播报时机控制</small></th>
-          <td>前台空闲时，按就绪顺序选取可播结论，预留唯一通道。首帧确认交付，播放结束或撤销后复查下一份。</td>
+          <td>前台空闲时，按就绪顺序选取可播结论。等待变更确认时暂存目标结论，其他调查可先播。首帧确认交付，播放结束或撤销后复查下一份。</td>
           <td><a href="#version">有效版本</a>、<a href="#turn">话轮</a>、前台占用状态、后台结论及<a href="#playback">本次播放的首帧与结束通知</a>。</td>
           <td>同轮可直送 <a href="#tts">TTS</a>，跨轮通常由<a href="#agent">前台</a>重述。首帧前被打断可保留有效文字稿、稍后重新合成。首帧后停播不自动续讲。</td>
         </tr>

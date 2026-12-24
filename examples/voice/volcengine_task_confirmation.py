@@ -17,13 +17,25 @@ if __package__:
     from . import volcengine_confirmation_policy as policy
     from .volcengine_investigation_registry import InvestigationRegistry
     from .volcengine_investigation_routing import DUAL_TASK_INSTRUCTIONS
-    from .volcengine_pending_action import PendingActionManager, PendingTaskAction, Replacement
+    from .volcengine_pending_action import (
+        ActionEnd,
+        EndReason,
+        PendingActionManager,
+        PendingTaskAction,
+        Replacement,
+    )
     from .volcengine_task_topics import TaskDescription
 else:
     import volcengine_confirmation_policy as policy
     from volcengine_investigation_registry import InvestigationRegistry
     from volcengine_investigation_routing import DUAL_TASK_INSTRUCTIONS
-    from volcengine_pending_action import PendingActionManager, PendingTaskAction, Replacement
+    from volcengine_pending_action import (
+        ActionEnd,
+        EndReason,
+        PendingActionManager,
+        PendingTaskAction,
+        Replacement,
+    )
     from volcengine_task_topics import TaskDescription
 
 
@@ -67,6 +79,8 @@ class ConfirmationTurn:
     text: str = field(repr=False)
     token: PendingTaskAction | None
     candidates: tuple[TaskDescription, ...]
+    previous_end: EndReason | None = None
+    late_reply: bool = False
 
 
 @dataclass(frozen=True, slots=True)
@@ -106,6 +120,7 @@ class SingleConfirmation:
         self._current = None
         self._submitted = False
         self._previous = ()
+        self._seen_end: ActionEnd | None = None
         self.last_decision: ConfirmationDecision | None = None
         # Isolated replays deliberately stop at a claim. A live call binds its
         # own manager once the parent worker exists.
@@ -148,7 +163,36 @@ class SingleConfirmation:
                 for entry in self.registry.active_tasks()
                 if entry.ref in self.actions.proposal_refs
             )
-            self._current = ConfirmationTurn(number, text, token, candidates)
+            # An expiry can occur either before speech or during this very turn.
+            # Bind its explanation to at most one non-empty transcript.
+            ended = self.actions.last_end
+            if (
+                ended
+                and ended is not self._seen_end
+                and ended.reason in policy.ENDED
+                and ended.turn in (number, number - 1)
+            ):
+                self._seen_end = ended
+                self._current = ConfirmationTurn(
+                    number, text, token, candidates, ended.reason, self._is_late_reply(ended, text)
+                )
+            else:
+                self._current = ConfirmationTurn(number, text, token, candidates)
+
+    def _is_late_reply(self, ended: ActionEnd, text: str) -> bool:
+        """A previous question can explain a refusal, never authorize a change."""
+        if policy.affirmative(text, ended.operation):
+            return True
+        # An explicit instruction can start a fresh proposal after a timeout.
+        # A named target that left the original menu cannot be acted on again.
+        return (
+            ended.reason in ("target_delivered", "target_failed", "target_retired")
+            and policy.fresh_instruction(text, ended.operation)
+            and policy.supported_target(
+                text, ended.operation, ended.selected_ref, self._previous, self.terms
+            )
+            is not None
+        )
 
     def configure(self, params: dict) -> ConfirmationRequest | None:
         """Adapt only the current user inference. Never rewrite the shared chat history."""
@@ -197,13 +241,10 @@ class SingleConfirmation:
             if not turn.candidates:
                 fields["operation"]["enum"] = ["start", "retry_delivery"] if topics else ["start"]
             rules = policy.ROUTING + policy.PROPOSE
-            ended = self.actions.last_end
-            if (
-                ended
-                and ended.reason in policy.ENDED
-                and ended.turn in (turn.number, turn.number - 1)
-            ):
-                rules += f"上次提议因{policy.ENDED[ended.reason]}结束，旧答复不能重新提出操作。"
+            if turn.previous_end:
+                rules += (
+                    f"上次提议因{policy.ENDED[turn.previous_end]}结束，旧答复不能重新提出操作。"
+                )
         prefix = json.dumps(data, ensure_ascii=False)
         params["messages"] = [
             {
@@ -308,6 +349,8 @@ class SingleConfirmation:
 
     def _expects_action(self, turn):
         """Use existing instruction checks only to withhold unverified model narration."""
+        if turn.late_reply:
+            return True
         if turn.token and policy.affirmative(turn.text, turn.token.operation):
             return True
         if not turn.token and not turn.candidates:
@@ -330,7 +373,9 @@ class SingleConfirmation:
             return ConfirmationDecision("stale_request")
         self._current = None
         token = turn.token
-        if token and self.actions.pending is not token:
+        if self.on_decision and turn.late_reply:
+            result = ConfirmationDecision("late_reply")
+        elif token and self.actions.pending is not token:
             result = ConfirmationDecision("stale_request")
         elif not complete:
             result = ConfirmationDecision("incomplete")
@@ -407,5 +452,6 @@ class SingleConfirmation:
     def close(self):
         """Discard all outstanding permissions and timers on disconnect."""
         self._current = self._speech = self.last_decision = None
+        self._seen_end = None
         self._previous = ()
         self.actions.close()

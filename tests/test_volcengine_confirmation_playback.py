@@ -429,19 +429,26 @@ async def test_question_and_report_share_channel_but_have_distinct_first_frames(
     call.speech.assert_awaited_once()
     with patch.object(call.out, "queue_frame", AsyncMock()) as pending:
         await play(call, question)
+        assert call.actions.pending.question_played
+        if not other:
+            pending.assert_not_awaited()
+            assert call.registry.get(target).delivery.pending_result is report
+            assert not await call.out.accept_speech(report)
+            assert "audio_playback" not in report.metadata
+            call.actions.invalidate(call.actions.pending)
+            await asyncio.sleep(0)
         pending.assert_awaited_once_with(report)
         await output_frame(call.out, report)
     assert call.speech.await_count == 2
     assert call.speech.await_args.args[0] is report
     assert await call.out.accept_speech(report)
-    assert call.actions.pending.question_played
     assert not call.registry.get(target).delivery.delivered
     report.metadata["audio_playback"].mark_started()
     assert call.registry.get(target).delivery.delivered
     if other:
         assert call.actions.pending.selected_ref == call.first
     else:
-        assert not call.actions.pending and call.actions.last_end.reason == "target_delivered"
+        assert not call.actions.pending and call.actions.last_end.reason == "withdrawn"
 
 
 async def test_lost_timeout_stop_releases_channel_once_and_cannot_reopen_question(voice):
@@ -484,7 +491,9 @@ async def test_hangup_cancels_queued_output_and_stale_timer(voice, point):
     assert call.speech.await_count == (1 if point == "question" else 2)
 
 
-@pytest.mark.parametrize("mode", ["timeout", "answer", "empty", "receive_failure", "execute"])
+@pytest.mark.parametrize(
+    "mode", ["timeout", "answer", "empty", "receive_failure", "execute", "late"]
+)
 async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
     """Use native processor queues and provider sessions with only network I/O stubbed."""
     queued = []
@@ -492,6 +501,8 @@ async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
 
     async def queue(frame):
         queued.append(frame)
+        if mode == "execute" and len(queued) == 1:
+            await call.manager._deliver(call.first, "这份结论应当暂存，取消后不再播报。")
         await service.queue_frame(frame)
 
     call = Call(app, queue_speech=queue, using_track=False, pipeline=True)
@@ -499,7 +510,7 @@ async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
     call.actions._loop = clock
     service = app["InvestigationTTS"](call.out, api_key="offline", speaker="offline")
     worker = PipelineWorker(Pipeline([call.user, call.llm, service, call.out]), enable_rtvi=False)
-    if mode == "execute":
+    if mode in ("execute", "late"):
         call.manager.attach_confirmation_worker(worker)
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
@@ -517,6 +528,11 @@ async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
             stopped.put_nowait(frame.metadata["audio_playback"])
 
     async def stream(**params):
+        if mode == "late" and call.actions.last_end:
+            yield chunk(text="T1 已取")
+            yield chunk(text="消。")
+            yield chunk(finish="stop")
+            return
         if RESOLVE in schemas(params):
             yield chunk((RESOLVE, YES))
         else:
@@ -553,6 +569,13 @@ async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
                     assert notice.kind == "timeout" and notice.started
                     assert call.actions.last_end.reason == "no_response"
                 else:
+                    if mode == "execute":
+                        delivery = call.registry.get(call.first).delivery
+                        assert delivery.pending_result and not delivery.delivered
+                        clock.now += 4.878
+                    elif mode == "late":
+                        call.registry.mark_failed(call.first)
+                        assert not call.actions.pending
                     await worker.queue_frame(request("是的。"))
                     async with asyncio.timeout(3):
                         while not call.actions.last_end:
@@ -564,6 +587,12 @@ async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
                         assert not call.registry.is_active(call.first)
                         assert call.registry.is_active(call.second)
                         assert call.confirmation.last_decision.receipt["status"] == "cancelled"
+                        assert not delivery.pending_result and not delivery.delivered
+                    elif mode == "late":
+                        feedback = await asyncio.wait_for(stopped.get(), 3)
+                        assert feedback.kind == "feedback" and "没有执行" in feedback.text
+                        assert call.confirmation.last_decision.receipt["status"] == "not_executed"
+                        assert not call.registry.history
                     else:
                         assert call.confirmation.last_decision.claim.selected_ref == call.first
                 assert not call.actions.pending
@@ -582,8 +611,8 @@ async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
     ):
         try:
             await asyncio.wait_for(asyncio.gather(runner.run(), drive()), 8)
-            assert model.await_count == (2 if mode in ("answer", "execute") else 1)
-            assert len(queued) == (2 if mode in ("timeout", "execute") else 1)
+            assert model.await_count == (2 if mode in ("answer", "execute", "late") else 1)
+            assert len(queued) == (2 if mode in ("timeout", "execute", "late") else 1)
             expected = [] if mode in ("empty", "receive_failure") else [q.text for q in queued]
             assert [
                 m["content"] for m in call.ctx.get_messages() if m["role"] == "assistant"
