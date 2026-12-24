@@ -113,7 +113,13 @@ function delegateLabel(result) {
   return result.replaced_ref ? `${topic} · ${result.replaced_ref} → ${ref} · ` : `${topic} · ${ref} · `;
 }
 function receive({type, data}) {
-  if (type === "server-message" && data?.type === "voice-turn-timing") {
+  if (type === "server-message" && data?.type === "voice-task-receipt") {
+    const row = document.createElement("div");
+    row.className = "turn-timing";
+    row.textContent = `操作回执 · ${delegateLabel(data.result)}${data.text}`;
+    messages.append(row);
+    clear.disabled = false;
+  } else if (type === "server-message" && data?.type === "voice-turn-timing") {
     if (!timingAnchor) return;
     const timing = document.createElement("p");
     timing.className = "turn-timing";
@@ -199,7 +205,7 @@ function receive({type, data}) {
       pending = null;
     }
   } else if (type === "bot-output" && data?.text && data.spoken_status === "new") {
-    if (data.output_type === "investigation-report") {
+    if (data.output_type === "investigation-report" || data.output_type?.startsWith("task-confirmation-")) {
       assistant = null;
       awaitingAssistantTurn = false;
     }

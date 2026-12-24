@@ -10,6 +10,7 @@ import asyncio
 from collections.abc import Awaitable, Callable
 from contextlib import contextmanager
 from contextvars import ContextVar
+from copy import deepcopy
 from dataclasses import dataclass
 from time import monotonic
 from uuid import uuid4
@@ -56,7 +57,7 @@ from pipecat.workers.llm.backend_llm_worker import BackendToolCall
 
 if __package__:
     from . import volcengine_investigation_harness as investigation_harness
-    from .volcengine_confirmation_playback import ConfirmationPlayback
+    from .volcengine_confirmation_playback import ConfirmationFeedback, ConfirmationPlayback
     from .volcengine_delegation_coordinator import DecisionWindow
     from .volcengine_investigation_registry import (
         DeliveryState,
@@ -68,13 +69,17 @@ if __package__:
     from .volcengine_investigation_routing import TaskChoice, matches_request, task_labels
     from .volcengine_pending_action import ActionEnd, PendingTaskAction
     from .volcengine_request_tracker import RequestTracker
-    from .volcengine_target_context import Candidate
-    from .volcengine_task_confirmation import SingleConfirmation
+    from .volcengine_target_context import Candidate, RequestSnapshot
+    from .volcengine_task_confirmation import (
+        ConfirmationDecision,
+        ConfirmationTurn,
+        SingleConfirmation,
+    )
     from .volcengine_task_definition import delegation_tool
     from .volcengine_task_topics import observe_proposal
 else:
     import volcengine_investigation_harness as investigation_harness
-    from volcengine_confirmation_playback import ConfirmationPlayback
+    from volcengine_confirmation_playback import ConfirmationFeedback, ConfirmationPlayback
     from volcengine_delegation_coordinator import DecisionWindow
     from volcengine_investigation_registry import (
         DeliveryState,
@@ -86,8 +91,12 @@ else:
     from volcengine_investigation_routing import TaskChoice, matches_request, task_labels
     from volcengine_pending_action import ActionEnd, PendingTaskAction
     from volcengine_request_tracker import RequestTracker
-    from volcengine_target_context import Candidate
-    from volcengine_task_confirmation import SingleConfirmation
+    from volcengine_target_context import Candidate, RequestSnapshot
+    from volcengine_task_confirmation import (
+        ConfirmationDecision,
+        ConfirmationTurn,
+        SingleConfirmation,
+    )
     from volcengine_task_definition import delegation_tool
     from volcengine_task_topics import observe_proposal
 
@@ -161,7 +170,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self.tracker: RequestTracker | None = None
         self.confirmation: SingleConfirmation | None = None
         self._prompt: ConfirmationPlayback | None = None
-        self._notice: ActionEnd | None = None
+        self._notice: ActionEnd | ConfirmationFeedback | None = None
         self._notice_timer: asyncio.TimerHandle | None = None
         self.inference_origin = ContextVar("investigation_origin", default=None)
         self._tracked_reply_turn = None
@@ -499,13 +508,20 @@ class InvestigationAggregator(LLMAssistantAggregator):
         """Only this call's current question or timeout may create a TTS context."""
         return self._prompt is prompt and prompt.turn == self._turn and prompt.valid()
 
-    def _prompt_due(self) -> PendingTaskAction | ActionEnd | None:
+    def queue_feedback(self, feedback: ConfirmationFeedback) -> None:
+        """Reserve feedback for the matching reply drain, never for the next user turn."""
+        if feedback.turn == self._turn and not self.registry.closed:
+            self._notice = feedback
+
+    def _prompt_due(self) -> PendingTaskAction | ActionEnd | ConfirmationFeedback | None:
         if not self.confirmation or not self._queue_speech or self.registry.closed:
             return None
         actions = self.confirmation.actions
         action = actions.pending
         if action and action.question_playback == "pending" and action.question_turn == self._turn:
             return action
+        if isinstance(self._notice, ConfirmationFeedback):
+            return self._notice if self._notice.turn == self._turn else None
         if self._notice and actions.can_announce_timeout(self._notice):
             return self._notice
         self._notice = None
@@ -599,7 +615,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
             self._prompt = prompt = ConfirmationPlayback(self.confirmation.actions, source)
             # Questions already have a playback deadline. A notice outlives the action
             # and must release the channel even if no output stop ever arrives.
-            if prompt.notice:
+            if not prompt.question:
                 self._notice_timer = asyncio.get_running_loop().call_later(
                     12, self._expire_notice, prompt
                 )
@@ -1133,6 +1149,18 @@ class InvestigationUserAggregator(LLMUserAggregator):
             await super()._handle_llm_messages_append(frame)
 
 
+@dataclass(frozen=True, slots=True)
+class _VerifiedSelection:
+    """Target validation belongs to the instruction turn, not the later 'yes'."""
+
+    action_id: str
+    origin: RequestSnapshot
+    request: str
+    targets: tuple[Candidate, ...]
+    bound: tuple[Candidate, ...]
+    selected: Candidate | None
+
+
 class InvestigationManager:
     """Manage task versions and adapt harness events to the foreground pipeline."""
 
@@ -1152,7 +1180,7 @@ class InvestigationManager:
             aggregator: The call's shared output and registry.
             harnesses: Registered task types, with a fresh worker per invocation.
             max_concurrent: Number of open investigations allowed on this call.
-            confirmation_mode: Enable isolated single-question routing in dual mode.
+            confirmation_mode: Enable single-question routing in dual mode.
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
@@ -1176,6 +1204,9 @@ class InvestigationManager:
         aggregator.tracker = RequestTracker.for_harnesses(harnesses)
         aggregator.on_playback_finished = self._retire_finished if max_concurrent > 1 else None
         self.registry = aggregator.registry
+        self._confirmation_worker: PipelineWorker | None = None
+        self._publish_receipt: Callable[[dict], Awaitable[None]] | None = None
+        self._verified_selection: _VerifiedSelection | None = None
         self.confirmation = aggregator.confirmation = (
             SingleConfirmation(
                 self.registry, self._reference_terms, on_end=self._confirmation_ended
@@ -1186,12 +1217,183 @@ class InvestigationManager:
         self._cleanup: set[asyncio.Task] = set()
 
     def _confirmation_ended(self, event: ActionEnd) -> None:
+        if event.reason != "consumed":
+            self._verified_selection = None
         if self._aggregator.confirmation_ended(event):
             wake = self._frontend.create_task(
                 self._aggregator.recheck_delivery(), name=f"confirmation-end-{event.turn}"
             )
             self._cleanup.add(wake)
             wake.add_done_callback(self._cleanup.discard)
+
+    def attach_confirmation_worker(
+        self, worker: PipelineWorker, *, publish: Callable[[dict], Awaitable[None]] | None = None
+    ) -> None:
+        """Connect this call's one-shot decisions to its own worker and receipt channel."""
+        if self.confirmation and not self.registry.closed:
+            self._confirmation_worker = worker
+            self._publish_receipt = publish
+            self.confirmation.on_decision = self._handle_confirmation
+
+    def _verify_proposal(self, action: PendingTaskAction) -> bool:
+        self._verified_selection = None
+        change = action.replacement
+        if not change:
+            return action.operation == "cancel"
+        if change.task_type not in self._harnesses:
+            return False
+        target = self.targets.get(change.task_type)
+        if not target:
+            return True
+        # validate() may open a candidate clarification or change the selection.
+        # Neither side effect belongs to the live context until admission succeeds.
+        draft = deepcopy(target)
+        request, refusal = draft.validate(
+            {
+                "request": change.request,
+                "target_ids": list(change.target_ids),
+                "selection_type": change.selection_type,
+                "selection_evidence": change.selection_evidence,
+            }
+        )
+        if refusal:
+            return False
+        targets = draft.accepted()
+        self._verified_selection = _VerifiedSelection(
+            action.action_id, target.snapshot(), request, targets, draft.bound, draft.selected
+        )
+        return True
+
+    def _execute_confirmed(self, claim: PendingTaskAction) -> dict:
+        """Recheck and commit without yielding between consumption and registry mutation."""
+        verified, self._verified_selection = self._verified_selection, None
+        worker = self._confirmation_worker
+        ref = claim.selected_ref
+        entry = self.registry.get(ref) if ref else None
+        ended = self.confirmation.actions.last_end
+        if (
+            not worker
+            or not ended
+            or ended.reason != "consumed"
+            or (ended.action_id, ended.revision, ended.selected_ref)
+            != (claim.action_id, claim.revision, ref)
+            or claim.confirmation_turn != self._aggregator.current_turn
+            or not self.inference_current()
+            or not entry
+            or entry.failed_without_report
+            or entry.delivery.delivered
+        ):
+            return {"status": "stale_request"}
+        if claim.operation == "cancel":
+            return self._cancel(entry)
+        change = claim.replacement
+        if not change or change.task_type not in self._harnesses:
+            return {"status": "invalid_task_type"}
+        request = change.request.strip()
+        if target := self.targets.get(change.task_type):
+            if (
+                not verified
+                or verified.action_id != claim.action_id
+                or target.candidates != verified.origin.candidates
+                or target.selected != verified.origin.selected
+                or target.pending
+                or target.dismissed
+            ):
+                return {"status": "stale_request"}
+            request = verified.request
+        if not entry.occupies_slot and (blocker := self._admission_blocker()):
+            return {"status": blocker}
+        try:
+            new = self._accept(
+                worker,
+                change.task_type,
+                request,
+                "replace",
+                replacing=entry.ref,
+                ids=list(change.target_ids),
+                verified=verified,
+            )
+        except Exception as error:
+            logger.warning("task_confirmation event=admission_error error={}", type(error).__name__)
+            # Never report that the original survived if post-commit cleanup failed.
+            return {
+                "status": "execution_failed" if self.registry.is_active(entry.ref) else "unknown"
+            }
+        return self._delegated(new, entry)
+
+    def _handle_confirmation(
+        self, turn: ConfirmationTurn, decision: ConfirmationDecision
+    ) -> ConfirmationDecision:
+        """Finish one decision before the foreground reply drains. No second model call."""
+        if (
+            self.registry.closed
+            or turn.number != self._aggregator.current_turn
+            or self.action_completed
+        ):
+            return ConfirmationDecision("stale_request")
+        reason = decision.reason
+        if reason == "proposed":
+            action = self.confirmation.actions.pending
+            if action and self._verify_proposal(action):
+                return decision
+            if action:
+                self.confirmation.actions.invalidate(action)
+            reason = "target_required" if action else "stale_request"
+        self._last_action_turn = turn.number
+        if decision.claim:
+            receipt = self._execute_confirmed(decision.claim)
+        else:
+            status = {
+                "reject": "rejected",
+                "unclear": "unclear",
+                "target_required": "target_required",
+                "stale_target": "stale_request",
+                "stale_request": "stale_request",
+            }.get(reason, "unclear" if turn.token else "not_executed")
+            receipt = {"status": status}
+        feedback = ConfirmationFeedback.from_receipt(turn.number, receipt)
+        self._aggregator.queue_feedback(feedback)
+        logger.info(
+            "task_confirmation turn={} receipt={} ref={} replaced_ref={}",
+            turn.number,
+            receipt["status"],
+            receipt.get("investigation_ref"),
+            receipt.get("replaced_ref"),
+        )
+        if self._publish_receipt:
+            message = self._send_receipt(feedback, receipt)
+            try:
+                task = self._frontend.create_task(
+                    message, name=f"confirmation-receipt-{turn.number}"
+                )
+            except Exception as error:
+                message.close()
+                logger.warning(
+                    "task_confirmation event=receipt_schedule_failed error={}", type(error).__name__
+                )
+            else:
+                self._cleanup.add(task)
+                task.add_done_callback(self._cleanup.discard)
+        return ConfirmationDecision(reason, receipt=receipt)
+
+    async def _send_receipt(self, feedback: ConfirmationFeedback, receipt: dict) -> None:
+        """A stalled client must not delay speech or hold up call teardown."""
+        if not self._publish_receipt or self.registry.closed:
+            return
+        try:
+            async with asyncio.timeout(2):
+                await self._publish_receipt(
+                    {
+                        "type": "voice-task-receipt",
+                        "turn": feedback.turn,
+                        "result": receipt,
+                        "text": feedback.text,
+                    }
+                )
+        except Exception as error:
+            logger.warning(
+                "task_confirmation event=receipt_send_failed error={}", type(error).__name__
+            )
 
     def _admission_blocker(self) -> str | None:
         """Count occupied slots independently of records retained for playback."""
@@ -1404,6 +1606,9 @@ class InvestigationManager:
         if reason == "disconnected" and self.confirmation:
             self._aggregator.interrupt_prompt()
             self.confirmation.close()
+            self._confirmation_worker = None
+            self._publish_receipt = None
+            self._verified_selection = None
         if self.registry.closed:
             return None
         if reason == "disconnected":
@@ -1502,14 +1707,7 @@ class InvestigationManager:
         request = params.arguments.get("request")
         request = request.strip() if isinstance(request, str) else ""
         if operation == "cancel":
-            cancelled = self.invalidate("cancel", ref=target_ref)
-            if cancelled is None:
-                await params.result_callback({"status": "no_investigation"})
-            else:
-                result = {"status": "cancelled", "version": cancelled}
-                if self.dual_mode:
-                    result.update(self._reference_receipt(target_entry))
-                await params.result_callback(result)
+            await params.result_callback(self._cancel(target_entry))
             return
         if operation == "retry_delivery":
             if (
@@ -1583,11 +1781,7 @@ class InvestigationManager:
             replacing=target_entry.ref if target_entry else None,
             ids=params.arguments.get("target_ids", []),
         )
-        result = {"status": "delegated", "version": investigation.version}
-        if self.dual_mode:
-            result.update(self._reference_receipt(investigation))
-            if target_entry:
-                result["replaced_ref"] = target_entry.ref.label
+        result = self._delegated(investigation, target_entry)
         if self._aggregator.can_reuse_confirmation(params.tool_call_id):
             investigation_harness.log_benchmark_event(
                 investigation.task_id, "delegate_confirmation_reused"
@@ -1597,6 +1791,23 @@ class InvestigationManager:
             )
         else:
             await params.result_callback(result)
+
+    def _cancel(self, entry: Investigation | None) -> dict:
+        cancelled = self.invalidate("cancel", ref=entry.ref if entry else None)
+        if cancelled is None:
+            return {"status": "no_investigation"}
+        result = {"status": "cancelled", "version": cancelled}
+        if self.dual_mode:
+            result.update(self._reference_receipt(entry))
+        return result
+
+    def _delegated(self, investigation: Investigation, previous: Investigation | None) -> dict:
+        result = {"status": "delegated", "version": investigation.version}
+        if self.dual_mode:
+            result.update(self._reference_receipt(investigation))
+            if previous:
+                result["replaced_ref"] = previous.ref.label
+        return result
 
     @staticmethod
     def _reference_receipt(entry: Investigation) -> dict[str, str]:
@@ -1667,6 +1878,7 @@ class InvestigationManager:
         *,
         replacing: InvestigationRef | None,
         ids=(),
+        verified: _VerifiedSelection | None = None,
         recovery: DecisionWindow | None = None,
         candidate: Candidate | None = None,
     ) -> Investigation:
@@ -1706,7 +1918,10 @@ class InvestigationManager:
         if candidate:
             investigation.targets = ((candidate.source, candidate.key),)
         elif target := self.targets.get(task_type):
-            investigation.targets = tuple((item.source, item.key) for item in target.accepted())
+            if verified:
+                target.bind(verified.bound, verified.selected)
+            selected = verified.targets if verified else target.accepted()
+            investigation.targets = tuple((item.source, item.key) for item in selected)
         self._reset_request_state(operation)
         if previous:
             self._stop(previous, operation)

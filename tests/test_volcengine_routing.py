@@ -184,13 +184,14 @@ def offline_bot(app, monkeypatch):
 
 
 @pytest.mark.asyncio
-async def test_dual_call_cannot_silently_bypass_requested_confirmation(offline_bot, monkeypatch):
+async def test_dual_call_attaches_requested_confirmation(offline_bot, monkeypatch):
     setup, _, call = offline_bot
     monkeypatch.setenv("VOLCENGINE_INVESTIGATION_MAX_CONCURRENT", "2")
     monkeypatch.setenv("VOLCENGINE_TASK_CONFIRMATION_MODE", "single")
-    with pytest.raises(ValueError, match="VOLCENGINE_TASK_CONFIRMATION_MODE"):
-        await call(AsyncMock())
-    setup["RoutingLLM"].assert_not_called()
+    await call(AsyncMock())
+    manager = setup["RoutingLLM"].return_value.investigation
+    assert manager.confirmation.on_decision == manager._handle_confirmation
+    assert manager.registry.closed
 
 
 @pytest.mark.asyncio

@@ -44,7 +44,7 @@
 | `BRAVE_MCP_CALL_TIMEOUT_SECS` | 默认 8 秒，同时限制 MCP 和 HTTP API 单次搜索。超时后向模型返回失败提示。 |
 | `GITHUB_PERSONAL_ACCESS_TOKEN` | 可选。GitHub 官方 MCP 的读取凭证。 |
 | `VOLCENGINE_INVESTIGATION_MAX_CONCURRENT` | 每通电话默认 `1`，设置 `2` 并重启后启用[双任务委派](DESIGN.md#423-前台委派与任务引用)。空值按 `1` 处理，开启后台时其他值会阻止启动。 |
-| `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。`single` 仅用于[双任务隔离测试](#42432-a-单次确认隔离测试)。单任务下保持关闭，双任务服务启动时会拒绝 `single`，避免在未接通播报与执行回执时跳过确认。 |
+| `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。容量为 2 时可显式选择 [`single` 单次确认](#42432-c-确认后执行与回执)，确认后会真实取消或改查。容量为 1 时仍关闭。仅支持 `off` 和 `single`。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
 | `VOLCENGINE_WEB_EVIDENCE_MODE` | 默认 `observe`，在任务内记录[来源类型和日期线索](HARNESS.md#来源与日期观察)。`off` 仅保留基础统计。`enhance` 在观察基础上向后台网页调查模型提供[筛选过的特征](HARNESS.md#网页证据增强输入)。 |
@@ -591,7 +591,31 @@ B、C、D 仅在同一轮实验、同一场景、同一步且输入一致时复�
 
 日志中查看 `task_confirmation`。`speech=question` 表示操作确认问题，`speech=timeout` 表示未收到答复后的提示。`queued` 仅代表排队，`first_frame` 才表示输出开始。`finished`、`interrupted`、`withdrawn` 和 `failed` 分别表示播完、播报中打断、首帧前撤回和失败。
 
-收到 `end=no_response` 时旧操作已经失效。提示期间可以直接问“现在几点了”，不需要先回应旧问题。真实通话仍保持 `off`，详见[播放时序](DESIGN.md#42432-b-确认问题与超时提示播报)。
+收到 `end=no_response` 时旧操作已经失效。提示期间可以直接问“现在几点了”，不需要先回应旧问题。详见[播放时序](DESIGN.md#42432-b-确认问题与超时提示播报)。
+
+### 4.2.4.3.2-C 确认后执行与回执
+
+**实验模式会实际更改本次通话的后台调查。** 在 `.env` 第 6 组设置以下三项，配置至少一类可用的调查工具后重启。保留双任务并关闭确认时，将 `VOLCENGINE_TASK_CONFIRMATION_MODE` 改回 `off` 并重启。
+
+```dotenv
+VOLCENGINE_BACKEND_AGENT=1
+VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=2
+VOLCENGINE_TASK_CONFIRMATION_MODE=single
+```
+
+照[体验对白](../../Voice%20Studio%20二次开发体验指南.md#确认后取消或改查可选)发起调查。当前只剩一项时也要确认。新建、重播或普通提问不需要这一步。提问开始出声后可以插话。等待答复期间后台继续工作，原任务若已发出汇报首帧，旧提议即失效。
+
+| 观察点 | 如何判断 |
+| --- | --- |
+| `task_confirmation` 日志 | `decision=proposed` 只建立提议。`end=consumed` 或 `decision=authorized` 只表示已领取授权，仍需核对同一话轮的 `receipt`。 |
+| 页面“操作回执” | `cancelled` 表示指定编号已取消。`delegated` 加 `replaced_ref` 表示原任务已由新编号替换，仍须等新调查完成。没有成功回执时不要根据口头答复判定成功。 |
+| `speech=feedback` | 与页面共用结果。`first_frame` 表示反馈开始输出，`finished` 表示完整播完。打断反馈不撤销操作。 |
+
+从仓库根目录运行以下离线回归。它使用真实任务注册表和调度器，模拟模型、工具和语音服务网络回包。详见[执行设计](DESIGN.md#42432-c-确认后执行与回执)和[回归记录](PROGRESS.md#42432-c-执行与回执回归)。
+
+```sh
+.venv/bin/python -B -m pytest -o addopts='' -q tests/test_volcengine_confirmation_execution.py tests/test_volcengine_confirmation_playback.py tests/test_volcengine_task_confirmation.py tests/test_volcengine_routing.py
+```
 
 ### C2.3 连续对话与串行时延
 

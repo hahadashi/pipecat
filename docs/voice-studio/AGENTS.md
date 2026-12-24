@@ -77,7 +77,7 @@
   tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
   tests/test_volcengine_task_topics.py tests/test_volcengine_task_benchmark.py tests/test_volcengine_confirmation.py tests/test_volcengine_intent.py tests/test_volcengine_pending_action.py tests/test_volcengine_authorization.py \
   tests/test_volcengine_continuity.py tests/test_volcengine_task_confirmation.py tests/test_volcengine_confirmation_playback.py \
-  tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
+  tests/test_volcengine_confirmation_execution.py tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
   tests/test_context_aggregators_universal.py
 ```
@@ -92,7 +92,8 @@
 - [稳定性对照](README.md#有限确认方舟实测)保持全量、重复抽测和串行时延独立统计。调整原题顺序时同步核对 `stability` 的引用、预置状态和新增编号。异常按实验轮次和题号整组排除。不同提问产生的回复不得复用。分别记录模型路由、程序是否建立确认问题、是否误领取、新问题是否得到响应。
 - [单次确认对照](README.md#单次确认对照)保留 D 组。E 组只接受已绑定操作的答复，不预置选择或纠正状态。独立统计未授权退出、正确分类、普通插问路由和因放弃纠正而损失的操作。向非肯定答复注入格式正确的 `affirm` 时，必须使用不带编号的 E 组协议。
 - [C2.3 连续回归](README.md#c23-连续对话与串行时延)在确认结束后保留本通模拟电话的实际任务状态和对话历史，脚本答案只用于离线注入或判分。异常时按整通对话排除。独立计时必须串行，逐轮轮换先后顺序，禁用输出复用，双方均返回完整才计入时延。
-- [单次确认隔离测试](../../tests/test_volcengine_task_confirmation.py)从前台流式接口注入分片，复测混合输出、重复字段、过期回调及绕过路由的原生调用。实验与 E 组共用授权检查。分别断言提议、一次性领取和真实执行次数，严禁将领取当作执行回执。真实通话保持 `off`。
+- [单次确认隔离测试](../../tests/test_volcengine_task_confirmation.py)从前台流式接口注入分片，复测混合输出、重复字段、过期回调及绕过路由的原生调用。实验与 E 组共用授权检查。分别断言提议、一次性领取和真实执行次数，严禁将领取当作执行回执。默认 `off`，容量为 2 且显式设置 `single` 时才开启。
+- [确认执行回归](../../tests/test_volcengine_confirmation_execution.py)须同时检查活动任务、历史、实际启动次数、页面回执与播报。改查只用原指令的候选证据，调度或注册失败时不得改变原目标。覆盖领取后失效、重复答复、拒绝后新增再取消、反馈中断与页面发送失败。真实通话另做验收。
 - [确认播报回归](../../tests/test_volcengine_confirmation_playback.py)覆盖原生管线、合成上下文、输出轨道和超时提示。提问首帧只认本次播放，正常播完只认输出侧对应的停止帧。开口先取快照再撤回音频。验证超时后即使提示仍在播，有效转写也能走普通请求，空转写不触发推理或续播。
 - [选择与确认](DESIGN.md#c21-选择目标与确认操作)须分开断言。`select`、`correct` 只能绑定候选并重问，不能在同轮领取。测试必须提供独立的下一轮 `affirm`，同时验证拒绝、再次纠正和新问题首帧前抢答。注入把“保留”错判为选择的决策时，分别检查路由错误、待确认目标和零领取。
 - [动态确认上下文](DESIGN.md#42431-b-前台语义路由与上下文)按组隔离任务表和历史，保留原始对照。覆盖超时后的首个有效话轮、同类业务通用称呼、复合插问、历史工具误调用和新增参数。路由、协议、文本线索与误领取分别记录。计时用串行，模型请求不含判分规则。

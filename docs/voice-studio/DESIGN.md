@@ -679,7 +679,7 @@ flowchart TD
 
 ### 4.2.4.2 待确认操作状态机
 
-**已接入隔离前台，真实通话尚未启用。** [PendingActionManager](../../examples/voice/volcengine_pending_action.py) 在一通电话内最多保存一项取消或改查提议。它只读任务注册表，接收调用方已经分类的答复。下图为默认规则。D 组对重复追问和纠正的限制见[一次澄清与有限确认](#c224-一次澄清与有限确认)。真实通话的 `delegate`、后台执行和播报路径保持不变。
+**默认关闭，可在双任务通话开启[单次确认](#42432-c-确认后执行与回执)。** [PendingActionManager](../../examples/voice/volcengine_pending_action.py) 在一通电话内最多保存一项取消或改查提议。它只读任务注册表，接收调用方已经分类的答复。下图为独立状态机规则。D 组对重复追问和纠正的限制见[一次澄清与有限确认](#c224-一次澄清与有限确认)。通话实验使用 E 组的单次提问策略。
 
 ```mermaid
 flowchart TD
@@ -733,7 +733,7 @@ flowchart LR
     style X fill:#fff7ed,stroke:#fdba74,color:#9a3412
 ```
 
-[隔离前台的播放适配](#42432-b-确认问题与超时提示播报)按以下顺序处理事件。
+[前台的播放适配](#42432-b-确认问题与超时提示播报)按以下顺序处理事件。
 
 1. 提问时创建 `pending` 快照，默认 12 秒内须播完或被用户打断。只在该问题的首帧交给输出轨道时调用 `question_started`，保留返回的 `playing` 快照供结束回调使用。首帧不会延长播放期限。
 2. 用户插话时，先同步调用 `begin_turn`，再清空剩余音频。若返回 `interrupted` 快照，用它接收这一轮定稿。原播报的结束、失败和超时回调已过期，不能清除或延长当前提议。状态机本身不操作音频队列。
@@ -806,7 +806,7 @@ flowchart LR
 
 30、3、8 秒为独立模块的可配置初值，尚未按实网耗时调优。迟迟没有判停、ASR 未回、推理超时和播报失败都能释放提议，各自记录原因。只有确实未收到答复的 `no_response` 才可提示用户。若目标已退出、被替换、无结论失败或已发出汇报首帧，优先判为失效。
 
-**通知与打断。** `on_end` 在清除快照、计时器及建议暂存后通知一次。`last_end` 只保存最近一次结束的标识、轮次、操作和原因。[隔离前台](#42432-b-确认问题与超时提示播报)先结束确认并恢复普通路由，提示语另行排队，播放前调用 `can_announce_timeout`。用户已经开口则撤回提示。播放中按现有规则打断、清空且不续播。有有效转写就正常推理，无有效转写不触发推理。
+**通知与打断。** `on_end` 在清除快照、计时器及建议暂存后通知一次。`last_end` 只保存最近一次结束的标识、轮次、操作和原因。[单次确认前台](#42432-b-确认问题与超时提示播报)先结束确认并恢复普通路由，提示语另行排队，播放前调用 `can_announce_timeout`。用户已经开口则撤回提示。播放中按现有规则打断、清空且不续播。有有效转写就正常推理，无有效转写不触发推理。
 
 **重新提议。** [评测协调逻辑](../../scripts/volcengine_confirmation.py)先检查本轮原话是否包含新的取消或修改指令，再核对本轮开口时捕获的可操作引用。仅肯定、询问状态和旧编号不能复用已结束的操作。上一份候选主题仅用于排除已退出的目标，不能成为新的授权依据。例：深圳天气已退出，只剩上海天气，不能因二者都含“天气”而把原操作转给上海。明确提出取消上海的请求可建立全新提议。文字规则仍需覆盖更多口语表达，参见[离线验证](PROGRESS.md#42431-a-确认超时与失效保护)。
 
@@ -969,7 +969,7 @@ flowchart TD
 
 ### E 组单次确认
 
-**评测策略与[隔离前台](#42432-a-单次确认前台接入)共享授权检查。** E 与 D 使用相同的提议输入和目标校验。取消或改查无法唯一绑定原任务时，E 不进入选择题，不暂存候选结果。操作和目标均明确时才提问一次，保留原任务版本和改查内容。用户可在提问首帧后打断。开口只记录时机，空转写沿用原超时规则。
+**评测策略与[单次确认前台](#42432-a-单次确认前台接入)共享授权检查。** E 与 D 使用相同的提议输入和目标校验。取消或改查无法唯一绑定原任务时，E 不进入选择题，不暂存候选结果。操作和目标均明确时才提问一次，保留原任务版本和改查内容。用户可在提问首帧后打断。开口只记录时机，空转写沿用原超时规则。
 
 | 有效答复 | 模型输出 | 程序处理 |
 | --- | --- | --- |
@@ -1005,7 +1005,7 @@ flowchart LR
 
 ### 4.2.4.3.2-A 单次确认前台接入
 
-**范围。** `VOLCENGINE_TASK_CONFIRMATION_MODE` 默认为 `off`。只有隔离入口显式传入 `isolated=True`、容量为 2 且模式为 `single` 时启用。此时即便只剩一项调查，取消和改查仍须确认。单任务模式沿用原逻辑。真实双任务服务若误配 `single` 会拒绝启动，避免静默退回可直接执行的路径。
+**范围。** `VOLCENGINE_TASK_CONFIRMATION_MODE` 默认为 `off`。容量为 2 且模式为 `single` 时启用。此时即便只剩一项调查，取消和改查仍须确认。单任务模式沿用原逻辑。隔离测试止于领取，通话由[执行接入](#42432-c-确认后执行与回执)绑定本通电话的管线。
 
 ```mermaid
 flowchart LR
@@ -1014,7 +1014,7 @@ flowchart LR
     F -->|取消或改查| V{原任务明确且有效}
     V -->|否| X(不领取)
     V -->|是| P(绑定版本和改查内容)
-    P -->|模拟提问首帧后作答| R(本轮确认工具)
+    P -->|提问首帧后作答| R(本轮确认工具)
     P -->|抢答或过期| X
     R -->|同意且复核通过| A(领取一次授权)
     R -->|拒绝、含糊或失效| X
@@ -1024,13 +1024,13 @@ flowchart LR
 1. `InvestigationUserAggregator` 记录用户开口时的任务引用和确认问题播放状态。停说与最终转写可以先后到达。只有本轮有效转写能进入推理，空转写不能授权。
 2. `RoutingLLM` 在本次请求副本上切换工具。当前任务主题和改查内容作为参考数据随用户原话传入，去掉历史委派、确认调用及其配对回执，保留普通工具结果和共享历史。常规轮的 `delegate` 可提出变更，答复轮以 `resolve_pending_action` 替换它，只接收 `reply=affirm/reject/unclear`。普通问答和普通工具仍可使用。
 3. `SingleConfirmation` 在原生工具分发前检查流式分片、调用数量、参数结构和话轮。只有完整、唯一且无混合文本的变更调用可以建立提议。提问首帧后可打断作答，答复不得更换原任务或改查内容。用户另问、重复字段、超时、换版、结论已发首帧、断流或挂断均不能领取旧操作。
-4. `proposed` 表示待确认，`authorized` 表示一次性领取。原生回调直接要求取消或改查会被拦截。此阶段无真实提问音频、任务变更、结果暂存或成功回执。普通文本仍流式返回，不能据此判断任务已变更。漏提议和口头误报需在后续单独验收。
+4. `proposed` 表示待确认，`authorized` 表示一次性领取。原生回调直接要求取消或改查会被拦截。单独运行 A 组测试时不改变后台任务，也没有成功回执。
 
 见[隔离测试](README.md#42432-a-单次确认隔离测试)和[验证边界](PROGRESS.md#42432-a-单次确认隔离回归)。
 
 ### 4.2.4.3.2-B 确认问题与超时提示播报
 
-**隔离管线已接入，真实通话仍关闭。** 委派受理后的“我去查一下”是任务确认语。本节处理的是取消或改查前的提问，例如“深圳天气，确认取消吗？”。问题直接取自已绑定的提议，无需再次推理。先说原目标，同名时补充固定任务编号。改查还要读出冻结的新请求。
+委派受理后的“我去查一下”是任务确认语。本节处理的是取消或改查前的提问，例如“深圳天气，确认取消吗？”。问题直接取自已绑定的提议，无需再次推理。先说原目标，同名时补充固定任务编号。改查还要读出冻结的新请求。
 
 ```mermaid
 sequenceDiagram
@@ -1065,7 +1065,40 @@ sequenceDiagram
 
 **撤回与超时。** 开口先记录状态，再撤回待播音频。合成发送或接收失败、空音频、播放超过 12 秒都会终止提议。正常播完另计 12 秒等开口，按[分阶段时限](#42431-a-确认超时与失效保护)处理判停、空转写和定稿。只有 `no_response` 可以排队提示“我还没收到你的确认，先保持原来的安排。”新话轮、原任务失效或挂断会撤回提示。提示独立于确认状态，排队后另有 12 秒保护时间，避免丢失停止帧时占住通道。
 
-**交付边界。** 提问和提示占用语音通道期间，调查可以继续执行，汇报按原队列等待。提问结束后不独占通道，原任务的汇报首帧会使提议失效。定向暂存、真实变更回执与真人收听验证仍待后续完成。见[回归范围](PROGRESS.md#42432-b-确认播报与打断回归)。
+**交付边界。** 提问和提示占用语音通道期间，调查可以继续执行，汇报按原队列等待。提问结束后不独占通道，原任务的汇报首帧会使提议失效。定向暂存与真人收听验证仍待后续完成。见[回归范围](PROGRESS.md#42432-b-确认播报与打断回归)。
+
+### 4.2.4.3.2-C 确认后执行与回执
+
+在[双任务单次确认模式](README.md#42432-c-确认后执行与回执)中，`run_bot` 创建 `PipelineWorker` 后绑定本通电话的 `InvestigationManager`。模型仅提议或分类答复，管理器负责操作。用户答复时无需额外推理生成回执。
+
+```mermaid
+sequenceDiagram
+    participant U as 用户
+    participant F as 前台与确认状态机
+    participant M as 调查管理器
+    participant R as 注册表与后台任务
+    participant V as 工作台与语音通道
+    U->>F: 把第二项调查改查第二笔提交
+    F->>M: 绑定 T2 的完整引用和改查参数
+    M->>M: 按原话和候选顺序校验提交
+    M->>V: 校验通过后提问一次
+    U->>F: 是的
+    F->>M: 领取一次授权
+    M->>R: 核对原版本、交付状态及候选
+    alt 仍有效且新任务调度成功
+        R-->>M: 注册 T3，撤销 T2 的交付权
+        M->>V: 已受理 T2 → T3
+    else 失效或未能受理
+        M->>V: 告知未执行，不改派其他任务
+    end
+```
+
+- **提议。** 固定任务编号与提交序号分别核对。改查时在业务上下文副本上校验原话、提交 ID 和引用证据。只有新任务正式受理后才更新选中项。答复“对”不会覆盖原指令的选取依据。
+- **执行。** 从领取到注册表变更之间不等待网络或语音。复核提议标识、修订号、确认轮、任务完整引用和交付状态。提交候选顺序或选中项变化时放弃改查。取消复用 `invalidate` 撤销指定版本，随后异步清理。改查复用 `_accept`，先调度再注册，新任务注册失败则保留旧任务。原任务已发出首帧、已失败或被换版时，禁止改动其他调查。
+- **反馈。** 成功只认 `cancelled` 或带 `replaced_ref` 的 `delegated`。改查受理只表示新任务已启动。拒绝、含糊、目标不明、过期和执行失败有各自的反馈。页面通过 `voice-task-receipt` 接收编号、状态和同一份反馈文案，不传用户原话和调查正文。页面发送和播报互相独立。打断、空音频和发送失败不重试操作，只有完整播完才把反馈写入对话历史。
+- **边界。** 确认答复和已有规则能识别的变更请求在整轮流式输出结束后放行。模型只输出文字、混合工具与文字或产生冲突时，不凭文本补做操作。普通问答仍可流式输出，确认期间的独立插问可能多等到本轮生成结束。现有线索不能覆盖所有口语表达，真实模型漏提议和口头误报仍需抽测。等待答复期间没有单独扣住原调查的结果。
+
+见[回归记录](PROGRESS.md#42432-c-执行与回执回归)。
 
 ## Harness 通用化方向
 
@@ -1126,13 +1159,13 @@ flowchart TD
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |
 | [volcengine_investigation_routing.py](../../examples/voice/volcengine_investigation_routing.py) | 前台双任务提示词、容量校验和任务引用与原话的核对。 |
 | [volcengine_pending_action.py](../../examples/voice/volcengine_pending_action.py) | 管理取消与改查提议、确认语首帧与打断、答复和一次性领取。 |
-| [volcengine_task_confirmation.py](../../examples/voice/volcengine_task_confirmation.py) | 每通隔离会话的任务快照、动态工具、流式校验及授权结果。 |
-| [volcengine_confirmation_playback.py](../../examples/voice/volcengine_confirmation_playback.py) | 生成问题与超时提示，绑定输出首帧、停止帧和对应确认快照。 |
+| [volcengine_task_confirmation.py](../../examples/voice/volcengine_task_confirmation.py) | 本次通话的任务快照、动态工具和流式校验，将一次性授权同步交给管理器。 |
+| [volcengine_confirmation_playback.py](../../examples/voice/volcengine_confirmation_playback.py) | 生成问题、超时提示和回执反馈，按播放标识核对输出首帧与停止帧。 |
 | [volcengine_confirmation_policy.py](../../examples/voice/volcengine_confirmation_policy.py) | 前台实验与评测共用的提议、目标和答复复核逻辑。 |
 | [volcengine_authorization.py](../../scripts/volcengine_authorization.py) | 仅供评测。构造分阶段工具输入，使用独立状态机对比原话复核、结构校验和有限确认。 |
-| [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则用于[对照脚本](../../scripts/volcengine-task-benchmark.py)和隔离前台。 |
+| [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则用于[对照脚本](../../scripts/volcengine-task-benchmark.py)和单次确认前台。 |
 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 通话内任务引用、执行与交付记录、有效性校验和历史快照。 |
-| [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、版本与话轮校验、前台结果交付与唯一汇报播放通道。 |
+| [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、确认后执行、版本与话轮校验、操作回执、前台结果交付与共享播报通道。 |
 | [volcengine_output_guard.py](../../examples/voice/volcengine_output_guard.py) | 前台和后台的流式 DSML 拦截、澄清问句检查和兜底。 |
 | [volcengine_target_context.py](../../examples/voice/volcengine_target_context.py) | 展示顺序、已受理调查的候选快照、选中项、提及项、澄清状态与[请求快照](HARNESS.md#阶段-23-的请求隔离)。详见[委派前目标校验](HARNESS.md#阶段-21-的目标校验)。 |
 | [volcengine_task_definition.py](../../examples/voice/volcengine_task_definition.py) | 任务注册、委派参数、按任务构建提示词与默认策略。 |

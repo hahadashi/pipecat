@@ -25,20 +25,13 @@ def investigation_capacity(env: Mapping[str, str]) -> int:
     return int(raw)
 
 
-def task_confirmation_mode(
-    env: Mapping[str, str], *, capacity: int, isolated: bool = False
-) -> Literal["off", "single"]:
-    """Keep the isolated single-question experiment out of calls without playback support."""
+def task_confirmation_mode(env: Mapping[str, str], *, capacity: int) -> Literal["off", "single"]:
+    """Opt in to a single confirmation question only on dual-capacity calls."""
     key = "VOLCENGINE_TASK_CONFIRMATION_MODE"
     mode = env.get(key, "").strip().lower() or "off"
     if mode not in ("off", "single"):
         raise ValueError(f"{key} 仅支持 off 或 single")
-    if mode == "off" or capacity != 2:
-        return "off"
-    if not isolated:
-        # Falling back would allow a real cancellation without the requested confirmation.
-        raise ValueError(f"{key}=single 仅用于隔离测试，启动双任务通话请设为 off")
-    return "single"
+    return "single" if mode == "single" and capacity == 2 else "off"
 
 
 DUAL_REFERENCE_RULES = (

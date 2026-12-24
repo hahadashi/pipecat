@@ -537,6 +537,10 @@ async def run_bot(
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
 
     if investigation is not None:
+        if investigation.confirmation:
+            investigation.attach_confirmation_worker(
+                worker, publish=worker.rtvi.send_server_message
+            )
 
         @worker.event_handler("on_pipeline_finished")
         async def on_pipeline_finished(_worker, _frame):

@@ -4,9 +4,10 @@
 # SPDX-License-Identifier: BSD 2-Clause License
 #
 
-"""Per-call routing for a single confirmation question without executing a change."""
+"""Per-call routing for a single confirmation question and a synchronous execution handoff."""
 
 import json
+from collections.abc import Callable
 from copy import deepcopy
 from dataclasses import dataclass, field
 
@@ -82,13 +83,14 @@ class ConfirmationDecision:
 
     reason: str
     claim: PendingTaskAction | None = field(default=None, repr=False)
+    receipt: dict | None = None
 
 
 class SingleConfirmation:
     """Connect finalized user turns to one bound proposal and an optional one-shot claim."""
 
     def __init__(self, registry: InvestigationRegistry, terms: dict, *, loop=None, on_end=None):
-        """Create an isolated controller for a dual-capacity call.
+        """Create a controller for a dual-capacity call.
 
         Args:
             registry: Call-local investigation references and delivery states.
@@ -105,6 +107,11 @@ class SingleConfirmation:
         self._submitted = False
         self._previous = ()
         self.last_decision: ConfirmationDecision | None = None
+        # Isolated replays deliberately stop at a claim. A live call binds its
+        # own manager once the parent worker exists.
+        self.on_decision: (
+            Callable[[ConfirmationTurn, ConfirmationDecision], ConfirmationDecision] | None
+        ) = None
 
     def begin_turn(self, number: int):
         """Capture the playback state before the audio interruption."""
@@ -254,7 +261,7 @@ class SingleConfirmation:
         claim = self.actions.consume(answer, turn.number) if answer else None
         return ConfirmationDecision("authorized" if claim else "stale_request", claim)
 
-    def _decide(self, request, calls, has_text):
+    def _decide(self, request, calls, has_text, reply_text):
         turn = request.turn
         if len(calls) > 1 or (calls and has_text):
             return ConfirmationDecision("mixed" if has_text else "multiple")
@@ -265,7 +272,7 @@ class SingleConfirmation:
             if name not in request.schemas:
                 return ConfirmationDecision("unavailable")
             if name in ("delegate", policy.RESOLVE):
-                # Keep this optional test dependency off the default call path.
+                # Keep schema validation off the default call path.
                 from jsonschema import Draft202012Validator
 
                 args = json.loads(raw, object_pairs_hook=policy.unique_fields)
@@ -275,6 +282,10 @@ class SingleConfirmation:
                     return self._resolve(turn, args["reply"])
                 if args["operation"] in ("cancel", "replace"):
                     return self._propose(turn, args)
+                if self.on_decision and self._expects_action(turn):
+                    # A misrouted start must not admit the proposed replacement
+                    # as an independent task while leaving the old one running.
+                    return ConfirmationDecision("missing_call")
                 if args["operation"] == "start" and (
                     "investigation_ref" in args
                     or not args.get("task_type")
@@ -283,11 +294,36 @@ class SingleConfirmation:
                     return ConfirmationDecision("arguments")
                 if args["operation"] == "retry_delivery" and not args.get("investigation_ref"):
                     return ConfirmationDecision("arguments")
+        if self.on_decision and not calls:
+            if self._expects_action(turn):
+                return ConfirmationDecision("missing_call")
+            if turn.token and (
+                policy.CANCEL_INSTRUCTION.search(reply_text) or policy.CHANGE_TO.search(reply_text)
+            ):
+                # A free-text reply about a change is not an execution receipt.
+                return ConfirmationDecision("unverified_reply")
         if turn.token:
             self._resolve(turn, "unrelated")
         return ConfirmationDecision("ordinary")
 
-    def finish(self, request, calls, *, has_text=False, complete=True):
+    def _expects_action(self, turn):
+        """Use existing instruction checks only to withhold unverified model narration."""
+        if turn.token and policy.affirmative(turn.text, turn.token.operation):
+            return True
+        if not turn.token and not turn.candidates:
+            return False
+        if policy.fresh_instruction(turn.text, "cancel"):
+            return True
+        # Avoid buffering unrelated requests such as changing a sentence to English.
+        return policy.fresh_instruction(turn.text, "replace") and (
+            turn.token is not None
+            or any(
+                policy.supported_target(turn.text, "replace", item.ref, turn.candidates, self.terms)
+                for item in turn.candidates
+            )
+        )
+
+    def finish(self, request, calls, *, has_text=False, complete=True, reply_text=""):
         """Consume exactly one whole completion. Old callbacks cannot withdraw newer proposals."""
         turn = request.turn
         if self._current is not turn or self.registry.closed:
@@ -300,11 +336,21 @@ class SingleConfirmation:
             result = ConfirmationDecision("incomplete")
         else:
             try:
-                result = self._decide(request, calls, has_text)
+                result = self._decide(request, calls, has_text, reply_text)
             except (TypeError, ValueError):
                 result = ConfirmationDecision("malformed")
         if token and self.actions.pending is token:
             self.actions.invalidate(token)
+        if (
+            self.on_decision
+            and result.reason != "ordinary"
+            and (
+                token
+                or self._expects_action(turn)
+                or any(name in ("delegate", policy.RESOLVE) for name, _ in calls)
+            )
+        ):
+            result = self.on_decision(turn, result)
         self.last_decision = result
         logger.info("task_confirmation turn={} decision={}", turn.number, result.reason)
         return result
@@ -315,6 +361,9 @@ class SingleConfirmation:
         buffered = []
         has_text = False
         finish = None
+        # Text can precede a tool call. Keep it out of TTS until the complete
+        # answer is known, without delaying common non-control turns.
+        guarded = self.on_decision and (request.turn.token or self._expects_action(request.turn))
         try:
             async for chunk in stream:
                 if chunk.choices:
@@ -328,7 +377,7 @@ class SingleConfirmation:
                             if call.function:
                                 parts[0] += call.function.name or ""
                                 parts[1] += call.function.arguments or ""
-                if calls:
+                if calls or guarded:
                     buffered.append(chunk)
                 else:
                     yield chunk
@@ -336,6 +385,13 @@ class SingleConfirmation:
                 request,
                 list(calls.values()),
                 has_text=has_text,
+                reply_text="".join(
+                    part.choices[0].delta.content or ""
+                    for part in buffered
+                    if part.choices and part.choices[0].delta
+                )
+                if guarded and has_text and not calls
+                else "",
                 complete=finish in ("stop", "tool_calls") and still_current(),
             )
             if decision.reason == "ordinary":

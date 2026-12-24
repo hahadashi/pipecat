@@ -42,22 +42,15 @@ CHANGE = dict(operation="replace", investigation_ref="T2", task_type=WEB, reques
 
 @pytest.mark.parametrize("capacity", [1, 2])
 @pytest.mark.parametrize("setting", [None, "", "off", " single "])
-def test_mode_is_explicit_and_isolated(capacity, setting):
+def test_mode_is_explicit_and_dual_only(capacity, setting):
     env = {KEY: setting} if setting else {}
     selected = capacity == 2 and setting == " single "
-    assert task_confirmation_mode(env, capacity=capacity, isolated=True) == (
-        "single" if selected else "off"
-    )
-    if selected:
-        with pytest.raises(ValueError, match=KEY):
-            task_confirmation_mode(env, capacity=capacity)
-    else:
-        assert task_confirmation_mode(env, capacity=capacity) == "off"
+    assert task_confirmation_mode(env, capacity=capacity) == ("single" if selected else "off")
 
 
 def test_invalid_mode():
     with pytest.raises(ValueError, match=KEY):
-        task_confirmation_mode({KEY: "yes"}, capacity=2, isolated=True)
+        task_confirmation_mode({KEY: "yes"}, capacity=2)
 
 
 def chunk(*calls, text=None, finish=None):
@@ -103,7 +96,7 @@ class Call:
         self.out = app["InvestigationAggregator"](
             self.ctx, self.registry, queue_speech, track_confirms_playback=using_track
         )
-        mode = task_confirmation_mode({KEY: "single"}, capacity=2, isolated=True)
+        mode = task_confirmation_mode({KEY: "single"}, capacity=2)
         self.manager = app["InvestigationManager"](
             self.llm, self.out, tasks, max_concurrent=2, confirmation_mode=mode
         )

@@ -484,7 +484,7 @@ async def test_hangup_cancels_queued_output_and_stale_timer(voice, point):
     assert call.speech.await_count == (1 if point == "question" else 2)
 
 
-@pytest.mark.parametrize("mode", ["timeout", "answer", "empty", "receive_failure"])
+@pytest.mark.parametrize("mode", ["timeout", "answer", "empty", "receive_failure", "execute"])
 async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
     """Use native processor queues and provider sessions with only network I/O stubbed."""
     queued = []
@@ -499,6 +499,8 @@ async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
     call.actions._loop = clock
     service = app["InvestigationTTS"](call.out, api_key="offline", speaker="offline")
     worker = PipelineWorker(Pipeline([call.user, call.llm, service, call.out]), enable_rtvi=False)
+    if mode == "execute":
+        call.manager.attach_confirmation_worker(worker)
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
 
@@ -555,7 +557,15 @@ async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
                     async with asyncio.timeout(3):
                         while not call.actions.last_end:
                             await asyncio.sleep(0.01)
-                    assert call.confirmation.last_decision.claim.selected_ref == call.first
+                    if mode == "execute":
+                        feedback = await asyncio.wait_for(stopped.get(), 3)
+                        assert feedback.kind == "feedback" and feedback.started
+                        assert feedback.text == "已取消第1项调查。"
+                        assert not call.registry.is_active(call.first)
+                        assert call.registry.is_active(call.second)
+                        assert call.confirmation.last_decision.receipt["status"] == "cancelled"
+                    else:
+                        assert call.confirmation.last_decision.claim.selected_ref == call.first
                 assert not call.actions.pending
             await worker.queue_frame(EndFrame())
         except BaseException:
@@ -572,8 +582,8 @@ async def test_native_pipeline_proposal_to_playout_and_reply(app, mode):
     ):
         try:
             await asyncio.wait_for(asyncio.gather(runner.run(), drive()), 8)
-            assert model.await_count == (2 if mode == "answer" else 1)
-            assert len(queued) == (2 if mode == "timeout" else 1)
+            assert model.await_count == (2 if mode in ("answer", "execute") else 1)
+            assert len(queued) == (2 if mode in ("timeout", "execute") else 1)
             expected = [] if mode in ("empty", "receive_failure") else [q.text for q in queued]
             assert [
                 m["content"] for m in call.ctx.get_messages() if m["role"] == "assistant"
