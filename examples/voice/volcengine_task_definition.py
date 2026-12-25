@@ -20,6 +20,13 @@ else:
     from volcengine_target_context import TargetContext
 
 
+# Both the worker's speakable draft and a later foreground retelling use this guidance.
+SPOKEN_REPORT_STYLE = (
+    "用简短自然的中文口语，第一句点明对象，直接说最有用的发现，没查到就直说缺口。"
+    "省去开场白、内部任务编号和执行状态，不预告接下来要讲什么。"
+)
+
+
 class EvidencePolicy:
     """Default to waiting for the complete answer and logging no tool arguments."""
 

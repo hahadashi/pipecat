@@ -19,12 +19,12 @@ from loguru import logger
 if __package__:
     from .volcengine_brave import TOOL
     from .volcengine_search_provider import SearchError, SearchResponse, SearchResult, mcp_response
-    from .volcengine_task_definition import EvidencePolicy, TaskDefinition
+    from .volcengine_task_definition import SPOKEN_REPORT_STYLE, EvidencePolicy, TaskDefinition
     from .volcengine_web_evidence import PreparedSearch, WebEvidenceIndex, prepare_search
 else:
     from volcengine_brave import TOOL
     from volcengine_search_provider import SearchError, SearchResponse, SearchResult, mcp_response
-    from volcengine_task_definition import EvidencePolicy, TaskDefinition
+    from volcengine_task_definition import SPOKEN_REPORT_STYLE, EvidencePolicy, TaskDefinition
     from volcengine_web_evidence import PreparedSearch, WebEvidenceIndex, prepare_search
 
 
@@ -108,7 +108,14 @@ class BraveEvidencePolicy(EvidencePolicy):
             text,
         ):
             return "这次只取得了搜索摘要，暂时无法核实网页全文。"
-        return text if "摘要" in text else "根据搜索摘要，" + text
+        if "摘要" in text:
+            return text
+        # Keep the finding first even when the model omitted the evidence scope.
+        text = text.rstrip()
+        if not text:
+            return text
+        ending = "" if text.endswith(("。", "！", "？", ".", "!", "?")) else "。"
+        return f"{text}{ending}这些信息仅来自搜索摘要。"
 
     def report_metadata(self, result: str) -> dict[str, Any]:
         return {"web_url_count": len(self.urls), "evidence_scope": "search_snippets"}
@@ -148,7 +155,8 @@ _PARALLEL = (
 )
 _REPORT = (
     "失败或超时不能作为证据，保留已有可靠信息，全部失败则说明未能核实。"
-    "最终只输出一次以 >> 开头的中文口语汇报，说明依据搜索摘要，提及主要来源名称，"
+    f"最终只输出一次，以 >> 开头。{SPOKEN_REPORT_STYLE}"
+    "结合发现自然说明依据搜索摘要，提及主要来源名称，避免用来源声明起头。"
     "不要念网址、输出 Markdown 或工具指令。默认只讲核心对比，用两句短句，总共不超过九十个汉字。"
     "用户要求更详细或指定篇幅时遵守其要求。每个对象只讲一个关键差异，避免堆砌型号、参数和免责声明。"
 )

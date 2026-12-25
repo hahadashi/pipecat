@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pipecat Voice Studio · 全双工语音智能体 · 4.3.3.3</title>
+  <title>Pipecat Voice Studio · 全双工语音智能体 · 4.4</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -106,7 +106,7 @@
     @page {
       size: A4 landscape;
       margin: 12mm;
-      @bottom-left { content: "Pipecat Voice Studio   /   4.3.3.3"; font: 9pt sans-serif; color: #526782; }
+      @bottom-left { content: "Pipecat Voice Studio   /   4.4"; font: 9pt sans-serif; color: #526782; }
       @bottom-right { content: counter(page) " / " counter(pages); font: 9pt sans-serif; color: #526782; }
     }
     @media print {
@@ -354,7 +354,7 @@
         <path d="M2 12v4 M8 7v14 M14 3v22 M20 9v10 M26 12v4"
               fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
       </svg>
-      Pipecat Voice Studio <span>全双工语音智能体</span><small>4.3.3.3</small>
+      Pipecat Voice Studio <span>全双工语音智能体</span><small>4.4</small>
     </h1>
     <nav aria-label="页内导航">
       <a href="#architecture">总体架构</a>
@@ -824,9 +824,9 @@
       <tbody>
         <tr id="studio">
           <th scope="row"><strong>浏览器工作台</strong><small>用户界面</small></th>
-          <td>采集语音并播放回复，显示转写、工具回执和逐轮延迟。并行模式还显示各项调查的实时状态。</td>
+          <td>采集语音并播放回复，显示转写、工具回执和逐轮延迟。后台任务面板展示本次通话的调查状态与历史。</td>
           <td>麦克风授权、浏览器音频设备和<a href="#transport">通话连接</a>。</td>
-          <td>发送麦克风音轨。页面顶部更新排队、执行、待汇报、暂停和播报状态，工具行保留当时的回执。</td>
+          <td>发送麦克风音轨。按编号展示排队、执行、待汇报、暂停、播报和耗时。任务面板只读，工具行保留当时的回执。</td>
         </tr>
         <tr id="transport">
           <th scope="row"><strong>WebRTC · RTVI</strong><small>传输与事件协议</small></th>

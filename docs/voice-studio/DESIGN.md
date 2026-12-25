@@ -24,6 +24,7 @@ flowchart TD
     LLM -.->|前台处理状态| Coordinator
     Coordinator -->|可选补派| Manager
     Manager <-->|登记 · 校验 · 归档| Registry("通话内任务注册表")
+    Manager -.->|RTVI 状态快照| Board("浏览器 · 只读后台任务面板")
     Manager -.->|实验模式 · 汇总新建回执| TTS
     Manager -->|立即启动| Harness("InvestigationHarness")
     Manager -->|可选 · 已受理待执行| FIFO("按受理顺序等待")
@@ -52,7 +53,7 @@ flowchart TD
     linkStyle default stroke:#8195AE,stroke-width:1.6px
 ```
 
-本机运行 SmallWebRTC、Python 管道、Silero VAD 和本地时钟工具。识别、文本推理和语音合成调用云 API。Pipecat 的 `PipelineWorker` 和 `WorkerRunner` 管理会话生命周期。前台用户与助手聚合器维护同一份 `LLMContext`，每次委派的后台 Agent 则有独立的上下文。浏览器用 RTVI 数据通道接收转写、发言状态、工具事件与时序指标。
+本机运行 SmallWebRTC、Python 管道、Silero VAD 和本地时钟工具。识别、文本推理和语音合成调用云 API。Pipecat 的 `PipelineWorker` 和 `WorkerRunner` 管理会话生命周期。前台用户与助手聚合器维护同一份 `LLMContext`，每次委派的后台 Agent 则有独立的上下文。浏览器用 RTVI 数据通道接收转写、发言状态、工具事件、[任务快照](#后台任务可视化)与时序指标。
 
 图中箭头同时表示音频、文本和控制事件。实际帧管道按输入、ASR、用户聚合器、前台 LLM、TTS、输出和助手聚合器的顺序连接。助手聚合器更新上下文后，只有需要新回复时才触发下一次推理。调查交付检查也在这个聚合器内执行。
 
@@ -86,6 +87,7 @@ flowchart TD
     A --> R
     R -->|按需再次推理| P("前台生成回复")
     D -->|操作、请求与任务引用| M("调查管理器校验")
+    M -.->|状态变化| Monitor("工作台 · 本通任务与历史")
     R -.->|GitHub 插话且漏派| C("协调器复核原请求")
     C -->|resume 或 revise 且符合条件| M
     M -->|立即启动| H("Harness")
@@ -393,6 +395,14 @@ Harness 在每次工具请求时记录查询目标、已拿到的 diff、剩余�
 确认语播放期间，后台可以提前准备汇报文本。网页调查等待完整稿。GitHub 模型以 `>>` 开始最终回复且没有未完成的工具调用时，Harness 尝试提取首句。句子需以中文句末标点 `。`、`！` 或 `？` 结束，且包含能唯一匹配已收到补丁的 7 至 40 位提交 SHA。开启流式汇报后，满足条件的首句可以在 `BackendIdle` 之前进入交付检查。关闭此开关仍记录首句就绪时间，便于做对照。TTS 接收前再次校验任务版本、话轮和前台状态。后续完整句子继续写入同一个火山 TTS 会话，后台结束时提交最后剩余的文字并结束文本输入。
 
 首句提前交付的条件未满足时，等待完整结论并使用原有的交付路径。若用户已开启新话轮，尚未进入 TTS 的首句候选让位给完整结论，按前台上下文路径交付。直接汇报在收到至少 500 ms 的 PCM 后开始输出，合成正常结束时会立即放行不足 500 ms 的短音频。汇报显示在一个助手气泡中，已开始播报的音频沿用首帧后的打断规则。
+
+### 调查汇报的口语表达
+
+**4.4.2。** 直接播报的后台稿和跨轮重述使用同一份 [`SPOKEN_REPORT_STYLE`](../../examples/voice/volcengine_task_definition.py)。首句点明对象和核心发现，缺少证据时说明缺口。内部任务编号、执行状态和引导语无需念给用户。受理回执、进度查询、失败提示仍各自表达真实状态。
+
+- [GitHub](../../examples/voice/volcengine_github_research.py) 保留首句 SHA 和补丁校验。[网页调查](../../examples/voice/volcengine_web_research.py) 要求在内容中说明摘要来源，缺少范围说明时在完整稿末尾补充。
+- [前台重述](../../examples/voice/volcengine_investigations.py) 只提供本项结论和转述要求，去掉原先放在指令首句的完成通知。保留来源、证据范围和未核实项，不根据任务编号推断播报顺序。沿用原有推理次数和首帧前撤回机制。
+- 以上为模型表达要求，程序不裁剪模型生成的自然语言开头。多项结果之间的主动衔接留待后续验证。见[回归记录](PROGRESS.md#长对话与调查汇报回归)。
 
 ### 首帧前后的处理
 
@@ -753,7 +763,17 @@ flowchart LR
 | 四项均已退出，尚未开播 | 无 | T5 | T1 至 T4 | 无 |
 | T1 首帧送出 | T5 | 无 | T2 至 T4 | T1 |
 
-[前台任务表](../../examples/voice/volcengine_investigations.py)分别提供执行空位、可立即启动的数量、排位、已完成待汇报数和含执行预留的总数。容量不足且汇报名额限制了启动时，回执附带 `reason=report_backlog`。工作台通过 `voice-investigation-state` 更新当前状态，只发送编号和计数等状态信息。慢客户端合并中间快照，逐项回执仍单独发送。见[配置与体验](README.md#任务等待队列)及[联合回归](PROGRESS.md#执行与交付联合回归)和[五组真人实测](PROGRESS.md#执行与交付真人验收)。
+[前台任务表](../../examples/voice/volcengine_investigations.py)分别提供执行空位、可立即启动的数量、排位、已完成待汇报数和含执行预留的总数。容量不足且汇报名额限制了启动时，回执附带 `reason=report_backlog`。[后台任务面板](#后台任务可视化)独立显示两种容量和排队原因。见[配置与体验](README.md#任务等待队列)及[联合回归](PROGRESS.md#执行与交付联合回归)和[五组真人实测](PROGRESS.md#执行与交付真人验收)。
+
+#### 后台任务可视化
+
+**4.4 · 只读。** 在 RTVI 的 `on_client_ready` 事件中推送初始容量，未启用调查时发送 `enabled=false`。同一个管理器在受理、工具开始或结束、退出、补位、暂停、重播、首帧和结束时合并推送最新 `voice-investigation-state`。发送在独立协程中进行，逐项回执仍单独发送。前端不轮询，不改变模型输入或任务权限。
+
+- 保留 `running`、`waiting`、`pending`、`playing`、`paused` 及清理、积压标志。新增 `limits`、`reserved`、受理版本 `version`、按编号排列的 `tasks` 和逆序的 `history`。执行和播报可重叠，任务行只出现一次。单任务模式只将已结束记录投影到历史，注册表仍按原规则保留引用。
+- 时长以毫秒传输，包含总耗时、排队和执行时长。浏览器用本地单调时钟更新活动总耗时，每次快照重新对齐。清理时长、交付等待与播报可能重叠，不能用分项相加推断总耗时。
+- 快照不含请求、工具参数、调用 ID、证据或结论。浏览器只将已有 `delegate` 工具参数与同一调用的成功回执配对，按通话内编号保留最多 64 个字符的主题，用纯文本显示。没有对应工具调用的自动补派等情况回退到业务类型。主题随历史淘汰或挂断清除，不作为执行依据。旧版仅含分组编号的消息仍可展示数量和编号。
+- **4.4.1。** 桌面宽度下，左侧通话控制和任务面板决定网格高度。右侧消息区使用确定的零伸缩基准，在框内滚动，标题和清空按钮保持可见。窄屏沿用单列和 320 像素消息区。每次更新前检查阅读位置，距底部不超过 2 像素时自动跟随，向上翻阅时保留阅读位置。
+- 参见[面板说明](README.md#后台任务面板)、[状态回归](../../tests/test_volcengine_investigation_backlog.py)和[浏览器回归](../../tests/voice-studio-panel.cjs)。
 
 #### 后续演进 · 按展示列表解析序号（未实施）
 
@@ -1301,7 +1321,7 @@ flowchart TD
 | [volcengine_confirmation_policy.py](../../examples/voice/volcengine_confirmation_policy.py) | 前台实验与评测共用的提议、目标和答复复核逻辑。 |
 | [volcengine_authorization.py](../../scripts/volcengine_authorization.py) | 仅供评测。构造分阶段工具输入，使用独立状态机对比原话复核、结构校验和有限确认。 |
 | [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则用于[对照脚本](../../scripts/volcengine-task-benchmark.py)和单次确认前台。 |
-| [volcengine_investigation_scheduler.py](../../examples/voice/volcengine_investigation_scheduler.py) | 计算可用名额、按受理顺序选择等待任务、跟踪撤销后仍在清理的 Worker。 |
+| [volcengine_investigation_scheduler.py](../../examples/voice/volcengine_investigation_scheduler.py) | 计算可用名额、按受理顺序选择等待任务、跟踪撤销后仍在清理的 Worker，生成只读工作台快照。 |
 | [volcengine_multi_start.py](../../examples/voice/volcengine_multi_start.py) | 收齐同轮调用并按各项受理回执汇总一次语音反馈。 |
 | [volcengine_investigation_registry.py](../../examples/voice/volcengine_investigation_registry.py) | 通话内任务引用、执行与交付记录、有效性校验和历史快照。 |
 | [volcengine_investigations.py](../../examples/voice/volcengine_investigations.py) | 调查委派、确认后执行、版本与话轮校验、操作回执、前台结果交付与共享播报通道。 |
@@ -1317,7 +1337,7 @@ flowchart TD
 | [volcengine_web_analysis.py](../../examples/voice/volcengine_web_analysis.py) | 来源分类、日期和相对时间解析、日历日差异、模型字段筛选与任务级统计。 |
 | [volcengine_github_research.py](../../examples/voice/volcengine_github_research.py) | GitHub 调查提示词、工具名单、补丁识别与 SHA 引用判断。 |
 | [volcengine_investigation_harness.py](../../examples/voice/volcengine_investigation_harness.py) | 调查执行、后台 Worker 生命周期、任务内工具缓存和回传事件。 |
-| [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标和工具参数。 |
+| [volcengine-studio.html](../../examples/voice/volcengine-studio.html) | WebRTC 通话、中文转写、逐轮指标、工具参数和后台任务面板。 |
 | [volcengine-time-mcp.py](../../examples/voice/volcengine-time-mcp.py) | 本地只读时间查询。 |
 | [volcengine_brave.py](../../examples/voice/volcengine_brave.py) | 搜索入口解析、[检索语言与界面语言校验](HARNESS.md#brave-数据源边界)、代理和证书隔离、超时配置。 |
 | [stt.py](../../src/pipecat/services/volcengine/stt.py) | ASR WebSocket 会话、音频上传、转写与话轮事件转换。 |

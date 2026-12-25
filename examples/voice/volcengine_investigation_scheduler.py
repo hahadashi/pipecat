@@ -8,10 +8,56 @@
 
 import asyncio
 from dataclasses import dataclass
-from typing import TYPE_CHECKING
+from datetime import UTC, datetime
 
-if TYPE_CHECKING:
-    from .volcengine_investigation_registry import Investigation, InvestigationRegistry
+if __package__:
+    from .volcengine_investigation_registry import (
+        HISTORY_LIMIT,
+        Investigation,
+        InvestigationRegistry,
+        InvestigationSnapshot,
+    )
+else:
+    from volcengine_investigation_registry import (
+        HISTORY_LIMIT,
+        Investigation,
+        InvestigationRegistry,
+        InvestigationSnapshot,
+    )
+
+
+def _studio_row(entry: Investigation | InvestigationSnapshot, now: datetime) -> dict:
+    """Only expose display metadata. Never send the request, report or tool arguments."""
+    archived = isinstance(entry, InvestigationSnapshot)
+    end = entry.completed_at or (entry.retired_at if archived else now)
+    started = entry.started_at
+    row = {
+        "label": entry.ref.label,
+        "task_type": entry.task_type,
+        "elapsed_ms": max(0, round((end - entry.created_at).total_seconds() * 1000)),
+        "queue_ms": max(0, round(((started or end) - entry.created_at).total_seconds() * 1000)),
+        "execution_ms": (
+            max(0, round(((entry.worker_exited_at or end) - started).total_seconds() * 1000))
+            if started
+            else None
+        ),
+    }
+    if not archived and not entry.can_retire:
+        if entry.executing and entry.active_tools:
+            row["tools"] = list(entry.active_tools.values())
+        return row
+
+    playback = entry.playback_state if archived else entry.delivery.playback_state
+    reason = entry.reason if archived else "completed"
+    if playback in ("ended", "interrupted"):
+        row["outcome"] = playback
+    elif reason in ("cancel", "replace"):
+        row["outcome"] = reason
+    elif entry.report_state == "failed" or reason == "failed" or not archived:
+        row["outcome"] = "failed"
+    else:
+        row["outcome"] = "closed"
+    return row
 
 
 @dataclass(frozen=True, slots=True)
@@ -117,11 +163,28 @@ class InvestigationScheduler:
         return self.waiting[: self.workload().startable]
 
     def studio_status(self) -> dict:
-        """Publish labels only. Execution and playback may overlap for one investigation."""
+        """Snapshot both resources without counting one investigation as two tasks."""
         entries = self.registry.active_tasks()
         load = self.workload()
+        now = datetime.now(UTC)
+        tasks = []
+        history = [_studio_row(e, now) for e in self.registry.history]
+        for entry in entries:
+            # Single mode retains the last finished record until the next admission.
+            row = _studio_row(entry, now)
+            (history if "outcome" in row else tasks).append(row)
         return {
             "type": "voice-investigation-state",
+            "version": self.registry.version,
+            "limits": {
+                "running": self.concurrent,
+                "waiting": self.max_queued,
+                "reserved": self.max_pending_reports,
+                "playing": 1,
+            },
+            "reserved": load.reserved,
+            "tasks": tasks,
+            "history": history[-HISTORY_LIMIT:][::-1],
             "running": [e.ref.label for e in entries if e.executing],
             "waiting": [e.ref.label for e in entries if e.waiting],
             "pending": [

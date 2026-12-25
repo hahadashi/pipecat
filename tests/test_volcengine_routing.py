@@ -201,6 +201,35 @@ async def test_change_limit_is_separate_from_capacity_and_confirmation(
 
 
 @pytest.mark.asyncio
+@pytest.mark.parametrize("enabled", [False, True])
+async def test_studio_sends_capacity_at_client_ready(offline_bot, monkeypatch, enabled):
+    setup, _, call = offline_bot
+    monkeypatch.setenv("VOLCENGINE_INVESTIGATION_MAX_CONCURRENT", "1")
+    worker_type = setup["PipelineWorker"]
+    publish = AsyncMock()
+
+    async def on_started(worker, _frame):
+        await worker.rtvi.set_client_ready()
+
+    def make_worker(*args, **kwargs):
+        worker = worker_type(*args, **kwargs)
+        worker.rtvi.send_server_message = publish
+        worker.add_event_handler("on_pipeline_started", on_started)
+        return worker
+
+    monkeypatch.setitem(setup, "PipelineWorker", make_worker)
+    await call(AsyncMock(), enabled=enabled)
+    publish.assert_awaited_once()
+    payload = publish.await_args.args[0]
+    assert payload["type"] == "voice-investigation-state"
+    if enabled:
+        assert payload["limits"] == dict(running=1, waiting=0, reserved=None, playing=1)
+        assert not payload["tasks"] and not payload["history"]
+    else:
+        assert payload["enabled"] is False
+
+
+@pytest.mark.asyncio
 @pytest.mark.parametrize("waiting", [0, 3])
 async def test_dual_call_enables_parallel_starts_independently(offline_bot, monkeypatch, waiting):
     setup, _, call = offline_bot

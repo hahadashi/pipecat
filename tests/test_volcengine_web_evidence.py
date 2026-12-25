@@ -140,6 +140,20 @@ async def test_identical_concurrent_results_from_distinct_queries_count_separate
     assert policy.summary_event(2)[1]["raw_result_count"] == 2
 
 
+@pytest.mark.parametrize("ending", ["", "。", "！", "？"])
+def test_missing_snippet_scope_preserves_the_finding_first(ending):
+    policy = BraveEvidencePolicy()
+    answer = "科技展周六开幕" + ending
+    assert answer not in policy.review_text(answer, final=True)
+    result = response(("https://a.example/expo", "科技展周六开幕"))
+    policy.observe_tool_result(TOOL, {}, result)
+    assert policy.review_text(answer, final=False) == answer
+    reviewed = policy.review_text(answer, final=True)
+    assert reviewed == "科技展周六开幕" + (ending or "。") + "这些信息仅来自搜索摘要。"
+    assert policy.review_text(reviewed, final=True) == reviewed
+    assert not policy.review_text("  ", final=True)
+
+
 @pytest.mark.asyncio
 @pytest.mark.parametrize("end", ["answer", "cancel", "failure"])
 async def test_one_anonymous_summary_per_worker_even_on_cancellation(end):

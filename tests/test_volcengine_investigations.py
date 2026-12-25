@@ -42,7 +42,12 @@ from examples.voice.volcengine_investigations import (
     InvestigationTTS,
     InvestigationUserAggregator,
 )
-from examples.voice.volcengine_task_definition import EvidencePolicy, TaskDefinition
+from examples.voice.volcengine_task_definition import (
+    SPOKEN_REPORT_STYLE,
+    EvidencePolicy,
+    TaskDefinition,
+)
+from examples.voice.volcengine_web_research import web_research_definition
 from pipecat.frames.frames import (
     BotStartedSpeakingFrame,
     BotStoppedSpeakingFrame,
@@ -1146,6 +1151,20 @@ class TestInvestigationHarnessLifecycle(IsolatedAsyncioTestCase):
 
 
 class TestTaskDefinition(IsolatedAsyncioTestCase):
+    def test_spoken_guidance_keeps_each_tasks_evidence_and_output_protocol(self):
+        for mode in ("baseline", "guided", "dated", "parallel"):
+            with self.subTest(mode=mode):
+                definition = web_research_definition(mode)
+                prompt = definition.prompt_for_run()
+                self.assertIn("依据搜索摘要", prompt)
+                self.assertIn(">>", prompt)
+                self.assertEqual(prompt.count(SPOKEN_REPORT_STYLE), 1)
+                self.assertNotIn(SPOKEN_REPORT_STYLE, definition.routing_instruction)
+        github = GITHUB_RESEARCH.prompt_for_run()
+        self.assertIn("已核实的提交 SHA", github)
+        self.assertIn(">>", github)
+        self.assertEqual(github.count(SPOKEN_REPORT_STYLE), 1)
+
     def test_only_actual_patches_can_enable_github_streaming(self):
         policy = GITHUB_RESEARCH.create_evidence_policy()
         args = {"sha": "29b8c7e", "path": "a.py", "extra": "private"}

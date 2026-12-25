@@ -594,9 +594,15 @@ async def run_bot(
 
     runner = WorkerRunner(handle_sigint=runner_args.handle_sigint)
 
+    @worker.rtvi.event_handler("on_client_ready")
+    async def on_studio_ready(rtvi):
+        if investigation is not None:
+            investigation.enable_studio_status()
+        else:
+            await rtvi.send_server_message({"type": "voice-investigation-state", "enabled": False})
+
     if investigation is not None:
-        if investigation.parallel_starts:
-            investigation.publish_receipt = worker.rtvi.send_server_message
+        investigation.publish_receipt = worker.rtvi.send_server_message
         if investigation.confirmation:
             investigation.attach_confirmation_worker(
                 worker, publish=worker.rtvi.send_server_message

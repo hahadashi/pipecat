@@ -113,6 +113,9 @@ class Investigation:
     delivery: DeliveryState = field(default_factory=DeliveryState)
     waiting: QueuedStart | None = field(default=None, repr=False)
     started_at: datetime | None = None
+    worker_exited_at: datetime | None = None
+    completed_at: datetime | None = None
+    active_tools: dict[str, str] = field(default_factory=dict, repr=False)
 
     @property
     def task_id(self) -> str:
@@ -173,6 +176,8 @@ class InvestigationSnapshot:
     targets: TargetKeys
     created_at: datetime
     started_at: datetime | None
+    worker_exited_at: datetime | None
+    completed_at: datetime | None
     retired_at: datetime
     reason: str
     execution_done: bool
@@ -330,6 +335,8 @@ class InvestigationRegistry:
                 targets=entry.targets,
                 created_at=entry.created_at,
                 started_at=entry.started_at,
+                worker_exited_at=entry.worker_exited_at,
+                completed_at=entry.completed_at,
                 retired_at=datetime.now(UTC),
                 reason=reason,
                 execution_done=entry.execution_done,
