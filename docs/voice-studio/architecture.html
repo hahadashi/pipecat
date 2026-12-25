@@ -3,7 +3,7 @@
 <head>
   <meta charset="utf-8">
   <meta name="viewport" content="width=device-width, initial-scale=1">
-  <title>Pipecat Voice Studio · 全双工语音智能体</title>
+  <title>Pipecat Voice Studio · 全双工语音智能体 · 4.3.3.3</title>
   <style>
     * { box-sizing: border-box; }
     body {
@@ -21,6 +21,7 @@
     h1 { flex-wrap: wrap; font-size: 22px; line-height: 1.4; letter-spacing: -.4px; }
     h1 span { color: #546783; font-size: 17px; font-weight: 500; letter-spacing: .05em; }
     h1 svg { color: #2563eb; }
+    h1 small { font-size: 14px; color: #546783; font-weight: 500; letter-spacing: .04em; }
     nav { gap: 20px; }
     nav a { color: #405572; font-size: 14px; text-underline-offset: 5px; text-decoration: none; }
     nav a:hover, nav a:focus-visible { color: #1d4ed8; text-decoration: underline; }
@@ -68,6 +69,25 @@
     .route { fill: var(--fill); stroke: var(--line); stroke-width: 1.4; }
     .wire { fill: none; stroke: #7b8da5; stroke-width: 1.85; stroke-linecap: round; stroke-linejoin: round; }
     .diagram .label { font-size: 15px; font-weight: 500; fill: #465b77; }
+    .diagram .sub { font-size: 14px; }
+    .caption { max-width: 82em; }
+    .caption a { color: #2356a4; text-underline-offset: 3px; }
+    .caption strong { color: #273d5e; }
+    .caption + .caption { margin-top: 5px; }
+    .print-index { display: none; }
+    .readout {
+      display: grid;
+      grid-template-columns: repeat(3, 1fr);
+      gap: 16px 28px;
+      margin: 18px 0 0;
+      padding: 16px 0 0;
+      border-top: 1px solid #dfe6ef;
+    }
+    .readout dt { font-size: 15px; color: #182844; font-weight: 650; margin-bottom: 5px; }
+    .readout dd { font-size: 14px; line-height: 1.7; color: #425975; }
+    @media screen and (max-width: 800px) {
+      .readout { grid-template-columns: 1fr; }
+    }
 
     @media screen and (max-width: 1120px) {
       .hint { display: block; margin-top: 8px; font-size: 13px; }
@@ -86,18 +106,28 @@
     @page {
       size: A4 landscape;
       margin: 12mm;
-      @bottom-left { content: "Pipecat Voice Studio"; font: 9pt sans-serif; color: #526782; }
+      @bottom-left { content: "Pipecat Voice Studio   /   4.3.3.3"; font: 9pt sans-serif; color: #526782; }
       @bottom-right { content: counter(page) " / " counter(pages); font: 9pt sans-serif; color: #526782; }
     }
     @media print {
       body { background: white; -webkit-print-color-adjust: exact; print-color-adjust: exact; }
       main { width: 100%; padding: 0; }
       nav, .hint { display: none; }
+      .print-index {
+        display: flex;
+        gap: 28px;
+        margin-top: 30px;
+        padding-top: 16px;
+        border-top: 1px solid #dfe6ef;
+      }
+      .print-index a, .layer-guide header nav a { font-size: 13px; color: #2356a4; }
+      .layer-guide header nav { display: flex; }
       header { margin: 0 0 8mm; }
       section { border: 0; padding: 0; break-inside: avoid; }
       section + section { break-before: page; margin: 0; }
       .canvas { overflow: visible; }
       .diagram { min-width: 0; }
+      .caption a { color: inherit; text-decoration: none; }
     }
 
     /* Diagram links also work with scripting disabled. */
@@ -110,6 +140,10 @@
     }
     #architecture svg a:is(:hover, :focus-visible) text { font-weight: 650; }
     .guide, .layer-guide, dialog { font-size: 15px; line-height: 1.65; color: #314561; }
+    code { font-size: .94em; overflow-wrap: anywhere; }
+    .guide .takeaway, .layer-guide .takeaway, #dispatch .intro, #dispatch > p:last-child {
+      text-wrap: balance;
+    }
     .guide h2, .layer-guide h2, dialog h2 { color: #182844; }
     .guide p, .layer-guide p, dialog p { font-size: inherit; color: inherit; }
     .guide a, .layer-guide a, dialog a {
@@ -147,6 +181,39 @@
       background: var(--bg, #f2f6fb);
       border-radius: 10px;
       color: var(--ink, #314561);
+    }
+    .trace { margin: 12px 0 18px; overflow-x: auto; }
+    .trace table {
+      width: 100%;
+      min-width: 820px;
+      border-collapse: collapse;
+      font-size: 14px;
+      font-variant-numeric: tabular-nums;
+      text-align: center;
+    }
+    .trace th, .trace td { padding: 12px 6px; border-bottom: 1px solid #e4eaf2; }
+    .trace th { background: #f3f6fb; color: #314561; font-weight: 600; }
+    .trace th:first-child { text-align: left; padding-left: 12px; }
+    .trace tbody th { background: white; }
+    .trace time { display: inline-block; margin-right: 14px; color: #526782; font-weight: 400; }
+    .trace td { white-space: nowrap; }
+    .trace td span {
+      display: inline-block;
+      min-width: 66px;
+      padding: 3px 9px;
+      border-radius: 7px;
+      background: var(--fill, #edf1f6);
+      color: var(--ink, #485c76);
+      font-weight: 550;
+    }
+    .trace tbody tr:last-child :is(th, td) { border-bottom-color: #b8cde6; }
+    #dispatch .takeaway { margin-top: 16px; }
+    #dispatch h3 { margin-top: 18px; }
+    #dispatch .rule + .rule { margin-top: 7px; }
+    @media screen and (max-width: 900px) {
+      .trace th:first-child { position: sticky; left: 0; box-shadow: 1px 0 #dfe6ef; }
+      .trace time { display: block; }
+      .trace table { min-width: 735px; }
     }
     .layer-guide h2 { flex-wrap: wrap; gap: 6px 12px; }
     .layer-guide h2 span { color: var(--ink); font-size: 16px; font-weight: 650; }
@@ -220,7 +287,14 @@
       .layer-guide td:nth-child(4)::before { content: "输出与去向"; }
     }
     @media screen and (max-width: 620px) {
-      main > header nav { margin: 0; flex-wrap: wrap; gap: 8px 18px; }
+      h1 { width: 100%; }
+      h1 small { margin-left: auto; font-size: 12px; }
+      h1 span { order: 1; }
+      main > header nav { width: 100%; margin: 0; justify-content: space-between; gap: 4px; }
+      main > header nav a { font-size: 13px; }
+      main > header nav a:last-child { display: none; }
+      .guide h2 { display: grid; gap: 4px; }
+      .guide h2 span { border: 0; }
       .guide nav { margin-left: 0; }
       .guide nav a { padding: 6px 10px; }
       .layer-guide h2 { display: grid; }
@@ -230,19 +304,45 @@
       dialog header { padding: 10px 16px; }
       dialog h2, dialog p, dialog dl { margin-inline: 16px; }
       dialog footer { padding-inline: 16px; }
+      #dispatch .hint { display: none; }
+      .trace table, .trace tbody { display: block; min-width: 0; }
+      .trace thead { position: absolute; clip-path: inset(50%); width: 1px; overflow: hidden; }
+      .trace tr {
+        display: grid;
+        grid-template-columns: repeat(10, minmax(0, 1fr));
+        padding-bottom: 10px;
+      }
+      .trace tbody th:first-child {
+        position: static;
+        grid-column: 1 / -1;
+        background: #f3f6fb;
+        padding: 8px;
+        border: 0;
+        box-shadow: none;
+      }
+      .trace time { display: inline; }
+      .trace td { grid-column: span 2; padding: 6px 0; border: 0; font-size: 13px; }
+      .trace td::before { content: attr(data-label); display: block; margin-bottom: 3px; color: #526782; }
+      .trace td span { min-width: 0; width: calc(100% - 5px); padding: 3px 0; }
+      .trace td:nth-last-child(-n+2) { grid-column: span 5; padding-block: 2px; }
+      .trace td:nth-last-child(-n+2)::before { display: inline; margin-right: 8px; }
     }
     @media print {
       .diagram-heading p, dialog, dialog::backdrop { display: none; }
       body:has(dialog[open]) { overflow: visible; }
       .layer-guide, .layer-guide tbody th { font-size: 14px; line-height: 1.5; }
-      .layer-guide.back, .layer-guide.back tbody th { font-size: 13px; }
+      .layer-guide:is(.task, .back), .layer-guide:is(.task, .back) tbody th { font-size: 13px; }
+      .layer-guide th:first-child { width: 17%; }
+      .layer-guide th:nth-child(2) { width: 30%; }
       .layer-guide small { font-size: 12px; }
-      .layer-guide th, .layer-guide td { padding: 10px; }
-      .layer-guide.back :is(th, td) { padding: 8px; }
+      .layer-guide th, .layer-guide td { padding: 9px 10px; }
+      .layer-guide:is(.task, .back) :is(th, td) { padding: 7px 8px; }
       .layer-guide tr { break-inside: avoid; }
       .layer-guide tr:target { box-shadow: none; background: transparent; }
       .guide a, .layer-guide a { color: inherit; text-decoration: none; }
       .guide h3 { margin-top: 20px; }
+      #dispatch { font-size: 14px; }
+      .trace :is(th, td) { padding-block: 9px; }
     }
   </style>
 </head>
@@ -254,12 +354,14 @@
         <path d="M2 12v4 M8 7v14 M14 3v22 M20 9v10 M26 12v4"
               fill="none" stroke="currentColor" stroke-width="3" stroke-linecap="round"/>
       </svg>
-      Pipecat Voice Studio <span>全双工语音智能体</span>
+      Pipecat Voice Studio <span>全双工语音智能体</span><small>4.3.3.3</small>
     </h1>
     <nav aria-label="页内导航">
       <a href="#architecture">总体架构</a>
       <a href="#scenarios">执行路径</a>
-      <a href="#guide">模块讲解</a>
+      <a href="#guide">讲解提纲</a>
+      <a href="#dispatch">五项调查实测</a>
+      <a href="#layer-voice">模块对照</a>
     </nav>
   </header>
 
@@ -272,10 +374,11 @@
     <div class="canvas" tabindex="0" role="region" aria-label="总体技术架构图">
       <svg class="diagram" viewBox="-2 0 1324 512" role="group" aria-labelledby="overview-title overview-desc">
         <title id="overview-title">全双工语音智能体的五层架构</title>
-        <desc id="overview-desc">从左到右依次是语音交互、前台决策、任务管理、后台执行和业务能力。普通工具可以直接调用业务能力。后台调查由 Harness 管理，后台 Agent 在独立的上下文中规划检索和总结证据。</desc>
+        <desc id="overview-desc">从左到右依次是语音交互、前台决策、任务管理、后台执行和业务能力。普通工具直接调用数据源。任务管理层负责委派受理、排队、调度和交付。每项调查由 Harness 管理，后台 Agent 在独立上下文中规划检索并总结证据。</desc>
         <defs>
           <rect id="column" width="216" height="452" y="2" rx="18"/>
           <rect id="module" x="16" width="184" height="46" rx="10"/>
+          <rect id="task-module" x="16" width="184" height="38" rx="9"/>
           <rect id="inner-module" x="20" width="176" height="39" rx="9"/>
           <marker id="overview-arrow" viewBox="0 0 10 10" refX="9" refY="5" markerWidth="5.4" markerHeight="5.4" orient="auto-start-reverse">
             <path d="M0 0 10 5 0 10Z" fill="#7b8da5"/>
@@ -324,7 +427,7 @@
           </a>
           <a href="#routing">
             <use href="#module" y="191" class="box"/>
-            <text x="108" y="220">Prompt 与路由</text>
+            <text x="108" y="220">意图拆分与路由</text>
           </a>
           <a href="#tracker">
             <use href="#module" y="256" class="box"/>
@@ -348,24 +451,32 @@
             <text x="108" y="90" class="key">任务管理器</text>
           </a>
           <a href="#calls">
-            <use href="#module" y="126" class="box"/>
-            <text x="108" y="155">同步与异步工具</text>
+            <use href="#task-module" y="116" class="box"/>
+            <text x="108" y="141">同步与异步工具</text>
           </a>
           <a href="#validation">
-            <use href="#module" y="191" class="box"/>
-            <text x="108" y="220">委派请求校验</text>
+            <use href="#task-module" y="163" class="box"/>
+            <text x="108" y="188">委派校验与回执</text>
           </a>
           <a href="#lifecycle">
-            <use href="#module" y="256" class="box"/>
-            <text x="108" y="285">任务生命周期</text>
+            <use href="#task-module" y="210" class="box"/>
+            <text x="108" y="235">任务注册与归档</text>
+          </a>
+          <a href="#scheduler">
+            <use href="#task-module" y="257" class="box"/>
+            <text x="108" y="282">等待队列与调度</text>
+          </a>
+          <a href="#backlog">
+            <use href="#task-module" y="304" class="box"/>
+            <text x="108" y="329">汇报积压保护</text>
           </a>
           <a href="#version">
-            <use href="#module" y="321" class="box"/>
-            <text x="108" y="350">任务版本管理</text>
+            <use href="#task-module" y="351" class="box"/>
+            <text x="108" y="376">任务版本与变更</text>
           </a>
           <a href="#delivery">
-            <use href="#module" y="386" class="box"/>
-            <text x="108" y="415">结果交付管理</text>
+            <use href="#task-module" y="398" class="box"/>
+            <text x="108" y="423">结果交付管理</text>
           </a>
         </g>
 
@@ -452,7 +563,14 @@
         <text x="936" y="492" class="label">普通工具直接调用</text>
       </svg>
     </div>
-    <p>Harness 管理后台调查的预算、工具调用和证据。后台 Agent 在独立上下文中规划检索、总结结果。虚线框表示预留的业务扩展。</p>
+    <p class="caption"><strong>一通电话共用一个任务管理器。</strong> 前台决定查什么，<a href="#scheduler">调度器</a>决定哪项能启动，<a href="#delivery">交付管理</a>决定哪份能播。普通工具沿虚线直接访问业务能力，虚线框表示预留扩展。</p>
+    <p class="caption"><strong>每项调查独立执行。</strong> Harness 为每项调查分配独立的上下文、预算、缓存和证据记录。后台 Agent 在这些约束下检索和总结，前台仍能接听新问题。</p>
+    <nav class="print-index" aria-label="文档目录">
+      <a href="#scenarios">02　业务场景执行路径</a>
+      <a href="#guide">03　插话与改查示例</a>
+      <a href="#dispatch">04　五项调查实测</a>
+      <a href="#layer-voice">05-09　五层模块对照表</a>
+    </nav>
   </section>
 
   <section id="scenarios" aria-labelledby="scenarios-heading">
@@ -461,7 +579,7 @@
     <div class="canvas" tabindex="0" role="region" aria-label="业务场景执行路径图">
       <svg class="diagram" viewBox="-2 0 1324 532" role="img" aria-labelledby="routes-title routes-desc">
         <title id="routes-title">直接回答、同步工具、异步工具与任务委派</title>
-        <desc id="routes-desc">用户语音经 ASR 转写后交给前台 LLM。背唐诗由模型直接生成回复，查时间同步调用 Time MCP，查询最近提交异步调用 GitHub MCP。深入调查交给 Harness，由后台 Agent 多轮调用 GitHub 或 Brave Search 取证。各路径共用 TTS 合成与播报，省略回传线。</desc>
+        <desc id="routes-desc">前台模型可以直接回答、同步查时间、异步列出提交，或发起调查。图中委派分支展示并行实验模式，按整批校验，受理后立即启动或排队。每个后台 Agent 通过 GitHub 或 Brave 取证，调查稿回到交付管理。各路径共用语音合成与播报。</desc>
         <defs>
           <rect id="lane" width="216" height="526" y="2" rx="18"/>
           <rect id="step" x="25" width="166" height="54" rx="12"/>
@@ -498,18 +616,26 @@
           <use href="#step" y="181" class="route"/>
           <text x="108" y="214">异步工具</text>
           <use href="#step" y="289" class="route"/>
-          <text x="108" y="322">任务委派</text>
+          <text x="108" y="312" class="key">委派受理</text>
+          <text x="108" y="332" class="sub">整批校验 · 统一反馈</text>
+          <use href="#step" y="371" class="route"/>
+          <text x="108" y="394" class="key">任务调度</text>
+          <text x="108" y="414" class="sub">立即启动或排队</text>
+          <use href="#step" y="453" class="route"/>
+          <text x="108" y="476" class="key">结果交付</text>
+          <text x="108" y="496" class="sub">按就绪顺序逐份播报</text>
         </g>
 
         <g class="back" transform="translate(828 0)">
           <use href="#lane" class="panel"/>
           <text x="108" y="38" class="layer">④ 后台执行层</text>
-          <use href="#step" y="289" class="route"/>
+          <rect x="11" y="289" width="194" height="228" rx="14" fill="#ecfdf5" stroke="#6ee7b7"/>
           <text x="108" y="322" class="key">Harness</text>
+          <text x="108" y="347" class="sub">每项调查独立执行</text>
           <use href="#step" y="371" class="route"/>
           <text x="108" y="404">后台 Agent</text>
           <use href="#step" y="453" class="route"/>
-          <text x="108" y="486">多轮规划与取证</text>
+          <text x="108" y="486">多轮取证与总结</text>
         </g>
 
         <g class="tools" transform="translate(1104 0)">
@@ -523,7 +649,7 @@
           <text x="108" y="486">Brave Search</text>
         </g>
 
-        <!-- Request paths only. TTS is the common output and has no return connector. -->
+        <!-- Only the report handoff is drawn on the way back. TTS is shared by all routes. -->
         <g class="wire" marker-end="url(#route-arrow)">
           <path d="M108 129V178"/>
           <path d="M193 208H298"/>
@@ -533,11 +659,12 @@
           <path d="M443 237V298Q443 316 461 316H574"/>
           <path d="M745 100H1126"/>
           <path d="M745 208H1126"/>
-          <path d="M745 316H850"/>
-          <path d="M936 345V368"/>
+          <path d="M660 345V368"/>
+          <path d="M745 398H850"/>
           <path d="M936 427V450"/>
-          <path d="M992 451Q992 439 1004 439H1050Q1066 439 1066 423V304Q1066 286 1084 286H1194Q1212 286 1212 268V238"/>
+          <path d="M992 451Q992 439 1004 439H1056Q1074 439 1074 421V304Q1074 286 1092 286H1194Q1212 286 1212 268V238"/>
           <path d="M1021 480H1126"/>
+          <path d="M851 480H746" stroke-dasharray="6 5"/>
         </g>
         <g fill="white">
           <rect x="209" y="177" width="74" height="25" rx="7"/>
@@ -549,20 +676,38 @@
           <rect x="470" y="177" width="104" height="25" rx="7"/>
           <text x="522" y="196" class="label">查询最近提交</text>
           <rect x="454" y="285" width="118" height="25" rx="7"/>
-          <text x="513" y="304" class="label">深入调查与分析</text>
+          <text x="513" y="304" class="label">一项或多项调查</text>
+          <rect x="756" y="367" width="82" height="25" rx="7"/>
+          <text x="797" y="386" class="label">按序启动</text>
+          <rect x="756" y="449" width="82" height="25" rx="7"/>
+          <text x="797" y="468" class="label">调查稿</text>
           <text x="1150" y="274" class="label">代码调查</text>
           <rect x="1037" y="449" width="74" height="25" rx="7"/>
           <text x="1074" y="468" class="label">网页调查</text>
         </g>
       </svg>
     </div>
-    <p>图中只画请求去向。四条路径都可以通过 TTS 合成与播报，省略结果回传连线。</p>
+    <p class="caption">实线表示请求去向，虚线表示调查稿回传。四条路径共用 TTS，图中省略通往语音输出的连线。委派分支展示<a href="#dispatch">并行实验模式</a>。</p>
+    <dl class="readout">
+      <div>
+        <dt>直接回答与普通工具</dt>
+        <dd>前台可以直接作答，也可以用工具查时间、搜网页或列提交。工具结果回到前台，不占后台调查名额。</dd>
+      </div>
+      <div>
+        <dt>一份结论还是多份报告？</dt>
+        <dd>比较三城给一份建议，可委派一次。分城汇报则应发起三项调查，合并反馈一次。</dd>
+      </div>
+      <div>
+        <dt>多个任务共用一条播报通道</dt>
+        <dd>后台可以同时查，前台空闲时才逐份讲。同轮可直接合成调查稿，跨轮通常先由前台结合对话重述。</dd>
+      </div>
+    </dl>
   </section>
 
   <section id="guide" class="guide" aria-labelledby="guide-heading">
     <h2 id="guide-heading"><span>讲解提纲</span>用一次插话讲清五层架构</h2>
     <p class="intro">语音交互层负责听和说，前台决策层判断如何回答。简单查询可以直接用工具。需要多步核实时，任务管理层受理目标，后台执行层组织调查，业务能力层提供数据。调查期间前台还能继续对话，结果准备好后要等到合适的时机再讲。</p>
-    <p><strong>哪些是原子能力？</strong> 给定时区、返回当地时间，这样能单独调用、输入输出明确的操作可以看作原子能力。图一也画出了管理规则和组合模块。任务版本管理决定旧结果是否还能用，Harness 则组织多项能力完成调查。读图时按职责看五列，沿图二的箭头看调用顺序。</p>
+    <p><strong>哪些是原子能力？</strong> 给定时区、返回当地时间，这样能单独调用、输入输出明确的操作可以看作原子能力。图一也画出了管理规则和组合模块。任务管理器检查旧结果是否仍然有效，Harness 则组织模型和工具完成一项调查。</p>
     <nav aria-label="分层查看模块说明">
       <a class="voice" href="#layer-voice">① 语音交互层</a>
       <a class="front" href="#layer-front">② 前台决策层</a>
@@ -570,7 +715,7 @@
       <a class="back" href="#layer-back">④ 后台执行层</a>
       <a class="tools" href="#layer-tools">⑤ 业务能力层</a>
     </nav>
-    <h3>三轮对话示例 · 已启用 GitHub 查询和后台调查</h3>
+    <h3>三轮对话 · GitHub 查询与后台调查</h3>
     <dl class="story">
       <div>
         <dt>“列出最近两笔提交。”</dt>
@@ -578,7 +723,7 @@
       </div>
       <div>
         <dt>“深入分析第二笔，看看它怎么处理打断。”</dt>
-        <dd>前台提出委派。程序把“第二笔”和刚才展示的提交 ID 对上，<a href="#manager">任务管理器</a>受理后启动 <a href="#harness">Harness</a>。前台可以说“好，我去核对一下”，与此同时后台 Agent 开始查补丁。</dd>
+        <dd>前台提出委派。程序按展示顺序核对第二笔的提交 ID。假设这是本次通话的第一项调查且有空位，<a href="#manager">任务管理器</a>登记为 T1，交给 <a href="#harness">Harness</a>。前台反馈受理时，后台已可查补丁。</dd>
       </div>
       <div>
         <dt>调查已受理，用户插问“上海现在几点？”</dt>
@@ -586,10 +731,85 @@
       </div>
       <div>
         <dt>如果第三句换成“改查第一笔”呢？</dt>
-        <dd>前台可以发起替换。程序先<a href="#validation">核实新目标</a>，成功后旧版本失效，重新调查第一笔。即使第二笔的结论随后才到，也不能再播。如果指代不清，先澄清并保留原任务。</dd>
+        <dd>“第一笔”指第一笔提交。前台请求替换调查 T1，程序<a href="#version">复核原任务与新目标</a>。替换成功后新调查编号为 T2，T1 的迟到结果不能再播。如果目标不清，先澄清并保留原任务。</dd>
       </div>
     </dl>
-    <p class="takeaway"><strong>停播、取消和交付</strong>　开口可以让助手停播。取消或改查生效后，原调查作废。后台查完后仍要等前台空闲。服务端送出汇报首帧表示开始交付，用户可能还没听完整段话。</p>
+    <p class="takeaway"><strong>打断说话和取消调查是两个动作。</strong> 用户开口时，助手可以停播，已受理的调查仍然有效。报告首帧发出前被打断，系统保留有效稿件。发出首帧后再打断，剩余音频会被清除，系统不会自动续讲。</p>
+  </section>
+
+  <section id="dispatch" class="guide" aria-labelledby="dispatch-heading">
+    <h2 id="dispatch-heading"><span>五项调查实测</span>两个执行位都空了，为什么 T5 还在等？</h2>
+    <p class="intro">用户要求调查五座城市的科技展，分别汇报，随后请助手介绍人工智能发展史。前台讲解时，后台继续查。本次并行委派（parallel）配置了 <strong>2 个执行位、3 个等待位、4 个汇报名额</strong>，所有报告共用一个播报通道。</p>
+    <p class="hint">左右滑动查看五项调查的状态和名额占用</p>
+    <div class="trace" tabindex="0" role="region" aria-label="五项调查在各个时点的状态">
+      <table aria-label="2026 年 12 月 25 日五城调查，按北京时间列出每次调度后的状态">
+        <thead>
+          <tr>
+            <th scope="col">北京时间 · 关键事件</th>
+            <th scope="col">T1</th><th scope="col">T2</th><th scope="col">T3</th>
+            <th scope="col">T4</th><th scope="col">T5</th>
+            <th scope="col">执行占用</th><th scope="col">汇报预留</th>
+          </tr>
+        </thead>
+        <tbody>
+          <tr>
+            <th scope="row"><time>02:13:18</time>五项一起受理</th>
+            <td data-label="T1"><span class="back">执行中</span></td>
+            <td data-label="T2"><span class="back">执行中</span></td>
+            <td data-label="T3"><span>排队</span></td>
+            <td data-label="T4"><span>排队</span></td>
+            <td data-label="T5"><span>排队</span></td>
+            <td data-label="执行占用">2 / 2</td>
+            <td data-label="汇报预留">2 / 4</td>
+          </tr>
+          <tr>
+            <th scope="row"><time>02:13:26</time>T1 查完，T3 启动</th>
+            <td data-label="T1"><span class="task">待汇报</span></td>
+            <td data-label="T2"><span class="back">执行中</span></td>
+            <td data-label="T3"><span class="back">执行中</span></td>
+            <td data-label="T4"><span>排队</span></td>
+            <td data-label="T5"><span>排队</span></td>
+            <td data-label="执行占用">2 / 2</td>
+            <td data-label="汇报预留">3 / 4</td>
+          </tr>
+          <tr>
+            <th scope="row"><time>02:13:31</time>T2 查完，T4 启动</th>
+            <td data-label="T1"><span class="task">待汇报</span></td>
+            <td data-label="T2"><span class="task">待汇报</span></td>
+            <td data-label="T3"><span class="back">执行中</span></td>
+            <td data-label="T4"><span class="back">执行中</span></td>
+            <td data-label="T5"><span>排队</span></td>
+            <td data-label="执行占用">2 / 2</td>
+            <td data-label="汇报预留">4 / 4</td>
+          </tr>
+          <tr>
+            <th scope="row"><time>02:13:42</time>前四项全部查完</th>
+            <td data-label="T1"><span class="task">待汇报</span></td>
+            <td data-label="T2"><span class="task">待汇报</span></td>
+            <td data-label="T3"><span class="task">待汇报</span></td>
+            <td data-label="T4"><span class="task">待汇报</span></td>
+            <td data-label="T5"><span>排队</span></td>
+            <td data-label="执行占用"><strong>0 / 2</strong></td>
+            <td data-label="汇报预留"><strong>4 / 4</strong></td>
+          </tr>
+          <tr>
+            <th scope="row"><time>02:15:24</time>T1 开播，T5 启动</th>
+            <td data-label="T1"><span class="front">播报中</span></td>
+            <td data-label="T2"><span class="task">待汇报</span></td>
+            <td data-label="T3"><span class="task">待汇报</span></td>
+            <td data-label="T4"><span class="task">待汇报</span></td>
+            <td data-label="T5"><span class="back">执行中</span></td>
+            <td data-label="执行占用">1 / 2</td>
+            <td data-label="汇报预留">4 / 4</td>
+          </tr>
+        </tbody>
+      </table>
+    </div>
+    <p class="rule"><strong>Worker 退出释放执行位。</strong> <a href="#scheduler">调度器</a>依次启动 T3、T4。已启动的四项都还没开播，<a href="#backlog">汇报名额</a>已满，T5 继续排队。</p>
+    <p class="rule"><strong>开播释放汇报名额。</strong> 服务端在 02:15:24.703 送出 T1 首帧。T5 在同一毫秒启动并占用刚归还的名额，所以最后一行仍为 4 / 4。T1 继续独占播报通道。</p>
+    <p class="takeaway"><strong>2026 年 12 月 25 日实测</strong>　T5 排队 126.57 秒。五份报告按 T1、T2、T4、T3、T5 的顺序开播。T4 比 T3 晚启动，却先就绪、先播报。</p>
+    <h3>切换配置后会怎样？</h3>
+    <p>模板默认同时只查一项。调到 2 个执行位可分轮委派两项，未开播的报告仍占名额。在此基础上关闭单次确认并启用 <code>VOLCENGINE_MULTI_START_MODE=parallel</code>，执行和交付就会分别计数。若等待位为 0，五项一起提交会整批拒绝，不分配编号。</p>
   </section>
 
   <section class="layer-guide voice" id="layer-voice" data-layer="voice" aria-labelledby="voice-heading">
@@ -604,9 +824,9 @@
       <tbody>
         <tr id="studio">
           <th scope="row"><strong>浏览器工作台</strong><small>用户界面</small></th>
-          <td>采集麦克风声音，播放助手回复，展示转写、工具进度和逐轮延迟。</td>
+          <td>采集语音并播放回复，显示转写、工具回执和逐轮延迟。并行模式还显示各项调查的实时状态。</td>
           <td>麦克风授权、浏览器音频设备和<a href="#transport">通话连接</a>。</td>
-          <td>把麦克风音轨送往服务端。收到的声音交给扬声器，状态和文字显示在页面上。</td>
+          <td>发送麦克风音轨。页面顶部更新排队、执行、待汇报、暂停和播报状态，工具行保留当时的回执。</td>
         </tr>
         <tr id="transport">
           <th scope="row"><strong>WebRTC · RTVI</strong><small>传输与事件协议</small></th>
@@ -628,8 +848,8 @@
         </tr>
         <tr id="tts">
           <th scope="row"><strong>流式语音合成</strong><small>云端 TTS 服务</small></th>
-          <td>把可播文本按句送给豆包，边合成边收音频。长回复通常无需等整篇写完。</td>
-          <td><a href="#agent">前台回复</a>或<a href="#delivery">交付检查</a>放行的调查口语稿，以及配置的音色。</td>
+          <td>把已放行的文本按句送给豆包，边合成边接收音频。前台还在回答时，后台报告先以文本形式等待。</td>
+          <td><a href="#agent">前台回复</a>、<a href="#validation">受理反馈</a>或<a href="#delivery">交付管理</a>放行的调查稿，以及配置的音色。</td>
           <td>输出分块音频，交给<a href="#playback">播放控制</a>。合成首包到达时，音频可能还在服务端缓冲。</td>
         </tr>
         <tr id="playback">
@@ -640,7 +860,7 @@
         </tr>
       </tbody>
     </table>
-    <p class="takeaway">用户才说出一个音，助手就可能停下来。此时页面甚至还没有字幕。若最后拿到空定稿，这次开口会结束，但不会凭空多出一个问题。</p>
+    <p class="takeaway"><strong>观察报告是否开播，要看服务端送出的首帧。</strong> 后台写完报告、TTS 返回首包和输出音轨送出首帧是三个时点。前两步都可能被打断，最后一步标记交付开始，仍无法证明用户已听完。</p>
   </section>
 
   <section class="layer-guide front" id="layer-front" data-layer="front" aria-labelledby="front-heading">
@@ -655,21 +875,21 @@
       <tbody>
         <tr id="agent">
           <th scope="row"><strong>前台 Agent</strong><small>对话与决策</small></th>
-          <td>负责和用户交谈。根据问题决定直接答、用工具，还是把一个调查目标交给后台。</td>
+          <td>负责与用户交谈，选择直接回答、使用工具或发起调查。并行模式下可在一次响应中发起多项独立调查。</td>
           <td><a href="#context">对话上下文</a>、<a href="#routing">路由规则</a>和当前可用能力。</td>
           <td>回答交给<a href="#tts">语音合成</a>，查询交给<a href="#calls">工具调用</a>，委派申请交给<a href="#validation">请求校验</a>。</td>
         </tr>
         <tr id="context">
           <th scope="row"><strong>LLM 与上下文</strong><small>模型与对话记录</small></th>
           <td>方舟文本模型结合本轮原话、已说过的内容和前台工具回执，理解“刚才第二笔”指什么。</td>
-          <td><a href="#turn">有效定稿</a>、前台历史、<a href="#calls">工具结果</a>和本次推理的任务状态提示。</td>
+          <td><a href="#turn">有效定稿</a>、前台历史、<a href="#calls">工具结果</a>。并行模式的任务表还提供可启动数、排位、待汇报数和预留总数。</td>
           <td>为<a href="#agent">前台 Agent</a> 生成回复或带参数的调用。后台每一步搜索记录留在<a href="#worker-context">后台上下文</a>。</td>
         </tr>
         <tr id="routing">
-          <th scope="row"><strong>Prompt 与路由</strong><small>模型指令</small></th>
-          <td>用提示词说明各能力适用范围。只列提交可直接查，要求核对代码影响时可直接委派。</td>
+          <th scope="row"><strong>意图拆分与路由</strong><small>前台模型与提示词</small></th>
+          <td>并行模式按独立报告份数提出委派。可同时提出代码和网页调查，一份综合比较通常只需一项。</td>
           <td>已注册的<a href="#providers">工具</a>、<a href="#policies">任务定义</a>、当前日期和<a href="#manager">调查状态</a>。</td>
-          <td>把可选操作及其约束提供给<a href="#context">前台模型</a>。模型选择路径，程序再检查委派是否有效。</td>
+          <td>每份报告对应一次 delegate(start)。程序按顺序组装调用，交给<a href="#validation">受理校验</a>。漏掉的意图不会自动排队。</td>
         </tr>
         <tr id="tracker">
           <th scope="row"><strong>请求意图跟踪</strong><small>短期状态记录</small></th>
@@ -687,11 +907,11 @@
           <th scope="row"><strong>委派协调器</strong><small>程序决策</small></th>
           <td>核对仲裁意见和前台实际动作，避免重复派发。当前只覆盖委派前的 GitHub 候选。</td>
           <td><a href="#arbitration">仲裁结果</a>、前台是否已回答或已委派、目标证据与有效期。</td>
-          <td>默认 observe 只记录。resume 可补派原调查，revise 还可合并补充要求或改查目标，均须经<a href="#manager">管理器</a>复核。</td>
+          <td>observe 只记录，resume 可补派，模板采用 revise，还可补充要求或改查目标。补派须经<a href="#manager">管理器</a>复核，不进等待队列。</td>
         </tr>
       </tbody>
     </table>
-    <p class="takeaway">区分两个时点。已经受理调查后，插问时间通常不会取消调查。若插话发生在受理之前，只有符合条件的 GitHub 请求才可能通过协调器补派。</p>
+    <p class="takeaway"><strong>为什么要收齐模型输出？</strong> 并行委派时，前台要先检查同次响应中的全部工具调用，避免把模型提前说的承诺当成受理结果。可调用工具的首轮即使最终直接回答，也可能因此晚些开播。</p>
   </section>
 
   <section class="layer-guide task" id="layer-task" data-layer="task" aria-labelledby="task-heading">
@@ -705,44 +925,56 @@
       </thead>
       <tbody>
         <tr id="manager">
-          <th scope="row"><strong>任务管理器</strong><small>调查管理</small></th>
-          <td>默认一项，可配置两项并行。双任务默认分轮受理，可开启同轮多项委派和限长等待队列。整通电话按受理顺序编号，第一项始终指 T1。可限制为只有一项尚未开播的调查时才允许取消或改查。重播单独校验。</td>
-          <td><a href="#agent">前台</a>发起的 delegate 操作，或<a href="#coordinator">协调器</a>提出的补派请求，以及当前任务状态。</td>
-          <td>受理时分配任务 ID 和版本，有执行位和汇报名额后按顺序将目标交给 <a href="#harness">Harness</a>。被拦截的请求不排队。重试暂停的汇报只交给<a href="#delivery">交付管理</a>。</td>
+          <th scope="row"><strong>任务管理器</strong><small>通话内统一入口</small></th>
+          <td>管理新建、取消、改查和重试播报。默认一项调查，可配置两项并行，分轮或同轮受理。</td>
+          <td><a href="#agent">前台</a>的 delegate 操作、<a href="#coordinator">协调器</a>的补派建议、当前任务及通话配置。</td>
+          <td>返回实际操作结果。新调查交给<a href="#scheduler">调度器</a>，重试播报只交给<a href="#delivery">交付管理</a>。</td>
         </tr>
         <tr id="calls">
           <th scope="row"><strong>同步与异步工具</strong><small>框架调用机制</small></th>
-          <td>注册时决定工具是否随插话取消。同步工具默认取消本地调用，异步工具可跨话轮继续。同批调用可以并行。</td>
+          <td>插话时同步工具默认取消本地调用，异步工具可跨话轮继续。两者都绕过调查队列。</td>
           <td><a href="#agent">前台模型</a>给出的工具名、参数及注册时的取消策略。</td>
-          <td>直接调用<a href="#providers">相应工具</a>，结果回到<a href="#context">前台上下文</a>。例如查时间用同步工具，列提交用异步工具。</td>
+          <td>直接调用<a href="#providers">业务工具</a>，结果回到<a href="#context">前台上下文</a>。查时间用同步工具，列提交用异步工具。</td>
         </tr>
         <tr id="validation">
-          <th scope="row"><strong>委派请求校验</strong><small>程序校验</small></th>
-          <td>检查请求是否过期、任务类型是否可用。实验模式下，整批通过校验且名额足够才受理，区分立即启动、排队和已完成待汇报。程序按实际回执反馈一次。引用 GitHub 提交时，还核对序号、仓库与提交 ID。</td>
-          <td>本轮原话、推理开始时的请求快照、已展示的候选顺序和当前任务状态。</td>
-          <td>通过校验的请求由<a href="#manager">管理器</a>处理。开启单次确认后，取消和改查先绑定原任务并提问。失效答复不能授权，操作反馈以实际回执为准。</td>
+          <th scope="row"><strong>委派校验与回执</strong><small>并行模式整批受理</small></th>
+          <td>核对话轮、业务与目标，排除重复请求。整批所需名额超过可启动数与剩余等待位之和时全部拒绝。</td>
+          <td>同一响应的全部新建调用、原话、候选提交顺序、请求快照及<a href="#scheduler">可用名额</a>。</td>
+          <td>逐项回执，合并反馈一次，区分启动和排队。拒绝不占编号，原任务继续。</td>
         </tr>
         <tr id="lifecycle">
-          <th scope="row"><strong>任务生命周期</strong><small>执行状态管理</small></th>
-          <td>注册表记录排队、执行与交付。并行委派模式下，执行退出释放执行位，汇报首帧释放预留。两者都有空位时队首自动启动。播完或打断后释放通道。挂断清空记录。</td>
-          <td><a href="#manager">受理结果</a>、<a href="#harness">后台执行事件</a>、取消请求、连接和管线的退出事件。</td>
-          <td>把结论交给<a href="#delivery">交付管理</a>。最近 10 项只读历史不占用执行名额，也不会自动播报。</td>
+          <th scope="row"><strong>任务注册与归档</strong><small>任务生命周期</small></th>
+          <td>按受理顺序编号，“第一项”始终指 T1。记录发起话轮、任务 ID、版本、执行与交付状态。</td>
+          <td><a href="#manager">受理结果</a>、<a href="#harness">执行事件</a>、撤销请求和<a href="#playback">播报事件</a>。同一话轮可对应多个编号。</td>
+          <td>活动表供调度和交付共用。退出后保留最近 10 项只读快照。挂断清空，下次从 T1 开始。</td>
+        </tr>
+        <tr id="scheduler">
+          <th scope="row"><strong>等待队列与调度</strong><small>按受理顺序补位</small></th>
+          <td>队列可选。已排队的任务保留编号和目标，尚未创建 Worker。队首优先于新请求。</td>
+          <td><a href="#lifecycle">活动表</a>、空闲执行位和<a href="#backlog">剩余汇报名额</a>。并行模式取两种空位的较小值。</td>
+          <td>把可启动项交给 <a href="#harness">Harness</a>。Worker 实际退出才归还执行位，清理期间仍占用。</td>
+        </tr>
+        <tr id="backlog">
+          <th scope="row"><strong>汇报积压保护</strong><small>并行模式预留名额</small></th>
+          <td>每启动一项就预留一个汇报名额，默认上限为 4。排队不预留，暂停待重播仍占用。</td>
+          <td>启动状态、<a href="#playback">服务端首帧</a>、撤销或确认无需汇报的失败事件。</td>
+          <td>满额时暂缓启动。开播、撤销或无需汇报时归还名额，通知<a href="#scheduler">调度器</a>复查队首。</td>
         </tr>
         <tr id="version">
-          <th scope="row"><strong>任务版本管理</strong><small>新旧任务隔离</small></th>
-          <td>联合检查任务 ID 和版本。取消或改查后，即使旧查询成功，迟到的结果也不能再汇报。</td>
-          <td><a href="#manager">当前调查</a>的任务标识、版本，以及结果携带的版本信息。</td>
-          <td><a href="#harness">后台执行</a>与<a href="#delivery">交付管理</a>据此丢弃过期结果。插问时间只改变话轮，不自动改变任务版本。</td>
+          <th scope="row"><strong>任务版本与变更</strong><small>取消与改查</small></th>
+          <td>核对任务 ID 与版本。关闭多任务变更时，开口和操作时的唯一候选必须是同一项。</td>
+          <td>核对原任务与<a href="#validation">新目标</a>。排队和待播项可变更，已开播的任务退出候选。</td>
+          <td>取消或替换成功后，旧结果失效。改查不能插队，条件不满足时保留原调查。</td>
         </tr>
         <tr id="delivery">
           <th scope="row"><strong>结果交付管理</strong><small>播报时机控制</small></th>
-          <td>前台空闲时，按就绪顺序选取可播结论。等待变更确认时暂存目标结论，其他调查可先播。首帧确认交付，播放结束或撤销后复查下一份。</td>
-          <td><a href="#version">有效版本</a>、<a href="#turn">话轮</a>、前台占用状态、后台结论及<a href="#playback">本次播放的首帧与结束通知</a>。</td>
-          <td>同轮可直送 <a href="#tts">TTS</a>，跨轮通常由<a href="#agent">前台</a>重述。首帧前被打断可保留有效文字稿、稍后重新合成。首帧后停播不自动续讲。</td>
+          <td>前台空闲时，按就绪顺序选取有效报告，独占一个通道。播完、打断或撤销后再选下一份。</td>
+          <td><a href="#version">任务版本</a>、前台状态、报告和<a href="#playback">播放事件</a>。首帧只确认开播，仍占通道。</td>
+          <td>直送 <a href="#tts">TTS</a> 或由<a href="#agent">前台</a>重述。连续两次合成结束仍无首帧，保留原稿，暂停等待重播请求。</td>
         </tr>
       </tbody>
     </table>
-    <p class="takeaway">普通工具由 Pipecat 的工具机制处理，只有后台调查走调查管理器。“我去查一下”是口头回复。要确认已受理，需看委派成功回执或管理器的受理记录。</p>
+    <p class="takeaway"><strong>单次确认是独立实验。</strong> 双任务分轮受理时可开启 single。取消或改查前只暂存目标报告，后台继续执行，其他报告仍可播。有效确认后再复核并操作，拒绝或超时则保留原任务。该模式不能与同轮多项委派同时开启。</p>
   </section>
 
   <section class="layer-guide back" id="layer-back" data-layer="back" aria-labelledby="back-heading">
@@ -757,15 +989,15 @@
       <tbody>
         <tr id="harness">
           <th scope="row"><strong>Harness</strong><small>调查执行管理</small></th>
-          <td>为单次调查组织模型、工具与执行规则。负责创建和回收后台 Worker，管理预算、缓存及证据。</td>
-          <td><a href="#manager">已受理目标</a>、任务版本和<a href="#policies">对应业务的任务定义</a>。</td>
-          <td>启动<a href="#worker">后台 Agent</a>，将工具进度、可用的汇报首句或完整结论交回<a href="#manager">任务管理器</a>。</td>
+          <td>为本次调查创建和回收后台 Worker，管理工具范围、预算、缓存及证据。</td>
+          <td><a href="#scheduler">调度器</a>放行的目标、任务版本和<a href="#policies">业务定义</a>。排队期间尚未运行。</td>
+          <td>启动<a href="#worker">后台 Agent</a>，回传进度、可用首句或完整结论。退出时通知<a href="#manager">任务管理器</a>。</td>
         </tr>
         <tr id="budget">
           <th scope="row"><strong>预算与超时控制</strong><small>执行约束</small></th>
-          <td>调查执行窗口为 90 秒。默认 observe 记录预算触发点。enforce 才按调用次数和取证时间限制新查询。</td>
-          <td>已发起的远端调用次数和剩余时间。默认参数为 6 次调用、为总结预留 20 秒。</td>
-          <td>强制模式达到预算后，要求<a href="#research">后台模型</a>用已有证据收尾。某次补查超时，仍可利用此前的有效结果。</td>
+          <td>每项调查独立计时。未配置时仅记录预算触发点，模板用 enforce 限制新增查询。</td>
+          <td>90 秒执行窗口，模板限制 6 次远端调用，为总结预留 20 秒。</td>
+          <td>强制模式达到预算时，要求<a href="#research">后台模型</a>用已有证据收尾，说明未核实的内容。</td>
         </tr>
         <tr id="cache">
           <th scope="row"><strong>缓存与并发去重</strong><small>任务内复用</small></th>
@@ -787,13 +1019,13 @@
         </tr>
         <tr id="worker">
           <th scope="row"><strong>后台 Agent</strong><small>独立调查执行单元</small></th>
-          <td>由 Pipecat 的后台 Worker 承载，在同一服务进程里独立推理、调用工具和总结，不占用前台对话。</td>
+          <td>在独立的 Pipecat Worker 中推理、取证和总结。各项调查可同时执行。</td>
           <td><a href="#harness">Harness</a> 分配的目标、<a href="#worker-context">独立上下文</a>和本任务可用的工具。</td>
           <td>生成下一步查询或最终口语稿。结果经 <a href="#harness">Harness</a> 返回，由<a href="#delivery">交付管理</a>判断播报时机。</td>
         </tr>
         <tr id="worker-context">
           <th scope="row"><strong>LLM 独立上下文</strong><small>单次调查记录</small></th>
-          <td>每项调查有自己的模型对话记录，保存目标、历次查询和返回内容。前台插问不会写进这份记录。</td>
+          <td>单独保存本项调查的目标、历次查询和回包。前台插问不会写入这份记录。</td>
           <td><a href="#policies">任务指令</a>、受理时传入的目标和本次调查的工具结果。</td>
           <td>为<a href="#research">下一轮推理</a>提供依据。前台接收进度和结论，无需读入整份调查记录。</td>
         </tr>
@@ -805,7 +1037,7 @@
         </tr>
       </tbody>
     </table>
-    <p class="takeaway">以核对提交为例。后台 Agent 决定要看哪份补丁，Harness 控制工具是否能继续调用，证据策略记录实际拿到了什么。最终能否播报仍由任务管理层判断。</p>
+    <p class="takeaway"><strong>两种并行可以分别开启。</strong> 多任务并行由调度器控制，每项有独立编号和报告。同一调查内，后台 Agent 也可并行检索，所有查询共享本项预算。网页调查的 <code>VOLCENGINE_WEB_PROMPT_MODE=parallel</code> 只提示模型把独立查询放在同一轮。</p>
   </section>
 
   <section class="layer-guide tools" id="layer-tools" data-layer="tools" aria-labelledby="tools-heading">
@@ -838,15 +1070,15 @@
         </tr>
         <tr id="brave">
           <th scope="row"><strong>Brave MCP</strong><small>网页搜索工具</small></th>
-          <td>通过本地 Node.js 启动的 MCP 服务查询公开网页。前台单次搜索走此入口，后台网页调查默认也用它。</td>
+          <td>通过本地 Node.js 启动的 MCP 服务搜索。前台单次搜索走此入口，后台未指定来源时也用它。</td>
           <td>Brave 搜索密钥、可运行的 MCP 服务和公开检索词。</td>
           <td>返回标题、网址与摘要。前台可直接据此回答，<a href="#worker">后台</a>可综合多次查询。摘要不能证明已阅读原文。</td>
         </tr>
         <tr id="brave-api">
           <th scope="row"><strong>Brave HTTP API</strong><small>可选的后台搜索入口</small></th>
-          <td>后台可改用 Python 直连 Brave 搜索，保留响应中可用的附加元数据。与后台 MCP 二选一，失败时不自动切换。</td>
+          <td>项目模板让后台通过 Python 直连 Brave，保留可用元数据。后台在 HTTP 和 MCP 中选一个，失败时不自动切换。</td>
           <td>搜索密钥和后台数据源配置。此入口不依赖 Node.js，也不会替代前台的<a href="#brave">Brave MCP</a>。</td>
-          <td>向<a href="#evidence">证据管理</a>提供摘要及可用的来源、时间字段。默认只观察特征，增强模式才把筛选后的特征提供给模型。</td>
+          <td>向<a href="#evidence">证据管理</a>提供摘要、来源和时间。模板开启 enhance，模型可见筛选后的特征。网页日期仍需与事件日期区分。</td>
         </tr>
         <tr id="extensions">
           <th scope="row"><strong>其他业务能力</strong><small>预留扩展</small></th>
@@ -856,7 +1088,7 @@
         </tr>
       </tbody>
     </table>
-    <p class="takeaway">MCP 是模型上下文协议，约定程序如何发现和调用工具。Brave MCP 和 Brave HTTP API 都使用 Brave 搜索，同一篇文章从两个入口返回，也只能算同一个来源。</p>
+    <p class="takeaway">MCP 是模型上下文协议，约定程序如何发现和调用工具。Brave 的两种入口即使都返回同一篇文章，也只算一个来源。</p>
   </section>
 
   <dialog id="module-detail" aria-labelledby="module-name" aria-describedby="module-role">
