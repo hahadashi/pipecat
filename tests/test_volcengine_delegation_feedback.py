@@ -68,6 +68,7 @@ class Turn:
     requests: list[dict] = field(default_factory=list)
     receipts: list[dict] = field(default_factory=list)
     speech: list[str] = field(default_factory=list)
+    speech_modes: list[str] = field(default_factory=list)
 
     def exclude_claim(self, claim: str) -> None:
         """Compare across delta and sentence boundaries, ignoring whitespace."""
@@ -134,11 +135,13 @@ async def voice(app, request):
         max_pending_reports=1 if mode == "limited" else 4,
     )
     llm.investigation = manager
+    llm.call_id = "offline"
     llm.add_event_handler("on_before_push_frame", out.observe_llm_output)
     context.set_tools(ToolsSchema(standard_tools=[manager.tool()]))
 
     class OfflineTTS(InvestigationTTS):
         async def run_tts(self, text, context_id):
+            turn.speech_modes.append(self._timing_for(context_id).mode)
             turn.speech.append(text)
             yield TTSAudioRawFrame(bytes(960), 24000, 1, context_id=context_id)
 
@@ -205,6 +208,7 @@ async def test_delegation_and_ordinary_speech(voice):
     assert reply.speech == ["T1 已受理。"]
     poem = await voice.say("背一句唐诗。", ("床前", "明月光。"))
     assert poem.speech == ["床前明月光。"]
+    assert poem.speech_modes == ["answer"]
     assert not poem.receipts
     assert voice.registry.current.ref.label == "T1"
 
@@ -341,6 +345,7 @@ async def test_single_start_uses_real_receipt_even_when_it_fills_last_slot(voice
     )
     assert first.receipts[0]["investigation_ref"] == "T1"
     assert "".join(first.speech).count("T1") == 1
+    assert set(first.speech_modes) == {"receipt"}
     reply = await voice.say(task["request"], ("名额已经满了。", task), local_reply=True)
     assert len(reply.requests) == 1
     assert reply.receipts == [

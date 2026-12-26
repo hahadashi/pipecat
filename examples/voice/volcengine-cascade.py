@@ -25,6 +25,7 @@ from datetime import datetime, timedelta, timezone
 from pathlib import Path
 from time import monotonic
 from typing import Any
+from uuid import uuid4
 
 import volcengine_brave as brave
 from dotenv import load_dotenv
@@ -65,6 +66,7 @@ from volcengine_investigations import (
     InvestigationTTS,
     InvestigationUserAggregator,
 )
+from volcengine_latency import SpeechTrace
 from volcengine_multi_start import route_starts
 from volcengine_output_guard import GuardedLLM
 from volcengine_search_provider import SearchError, SearchProvider, SearchResponse, mcp_response
@@ -159,6 +161,7 @@ class VoiceTimingObserver(BaseObserver):
         """Track timings for this session and correlate them with ASR logs."""
         super().__init__()
         self._label = stt.name
+        self._playout_trace = None
         self._llm = llm
         self._local_stop = None
         self._speech_end = None
@@ -184,6 +187,14 @@ class VoiceTimingObserver(BaseObserver):
             return
 
         frame, now = data.frame, data.timestamp
+        # Direct and restated investigations have their own, stricter track acknowledgement.
+        if isinstance(frame, TTSAudioRawFrame) and (trace := frame.metadata.get("voice_latency")):
+            trace("tts_pipeline_audio")
+            self._playout_trace = trace if not frame.metadata.get("audio_playback") else None
+        elif isinstance(frame, (InterruptionFrame, BotStoppedSpeakingFrame)):
+            if self._playout_trace and isinstance(frame, InterruptionFrame):
+                self._playout_trace("playout_interrupted")
+            self._playout_trace = None
         if isinstance(frame, VADUserStartedSpeakingFrame):
             self._local_stop = self._speech_end = None
             self._log("local_speech_start", now)
@@ -226,7 +237,10 @@ class VoiceTimingObserver(BaseObserver):
             self._log(event, now, self._first_text)
         elif isinstance(frame, BotStartedSpeakingFrame):
             self._log("playout_start", now, self._first_audio)
+            trace, self._playout_trace = self._playout_trace, None
             speech_end, self._reply_speech_end = self._reply_speech_end, None
+            # The observer clock is relative. Never subtract it from monotonic_ns().
+            metrics = None
             if (
                 speech_end is not None
                 and self._llm_request is not None
@@ -234,15 +248,25 @@ class VoiceTimingObserver(BaseObserver):
                 and self._first_audio is not None
                 and speech_end <= self._llm_request <= self._first_text <= now
             ):
-                await self._publish_timing(
-                    {
-                        "total_ms": round((now - speech_end) / 1_000_000),
-                        "before_llm_ms": round((self._llm_request - speech_end) / 1_000_000),
-                        "llm_ms": round((self._first_text - self._llm_request) / 1_000_000),
-                        "tts_ms": self._tts_first_audio_ms,
-                        "after_text_ms": round((now - self._first_text) / 1_000_000),
-                    }
-                )
+                metrics = {
+                    "total_ms": round((now - speech_end) / 1_000_000),
+                    "before_llm_ms": round((self._llm_request - speech_end) / 1_000_000),
+                    "llm_ms": round((self._first_text - self._llm_request) / 1_000_000),
+                    "tts_ms": self._tts_first_audio_ms,
+                    "after_text_ms": round((now - self._first_text) / 1_000_000),
+                }
+            if trace:
+                if metrics and trace.mode != "greeting":
+                    trace(
+                        "playout_start",
+                        speech_to_playout_ms=metrics["total_ms"],
+                        before_llm_ms=metrics["before_llm_ms"],
+                        first_input_to_text_ms=metrics["llm_ms"],
+                    )
+                else:
+                    trace("playout_start")
+            if metrics:
+                await self._publish_timing(metrics)
         elif isinstance(frame, BotStoppedSpeakingFrame):
             self._log("playout_stop", now)
         elif isinstance(frame, InterruptionFrame):
@@ -260,6 +284,9 @@ class RoutingLLM(GuardedLLM):
 
     investigation: InvestigationManager | None = None
     _report_playback = None
+    _trace = None
+    call_id: str | None = None
+    latency_turn: Callable[[], int] | None = None
     _confirmation_request = ContextVar("confirmation_request", default=None)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -269,15 +296,33 @@ class RoutingLLM(GuardedLLM):
             if playback and playback.cancelled:
                 return
             self._report_playback = playback
+            if self.call_id:
+                self._trace = frame.metadata.get("voice_latency")
+                if not self._trace:
+                    messages = frame.context.get_messages()
+                    last = messages[-1] if messages else None
+                    followup = isinstance(last, dict) and last.get("role") == "tool"
+                    self._trace = SpeechTrace(
+                        self.call_id,
+                        self.latency_turn() if self.latency_turn else None,
+                        "tool_followup" if followup else "answer",
+                    )
+                self._trace("llm_input", input_id=frame.id)
             try:
                 await super().process_frame(frame, direction)
             finally:
+                self._trace = None
                 self._report_playback = None
             return
         await super().process_frame(frame, direction)
 
     async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         """Label the turn that will create the report's synthesis context."""
+        if self._trace:
+            if isinstance(frame, LLMFullResponseStartFrame):
+                frame.metadata["voice_latency"] = self._trace
+            elif isinstance(frame, LLMTextFrame) and frame.text.strip() and not frame.skip_tts:
+                self._trace("llm_route_released")
         if isinstance(frame, LLMFullResponseStartFrame) and self._report_playback:
             frame.metadata["audio_playback"] = self._report_playback
         await super().push_frame(frame, direction)
@@ -288,8 +333,12 @@ class RoutingLLM(GuardedLLM):
         with self.investigation.inference_scope():
             if self.investigation.parallel_starts and not self._report_playback:
                 if speech := self.investigation.take_batch_reply(context):
+                    if self._trace:
+                        self._trace.mode = "receipt"
                     return await self._push_llm_text(speech)
                 if self.investigation.waiting_for_batch_receipts:
+                    if self._trace:
+                        self._trace("awaiting_receipts")
                     return
             return await super()._process_context(context)
 
@@ -315,6 +364,13 @@ class RoutingLLM(GuardedLLM):
             (t for t in getattr(self.investigation, "targets", {}).values() if t.ask_now), None
         )
 
+    async def _timed_completions(self, context, route):
+        trace = self._trace
+        if trace:
+            trace("llm_request_started", route=route)
+        stream = await super().get_chat_completions(context)
+        return trace.observe(stream) if trace else stream
+
     async def get_chat_completions(self, context):
         """Bind the prepared tool set to this stream, including across interrupted requests."""
         manager = self.investigation
@@ -326,13 +382,13 @@ class RoutingLLM(GuardedLLM):
             and not self.clarification_target()
             and manager.inference_current()
         ):
-            return route_starts(await super().get_chat_completions(context), manager)
+            return route_starts(await self._timed_completions(context, "buffered"), manager)
         confirmation = getattr(manager, "confirmation", None)
         if not confirmation or not manager.inference_current():
-            return await super().get_chat_completions(context)
+            return await self._timed_completions(context, "stream")
         scope = self._confirmation_request.set(None)
         try:
-            stream = await super().get_chat_completions(context)
+            stream = await self._timed_completions(context, "confirmation")
             request = self._confirmation_request.get()
         except (Exception, asyncio.CancelledError):
             if request := self._confirmation_request.get():
@@ -464,6 +520,8 @@ async def run_bot(
         ),
     )
 
+    call_id = uuid4().hex
+    llm.call_id = call_id
     if commit_handler is not None:
         llm.register_function(
             "list_commits",
@@ -546,6 +604,8 @@ async def run_bot(
             max_pending_reports=investigation_report_capacity(os.environ),
         )
         llm.investigation = investigation
+        llm.latency_turn = lambda: assistant_aggregator.current_turn
+        assistant_aggregator.latency_call_id = call_id
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
     else:
         tts = VolcengineTTSService(api_key=voice_key, speaker=speaker)
@@ -618,7 +678,9 @@ async def run_bot(
     @transport.event_handler("on_client_connected")
     async def on_client_connected(transport, client):
         logger.info("Client connected")
-        await worker.queue_frames([TTSSpeakFrame("你好，可以开始说了。")])
+        greeting = TTSSpeakFrame("你好，可以开始说了。")
+        greeting.metadata["voice_latency"] = SpeechTrace(call_id, 0, "greeting")
+        await worker.queue_frames([greeting])
 
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):

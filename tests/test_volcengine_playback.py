@@ -215,6 +215,7 @@ async def test_invalidation_rejects_late_audio_and_results(stage, reason):
 async def test_foreground_restatement_rolls_back_only_unheard_instruction():
     queue_speech = AsyncMock()
     delivery = make_delivery(queue_speech=queue_speech)
+    delivery.latency_call_id = "test"
     report = conclusion()
     report.origin_turn = -1
     history = [dict(report.messages[0]), {"role": "user", "content": "之前的问题"}]
@@ -224,6 +225,7 @@ async def test_foreground_restatement_rolls_back_only_unheard_instruction():
         frame = send.await_args.args[0]
         assert isinstance(frame, LLMContextFrame)
         assert frame.metadata["audio_playback"] is report.metadata["audio_playback"]
+        assert frame.metadata["voice_latency"] is report.metadata["voice_latency"]
         assert len(frame.context.get_messages()) == 3
     retry = await interrupt_with_poem(delivery)
     assert frame.metadata["audio_playback"].cancelled
@@ -282,13 +284,19 @@ async def test_routing_distinguishes_execution_from_playback_and_ignores_old_sto
 @pytest.mark.parametrize("mode", ["prepared_stream", "prepared_text", "foreground_llm"])
 async def test_report_audio_is_identified_by_context_not_the_next_speaker(mode):
     delivery = make_delivery()
+    delivery.latency_call_id = "test"
     tts = InvestigationTTS(delivery, api_key="test", speaker="test")
     report = conclusion()
+
+    async def check_timing(frame, context_id):
+        assert tts._timing_for(context_id) is report.metadata["voice_latency"]
+        assert tts._timing_for("unrelated") is None
+
     if mode == "prepared_stream":
         report.speech = InvestigationSpeech(deque(["首句。"]))
     with (
         patch.object(
-            VolcengineTTSService, "_handle_aggregated_text", new_callable=AsyncMock
+            VolcengineTTSService, "_handle_aggregated_text", side_effect=check_timing
         ) as speak,
         patch.object(VolcengineTTSService, "push_frame", new_callable=AsyncMock),
         patch.object(tts._audio_context_manager, "put_frame", new_callable=AsyncMock),
@@ -301,9 +309,11 @@ async def test_report_audio_is_identified_by_context_not_the_next_speaker(mode):
             start.metadata.update(report.metadata)
             await tts.process_frame(start, FrameDirection.DOWNSTREAM)
             context_id = tts._turn_context_id
+            await check_timing(start, context_id)
         else:
             await tts.process_frame(report, FrameDirection.DOWNSTREAM)
             context_id = speak.await_args.args[1]
+        assert report.metadata["voice_latency"].mode == mode
         token = report.metadata["audio_playback"]
         for context in ["greeting", context_id, "poem"]:
             frame = TTSAudioRawFrame(bytes(640), 16000, 1, context_id=context)

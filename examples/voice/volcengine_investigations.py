@@ -76,6 +76,7 @@ if __package__:
         task_labels,
     )
     from .volcengine_investigation_scheduler import InvestigationScheduler
+    from .volcengine_latency import SpeechTrace
     from .volcengine_multi_start import StartBatch, valid_start
     from .volcengine_pending_action import ActionEnd, PendingTaskAction
     from .volcengine_request_tracker import RequestTracker
@@ -106,6 +107,7 @@ else:
         task_labels,
     )
     from volcengine_investigation_scheduler import InvestigationScheduler
+    from volcengine_latency import SpeechTrace
     from volcengine_multi_start import StartBatch, valid_start
     from volcengine_pending_action import ActionEnd, PendingTaskAction
     from volcengine_request_tracker import RequestTracker
@@ -183,6 +185,7 @@ class InvestigationAggregator(LLMAssistantAggregator):
         self._reservation: _ReportReservation | None = None
         self._attempt: _ReportAttempt | None = None
         self._attempt_number = 0
+        self.latency_call_id: str | None = None
         self.on_delivery_changed: Callable[[], None] | None = None
         self.on_playback_finished: Callable[[InvestigationRef], None] | None = None
         self.targets = {}
@@ -805,9 +808,13 @@ class InvestigationAggregator(LLMAssistantAggregator):
             and any(m is attempt.report.messages[0] for m in frame.context.get_messages())
         ):
             frame.metadata["audio_playback"] = attempt.playback
+            if trace := attempt.report.metadata.get("voice_latency"):
+                frame.metadata["voice_latency"] = trace
         await super().push_frame(frame, direction)
 
     def _log_playback(self, attempt: _ReportAttempt, event: str) -> None:
+        if trace := attempt.report.metadata.get("voice_latency"):
+            trace(f"result_{event}")
         logger.info(
             "investigation version={} event=result_{} mode={} attempt={}",
             attempt.ref.version,
@@ -822,6 +829,16 @@ class InvestigationAggregator(LLMAssistantAggregator):
     def _release(self, frame: InvestigationResultFrame, state: DeliveryState, mode: str) -> None:
         self._reservation = None
         self._attempt_number += 1
+        if self.latency_call_id:
+            frame.metadata["voice_latency"] = SpeechTrace(
+                self.latency_call_id,
+                self._turn,
+                mode,
+                task_id=frame.task_id,
+                version=frame.version,
+                attempt=self._attempt_number,
+                origin_turn=frame.origin_turn,
+            )
         playback = AudioPlayback(self._on_first_frame)
         self._attempt = _ReportAttempt(frame.ref, frame, playback, mode, self._attempt_number)
         frame.metadata["audio_playback"] = playback
@@ -993,6 +1010,11 @@ class InvestigationTTS(VolcengineTTSService):
         self._stream_report: InvestigationResultFrame | None = None
         self._stream_context_id: str | None = None
         self._stream_sentence_count = 0
+
+    def _timing_for(self, context_id: str):
+        if self._stream_report is not None and self._stream_context_id == context_id:
+            return self._stream_report.metadata.get("voice_latency")
+        return super()._timing_for(context_id)
 
     def _startup_buffer_ms(self, context_id: str) -> int:
         return self._report_startup_buffer_ms if context_id == self._report_context_id else 0
@@ -2425,7 +2447,7 @@ class InvestigationManager:
 
             def finished(_):
                 investigation.worker_exited_at = datetime.now(UTC)
-                if self.parallel_starts and not self.registry.closed:
+                if not self.registry.closed:
                     investigation_harness.log_benchmark_event(
                         ref.task_id,
                         "worker_exited",

@@ -2,7 +2,7 @@
 
 import asyncio
 import json
-from collections.abc import AsyncGenerator
+from collections.abc import AsyncGenerator, Callable
 from contextlib import suppress
 from dataclasses import dataclass, field
 from io import BytesIO
@@ -13,7 +13,15 @@ from loguru import logger
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed, WebSocketException
 
-from pipecat.frames.frames import CancelFrame, EndFrame, Frame, InterruptionFrame, TTSAudioRawFrame
+from pipecat.frames.frames import (
+    CancelFrame,
+    EndFrame,
+    Frame,
+    InterruptionFrame,
+    LLMFullResponseStartFrame,
+    TTSAudioRawFrame,
+    TTSSpeakFrame,
+)
 from pipecat.processors.frame_processor import FrameDirection
 from pipecat.services.settings import TTSSettings
 from pipecat.services.tts_service import TTSService
@@ -81,6 +89,7 @@ class _Synthesis:
     audio_bytes: int = 0
     startup_buffer_bytes: int = 0
     max_packet_gap_ms: float = 0.0
+    timing: Callable | None = None
 
 
 class VolcengineTTSService(TTSService):
@@ -99,9 +108,30 @@ class VolcengineTTSService(TTSService):
         self._api_key = api_key
         self._sessions: dict[str, _Synthesis] = {}
         self._closing_sessions: set[asyncio.Task] = set()
+        self._turn_timing: Callable | None = None
         self._close_interrupted_sessions_in_background = False
 
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        """Keep nested standalone speech separate from the enclosing LLM turn."""
+        if isinstance(frame, TTSSpeakFrame):
+            previous = self._turn_timing
+            self._turn_timing = frame.metadata.get("voice_latency")
+            try:
+                await super().process_frame(frame, direction)
+            finally:
+                self._turn_timing = previous
+            return
+        if isinstance(frame, LLMFullResponseStartFrame) and not frame.skip_tts:
+            self._turn_timing = frame.metadata.get("voice_latency")
+        await super().process_frame(frame, direction)
+
+    def _timing_for(self, context_id: str) -> Callable | None:
+        return self._turn_timing if context_id == self._turn_context_id else None
+
     async def _open(self, context_id: str) -> _Synthesis:
+        timing = self._timing_for(context_id)
+        if timing:
+            timing("tts_connect_started", context_id=context_id)
         socket = await connect_voice(
             "/api/v3/tts/bidirection",
             {
@@ -116,12 +146,17 @@ class VolcengineTTSService(TTSService):
         session = _Synthesis(
             socket,
             str(uuid4()),
+            timing=timing,
             startup_buffer_bytes=self._startup_buffer_ms(context_id) * 2 * self.sample_rate // 1000,
         )
         try:
+            if timing:
+                timing("tts_connect_ready", time_ns=session.opened_at)
             await _send(socket, _START_CONNECTION)
             if (await _receive(socket))[0] != _CONNECTION_STARTED:
                 raise ValueError("Volcengine TTS connection not acknowledged")
+            if timing:
+                timing("tts_connection_ack")
             await _send(
                 socket,
                 _START_SESSION,
@@ -137,6 +172,8 @@ class VolcengineTTSService(TTSService):
             )
             if (await _receive(socket))[:2] != (_SESSION_STARTED, session.session_id):
                 raise ValueError("Volcengine TTS session not acknowledged")
+            if timing:
+                timing("tts_session_started")
         except BaseException:
             await socket.close()
             raise
@@ -171,6 +208,8 @@ class VolcengineTTSService(TTSService):
                 round((monotonic_ns() - first_audio_at) / 1_000_000),
             )
             buffered[0].metadata[STARTUP_BUFFERED_AUDIO] = True
+            if session.timing:
+                session.timing("tts_audio_released")
             for audio_frame in buffered:
                 if self._sessions.get(context_id) is not session:
                     break
@@ -188,6 +227,8 @@ class VolcengineTTSService(TTSService):
                 if event == _SESSION_FINISHED:
                     if buffered:
                         await release_buffer("synthesis_completed")
+                    if session.timing and not session.audio_bytes:
+                        session.timing("tts_no_audio")
                     self._log_synthesis_end(context_id, session)
                     break
                 if event == _AUDIO and payload:
@@ -204,6 +245,11 @@ class VolcengineTTSService(TTSService):
                         )
                     else:
                         first_audio_at = received_at
+                        if session.timing:
+                            session.timing("tts_first_pcm_received", time_ns=received_at)
+                            frame.metadata["voice_latency"] = session.timing
+                            if not buffering:
+                                session.timing("tts_audio_released")
                     session.last_audio_at = received_at
                     session.audio_bytes += len(payload)
                     if buffering:
@@ -215,6 +261,8 @@ class VolcengineTTSService(TTSService):
         except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
             if self._sessions.get(context_id) is session:
                 self._on_synthesis_error(context_id)
+                if session.timing:
+                    session.timing("tts_error", failure=type(exc).__name__)
                 self._log_synthesis_end(context_id, session, exc)
                 await self.push_error(
                     error_msg=f"Volcengine TTS receive failed: {type(exc).__name__}"
@@ -265,10 +313,16 @@ class VolcengineTTSService(TTSService):
 
     async def run_tts(self, text: str, context_id: str) -> AsyncGenerator[Frame | None, None]:
         """Submit text to the synthesis session for this reply."""
+        timing = self._timing_for(context_id)
         try:
+            if timing:
+                timing("tts_text_ready", context_id=context_id)
             session = self._sessions.get(context_id) or await self._open(context_id)
-            if session.first_text_sent_at is None:
+            first = session.first_text_sent_at is None
+            if first:
                 session.first_text_sent_at = monotonic_ns()
+                if timing:
+                    timing("tts_first_text_sending", time_ns=session.first_text_sent_at)
             await _send(
                 session.socket,
                 _TASK_REQUEST,
@@ -279,8 +333,16 @@ class VolcengineTTSService(TTSService):
                     "req_params": {"text": text},
                 },
             )
+            if first and timing:
+                timing("tts_first_text_sent")
             await self.start_tts_usage_metrics(text)
+        except asyncio.CancelledError:
+            if timing:
+                timing("tts_interrupted")
+            raise
         except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
+            if timing:
+                timing("tts_error", failure=type(exc).__name__)
             self._on_synthesis_error(context_id)
             await self._close_session(context_id)
             await self.push_error(error_msg=f"Volcengine TTS send failed: {type(exc).__name__}")
@@ -295,7 +357,9 @@ class VolcengineTTSService(TTSService):
         session.finishing = True
         try:
             await _send(session.socket, _FINISH_SESSION, session.session_id)
-        except (OSError, WebSocketException):
+        except (OSError, WebSocketException) as exc:
+            if session.timing:
+                session.timing("tts_error", failure=type(exc).__name__)
             self._on_synthesis_error(context_id)
             await self._close_session(context_id)
             await self.remove_audio_context(context_id)
@@ -326,6 +390,8 @@ class VolcengineTTSService(TTSService):
 
     async def on_audio_context_interrupted(self, context_id: str):
         """Cancel remote synthesis and discard any subsequent audio."""
+        if timing := getattr(self._sessions.get(context_id), "timing", None):
+            timing("tts_interrupted")
         if self._close_interrupted_sessions_in_background:
             session = self._sessions.pop(context_id, None)
             if session is not None:

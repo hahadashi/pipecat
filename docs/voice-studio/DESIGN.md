@@ -250,7 +250,17 @@ flowchart TD
 
 ## 文本与合成如何流动
 
-方舟持续返回文本增量。Pipecat 当前使用默认的 `SENTENCE` 聚合策略，确认句子边界后用 TTS `TaskRequest` 送出文本。多句回复可以边生成边合成，短回复的剩余文字会在 LLM 回复结束时刷新。普通回复收到 PCM 即交给输出端，文本送完后发送 `FinishSession` 并收取尾部音频。这样保留了逐句合成的断句效果，也引入了等待首句和建立合成会话的时间。
+方舟持续返回增量。启用同轮多项委派且当前输入满足路由条件时，`route_starts` 先收齐响应，检查后续是否出现工具调用。普通回答也会等待。前台重述可走流式路径，程序生成的批量受理回执直接送入下游。Pipecat 用 `SENTENCE` 聚合可见文本，确认句子边界后以 `TaskRequest` 逐段提交，末尾残句在回复结束时刷新。调查直读另按中文句界和分号切段。一次回复内各段共用同一合成会话，送完文本后发送 `FinishSession` 并收取尾部音频。
+
+### 首播计时
+
+[4.5.0](LATENCY.md) 在前台路由前旁路观察原始增量，用独立的 `SimpleTextAggregator` 测到首句即停止观察句界。下游仍使用原来的断句和内容保护。每次前台输入、独立欢迎语或汇报尝试携带一个 `SpeechTrace`。前台重述继承该次放行的标识。合成会话按上下文绑定回调，首包、启动缓冲放行和输出分别记时。记录中不写入对话正文、音频、模型参数或工具内容。
+
+| 路径 | 计时重点 | 首播终点 |
+| --- | --- | --- |
+| 普通回答、工具回传和本地回执 | 原始首字、首句、路由放行、首段进入合成。回执没有额外模型请求 | 观察到该段音频后的 `BotStartedSpeakingFrame` |
+| 前台重述、完整稿直读、流式稿直读 | 调查就绪、执行退出、每次放行、合成与播放。直读跳过前台重述 | 对应播放对象的 `result_delivered` |
+| 固定输入隔离测量 | 连接、协议确认、发送、首包、缓冲 | 只取音频管线首包，不产生交付确认 |
 
 ## MCP 工具
 
@@ -1311,6 +1321,7 @@ flowchart TD
 | 文件 | 职责 |
 | --- | --- |
 | [volcengine-cascade.py](../../examples/voice/volcengine-cascade.py) | 服务组装、话轮策略、MCP 注册、时序事件上报。 |
+| [volcengine_latency.py](../../examples/voice/volcengine_latency.py) · [统计](../../scripts/voice-studio/latency.py) · [隔离测量](../../scripts/voice-studio/latency-probe.py) | 跟踪回复及播放尝试，分路径汇总首播耗时。 |
 | [volcengine_delegation_coordinator.py](../../examples/voice/volcengine_delegation_coordinator.py) | 汇合语义仲裁、前台处理和候选证据，按模式记录建议或提交恢复请求。 |
 | [volcengine_intent_arbitration.py](../../examples/voice/volcengine_intent_arbitration.py) | 独立请求、结构化分类、结果校验、超时和过期丢弃。 |
 | [volcengine_request_tracker.py](../../examples/voice/volcengine_request_tracker.py) | 会话内跟踪前台请求、工具归属和可能需要仲裁的轮次。 |

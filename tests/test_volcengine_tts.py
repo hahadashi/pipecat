@@ -195,7 +195,12 @@ async def test_synthesis_end_logs_audio_and_close_details(ending, detail):
 async def test_startup_buffer_releases_audio_in_order(ending, expected_frames):
     service = tts.VolcengineTTSService(api_key="test", speaker="test")
     service._sample_rate = 24000
-    session = tts._Synthesis(AsyncMock(), "session", startup_buffer_bytes=24000)
+    timing = []
+
+    def record(event, **kwargs):
+        timing.append(event)
+
+    session = tts._Synthesis(AsyncMock(), "session", startup_buffer_bytes=24000, timing=record)
     service._sessions["report"] = session
     packets = [b"\x01\x00" * 9600, b"\x02\x00" * 4800, b"\x03\x00" * 4800]
     append = AsyncMock()
@@ -208,6 +213,7 @@ async def test_startup_buffer_releases_audio_in_order(ending, expected_frames):
             return tts._AUDIO, "session", packets[0]
         if received == 2:
             append.assert_not_awaited()
+            assert timing == ["tts_first_pcm_received"]
             if ending == "interrupt":
                 service._sessions.pop("report")
                 raise asyncio.CancelledError
@@ -231,3 +237,4 @@ async def test_startup_buffer_releases_audio_in_order(ending, expected_frames):
             await service._receive_audio("report", session)
 
     assert [call.args[1].audio for call in append.await_args_list] == packets[:expected_frames]
+    assert timing.count("tts_audio_released") == int(expected_frames > 0)

@@ -132,6 +132,8 @@ mkdir -p log
 
 ## 指标与排查
 
+**定位首播慢。** 参见 [4.5.0 首播基线与复现命令](LATENCY.md)。运行 `.venv/bin/python scripts/voice-studio/latency.py log/pipecat-volc-timing.log --details` 可离线汇总加载 4.5.0 后的通话。使用 `--call-id` 筛选单通电话。历史调查可用 `--legacy-reports` 单独复算。固定输入的[隔离测量](../../scripts/voice-studio/latency-probe.py)默认只预览，显式传入 `--live` 才请求云端。
+
 [任务注册表](DESIGN.md#会话内轻量历史归档)在通话内保留最多 10 条已退出调查的只读快照。默认单任务下用 `manager.registry.current` 查询当前调查，用 `manager.registry.history` 查看历史。当前记录的 `delivery` 保存待播稿和重试状态。历史只复制退出当时的交付尝试号、播放状态和无音频次数等值。用户插话和调查执行结束都不会单独触发归档。历史不自动加入前台模型上下文，挂断后排查仍需查看本地日志。
 
 要保留两项并行、暂时关闭多项中的取消和改查，在第 6 组设置以下三项并重启。日志应显示 `investigation_capacity=2 confirmation_mode=off multi_task_changes=0`。这组配置允许直接变更唯一可操作的调查。若希望这一步也询问一次，把末项改成 `single`。恢复多项中的指定操作只需把第二项改为 `1` 并重启。详见[操作范围](DESIGN.md#多任务变更开关)。
@@ -155,6 +157,7 @@ VOLCENGINE_TASK_CONFIRMATION_MODE=off
 | 工作台「接话」 | 本地 VAD 确认停顿，减去确认停顿所需的静音时间，到服务端开始送出回复音频。属于近似值，浏览器播放缓冲和实际扬声器出声时间在该测量范围之外。 |
 | 「LLM 首文本」 | 从这轮的模型输入到首段可见文本。如果模型先调用工具再输出正文，这项也包含等待工具和再次推理的时间。 |
 | 「TTS 首包」 | 从首段文字发往豆包 TTS，到第一包 PCM 返回。会话建立和等待首段可合成文本发生在计时开始前。 |
+| `voice_latency` | 以 `call_id`、`reply_id` 关联一次回复。`raw_to_route_ms` 包含模型首字后继续生成的等待，`tts_setup_ms` 包含首段进入 TTS 后建连和协议确认，`send_to_pcm_ms` 对应页面首包。后台另查 `ready_to_release_ms` 和 `release_to_start_ms`。 |
 | `cloud_speech_stop` → `asr_final` | 通过日志时间戳比较收到云端判停和收到定稿的间隔。 |
 | `llm_first_text` → `tts_first_audio` | 普通回复从出字到首帧音频进入管道，包括句子聚合、连接建立和合成。直接汇报另看 `report_text_to_tts` 与 `tts_buffered_audio_released`。 |
 | `volcengine_tts ... event=startup_buffer_release` | 记录开播前实际攒到的 PCM 时长，以及从收到首包到缓冲放行的额外等待。 |
@@ -173,7 +176,7 @@ VOLCENGINE_TASK_CONFIRMATION_MODE=off
 | `result_retry_paused`、`result_retry_requested` | 两次尝试均无首帧则暂停自动重试。用户明确要求重播时，`retry_delivery` 返回 `delivery_retry_scheduled`，前台空闲后再试一次。没有匹配的暂停汇报时返回 `no_paused_delivery`。 |
 
 ```sh
-rg 'voice_studio_mcp|voice_timing|investigation event=target_|investigation version=|investigation_benchmark|volcengine_tts|smallwebrtc_audio|Volcengine ASR|MCP startup failed|MCP tools ready' \
+rg 'voice_studio_mcp|voice_timing|voice_latency|investigation event=target_|investigation version=|investigation_benchmark|volcengine_tts|smallwebrtc_audio|Volcengine ASR|MCP startup failed|MCP tools ready' \
   log/pipecat-volc-timing.log
 ```
 
