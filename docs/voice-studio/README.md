@@ -10,6 +10,7 @@
 | 开始开发或交接任务 | [AGENTS.md](AGENTS.md) · 开发约束、回归命令、提交前检查 |
 | 了解架构或向他人介绍工作台 | [两张架构图](architecture.html) · [讲解提纲与分层对照表](architecture.html#guide) · 在本地浏览器中点选图一的模块，查看职责、依赖与去向 |
 | 区分直接回答、同步工具、异步工具和后台委派 | [四条执行路径](DESIGN.md#前台决策与任务执行架构) · [委派请求有效性校验](DESIGN.md#委派请求有效性校验) |
+| 讨论转写后如何更早播出长回答 | [双阶段推理讨论稿](DESIGN.md#asr-转写后的双阶段推理) · [长短答时延基线](LATENCY.md#双阶段推理的时延评估) · [验证计划](PROGRESS.md#双阶段推理验证计划) |
 | 理解一次打断或委派如何执行 | [DESIGN.md](DESIGN.md) · 管道、上下文、交付时序和代码入口 |
 | 确认版本、已验证行为和待办 | [PROGRESS.md](PROGRESS.md) · 里程碑、风险和验收场景 |
 
@@ -132,6 +133,8 @@ mkdir -p log
 `Voice studio MCP tools ready` 表示预加载流程结束。Brave 日志以 `voice_studio_mcp tool=brave` 开头。`startup_ready` 表示已发现前台 MCP 搜索工具，实际调用要看 `call_finished` 或 `call_failed`。页面显示“已返回”只代表调用结束。遇到 `startup_failed` 先看 `stage`（配置、握手或获取工具列表）和 `reason`。缺少 Node.js 或本地入口时，安装 Node.js 后重新执行单独安装命令。网络失败时分别检查代理和证书。没有 Key 时不会启动搜索进程。GitHub 查询访问远端仓库，本地未推送的改动不会出现在结果中。
 
 ## 指标与排查
+
+**评估前台能否提前放行。** [回答标记对照与复现](LATENCY.md#前台回答标记对照)分别统计路由、原生工具分片、首句形成和整轮结束。采集脚本默认只预览，显式 `--live` 才会请求方舟并计费。复算已有样本无需联网。该实验不调用 Brave、GitHub 或 TTS。
 
 **定位首播慢。** 参见 [4.5.0 首播基线与 4.5.1 连接复用对照](LATENCY.md)。运行 `.venv/bin/python scripts/voice-studio/latency.py log/pipecat-volc-timing.log --details` 可离线汇总加载 4.5.0 后的通话。使用 `--call-id` 筛选单通电话，加 `--by-connection` 区分新建（`fresh`）、复用（`reused`）、复用失败后重连（`fallback`）和缺少会话标记（`unknown`）。历史调查可用 `--legacy-reports` 单独复算。固定输入的[隔离测量](../../scripts/voice-studio/latency-probe.py)默认只预览，显式传入 `--live` 才请求云端。
 
