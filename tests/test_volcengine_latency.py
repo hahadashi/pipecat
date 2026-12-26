@@ -248,6 +248,34 @@ def line(event, ms, *, call="a", reply="x", mode="answer", **extra):
     return "voice_latency " + json.dumps(data)
 
 
+def test_connection_metrics_do_not_invent_handshakes_or_hide_retries():
+    lines = [
+        line("tts_text_ready", 1),
+        line("tts_reuse_started", 2),
+        line("tts_session_started", 12, connection="reused"),
+        line("tts_first_text_sending", 13),
+        line("playout_start", 30),
+        line("tts_text_ready", 31, reply="y"),
+        line("tts_reuse_started", 32, reply="y"),
+        line("tts_reuse_failed", 40, reply="y"),
+        line("tts_connect_started", 41, reply="y"),
+        line("tts_connect_ready", 61, reply="y"),
+        line("tts_connection_ack", 65, reply="y"),
+        line("tts_session_started", 70, reply="y", connection="fallback"),
+        line("tts_first_text_sending", 71, reply="y"),
+        line("playout_start", 80, reply="y"),
+        line("playout_start", 90, reply="legacy"),
+    ]
+    rows = reader["read_samples"](lines)
+    groups = reader["summarize"](rows, by_connection=True)
+    assert "answer/direct/unknown" in groups
+    assert rows[0]["metrics"] == {"session_ack_ms": 10, "tts_setup_ms": 12, "tts_to_start_ms": 29}
+    assert rows[1]["metrics"]["session_ack_ms"] == 5
+    assert rows[1]["metrics"]["reuse_failure_ms"] == 8
+    assert rows[1]["metrics"]["tts_setup_ms"] == 40
+    assert reader["summarize"](rows)["answer/direct"]["metrics"]["ws_connect_ms"]["n"] == 1
+
+
 def test_metrics_keep_distinct_clocks_denominators_and_routes():
     lines = [
         "noise",

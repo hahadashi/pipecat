@@ -151,11 +151,12 @@ def test_studio_setup_copies_only_the_studio_section_once(tmp_path, monkeypatch)
         for line in generated.splitlines()
         if line and not line.startswith("#")
     ]
-    assert len(names) == len(settings) == 36
+    assert len(names) == len(settings) == 37
     assert list(settings) == names
     assert set(script.REQUIRED) <= settings.keys()
     expected = {
         "VOLCENGINE_VOICE_API_KEY": "",
+        "VOLCENGINE_TTS_REUSE_CONNECTION": "1",
         "ARK_API_KEY": "",
         "BRAVE_API_KEY": "",
         "GITHUB_PERSONAL_ACCESS_TOKEN": "",

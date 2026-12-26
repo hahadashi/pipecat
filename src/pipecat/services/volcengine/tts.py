@@ -12,6 +12,7 @@ from uuid import uuid4
 from loguru import logger
 from websockets.asyncio.client import ClientConnection
 from websockets.exceptions import ConnectionClosed, WebSocketException
+from websockets.protocol import State
 
 from pipecat.frames.frames import (
     CancelFrame,
@@ -28,6 +29,7 @@ from pipecat.services.tts_service import TTSService
 from pipecat.services.volcengine._socket import connect_voice
 
 _START_CONNECTION = 1
+_FINISH_CONNECTION = 2
 _START_SESSION = 100
 _CANCEL_SESSION = 101
 _FINISH_SESSION = 102
@@ -36,6 +38,7 @@ _CONNECTION_STARTED = 50
 _SESSION_STARTED = 150
 _SESSION_FINISHED = 152
 _AUDIO = 352
+_REUSE_SESSION_TIMEOUT = 3.0
 LOCAL_PLAYOUT_INTERRUPTED = "volcengine_tts_local_playout_interrupted"
 STARTUP_BUFFERED_AUDIO = "volcengine_tts_startup_buffered_audio"
 
@@ -95,8 +98,15 @@ class _Synthesis:
 class VolcengineTTSService(TTSService):
     """Stream complete text segments into one synthesis session per reply."""
 
-    def __init__(self, *, api_key: str, speaker: str, **kwargs):
-        """Configure the credential and a compatible Seed TTS 2.0 speaker."""
+    def __init__(self, *, api_key: str, speaker: str, reuse_connection: bool = True, **kwargs):
+        """Configure synthesis for one call.
+
+        Args:
+            api_key: Doubao Voice credential.
+            speaker: Compatible Seed TTS 2.0 speaker.
+            reuse_connection: Keep one idle connection between completed replies.
+            **kwargs: Additional TTS service settings.
+        """
         super().__init__(
             sample_rate=24000,
             push_start_frame=True,
@@ -106,8 +116,11 @@ class VolcengineTTSService(TTSService):
             **kwargs,
         )
         self._api_key = api_key
+        self._reuse_connection = reuse_connection
+        self._idle_socket: ClientConnection | None = None
+        self._shutting_down = False
         self._sessions: dict[str, _Synthesis] = {}
-        self._closing_sessions: set[asyncio.Task] = set()
+        self._connection_tasks: set[asyncio.Task] = set()
         self._turn_timing: Callable | None = None
         self._close_interrupted_sessions_in_background = False
 
@@ -128,8 +141,9 @@ class VolcengineTTSService(TTSService):
     def _timing_for(self, context_id: str) -> Callable | None:
         return self._turn_timing if context_id == self._turn_context_id else None
 
-    async def _open(self, context_id: str) -> _Synthesis:
-        timing = self._timing_for(context_id)
+    async def _connect(
+        self, context_id: str, timing: Callable | None
+    ) -> tuple[ClientConnection, int]:
         if timing:
             timing("tts_connect_started", context_id=context_id)
         socket = await connect_voice(
@@ -143,43 +157,105 @@ class VolcengineTTSService(TTSService):
             # Each receive still has a deadline in _receive().
             ping_timeout=None,
         )
-        session = _Synthesis(
-            socket,
-            str(uuid4()),
-            timing=timing,
-            startup_buffer_bytes=self._startup_buffer_ms(context_id) * 2 * self.sample_rate // 1000,
-        )
         try:
+            opened_at = monotonic_ns()
             if timing:
-                timing("tts_connect_ready", time_ns=session.opened_at)
+                timing("tts_connect_ready", time_ns=opened_at)
             await _send(socket, _START_CONNECTION)
             if (await _receive(socket))[0] != _CONNECTION_STARTED:
                 raise ValueError("Volcengine TTS connection not acknowledged")
             if timing:
                 timing("tts_connection_ack")
-            await _send(
-                socket,
-                _START_SESSION,
-                session.session_id,
-                {
-                    "event": _START_SESSION,
-                    "namespace": "BidirectionalTTS",
-                    "req_params": {
-                        "speaker": self._settings.voice,
-                        "audio_params": {"format": "pcm", "sample_rate": self.sample_rate},
-                    },
-                },
-            )
-            if (await _receive(socket))[:2] != (_SESSION_STARTED, session.session_id):
-                raise ValueError("Volcengine TTS session not acknowledged")
-            if timing:
-                timing("tts_session_started")
+            return socket, opened_at
         except BaseException:
             await socket.close()
             raise
+
+    async def _start_session(self, session: _Synthesis) -> None:
+        await _send(
+            session.socket,
+            _START_SESSION,
+            session.session_id,
+            {
+                "event": _START_SESSION,
+                "namespace": "BidirectionalTTS",
+                "req_params": {
+                    "speaker": self._settings.voice,
+                    "audio_params": {"format": "pcm", "sample_rate": self.sample_rate},
+                },
+            },
+        )
+        if (await _receive(session.socket))[:2] != (_SESSION_STARTED, session.session_id):
+            raise ValueError("Volcengine TTS session not acknowledged")
+
+    async def _open(self, context_id: str) -> _Synthesis:
+        """Claim an idle socket exclusively. Retry only before sending any text."""
+        if self._shutting_down:
+            raise asyncio.CancelledError
+        timing = self._timing_for(context_id)
+        # Take ownership before yielding. Overlapping contexts never share a reader.
+        socket, self._idle_socket = self._idle_socket, None
+        attempts = ("reused", "fallback") if socket is not None else ("fresh",)
+        for source in attempts:
+            if socket is None:
+                socket, opened_at = await self._connect(context_id, timing)
+            else:
+                opened_at = monotonic_ns()
+            session = _Synthesis(
+                socket,
+                str(uuid4()),
+                opened_at=opened_at,
+                timing=timing,
+                startup_buffer_bytes=self._startup_buffer_ms(context_id)
+                * 2
+                * self.sample_rate
+                // 1000,
+            )
+            try:
+                if source == "reused":
+                    if timing:
+                        timing("tts_reuse_started", context_id=context_id)
+                    if socket.state is not State.OPEN:
+                        raise ConnectionError("Idle TTS socket closed")
+                    # A half-open socket must not consume the full PCM receive deadline.
+                    async with asyncio.timeout(_REUSE_SESSION_TIMEOUT):
+                        await self._start_session(session)
+                else:
+                    await self._start_session(session)
+            except (OSError, TimeoutError, WebSocketException, ValueError) as exc:
+                await socket.close()
+                if source != "reused" or self._shutting_down:
+                    raise
+                if timing:
+                    timing("tts_reuse_failed", failure=type(exc).__name__)
+                logger.info(
+                    "volcengine_tts context={} event=reconnect error={}",
+                    context_id,
+                    type(exc).__name__,
+                )
+                socket = None
+                continue
+            except BaseException:
+                await socket.close()
+                raise
+            break
+        if self._shutting_down:
+            await socket.close()
+            raise asyncio.CancelledError
+        if timing:
+            timing("tts_session_started", connection=source)
+        logger.info(
+            "volcengine_tts context={} event=session_started connection={}", context_id, source
+        )
         self._sessions[context_id] = session
         session.receiver = self.create_task(self._receive_audio(context_id, session))
+        self._track_connection_task(session.receiver)
         return session
+
+    def _track_connection_task(self, task: asyncio.Task) -> None:
+        # A receiver can still be closing its socket after removing its audio context.
+        self._connection_tasks.add(task)
+        task.add_done_callback(self._connection_tasks.discard)
 
     def _startup_buffer_ms(self, context_id: str) -> int:
         """Return how much synthesized speech to collect before playback for this context."""
@@ -192,6 +268,7 @@ class VolcengineTTSService(TTSService):
         buffered: list[TTSAudioRawFrame] = []
         buffering = session.startup_buffer_bytes > 0
         first_audio_at = None
+        completed = False
 
         async def release_buffer(reason: str):
             nonlocal buffering
@@ -230,6 +307,7 @@ class VolcengineTTSService(TTSService):
                     if session.timing and not session.audio_bytes:
                         session.timing("tts_no_audio")
                     self._log_synthesis_end(context_id, session)
+                    completed = True
                     break
                 if event == _AUDIO and payload:
                     received_at = monotonic_ns()
@@ -270,8 +348,23 @@ class VolcengineTTSService(TTSService):
         finally:
             if self._sessions.get(context_id) is session:
                 self._sessions.pop(context_id)
-                await self.remove_audio_context(context_id)
-            await session.socket.close()
+                # Only the owner of a normally drained session may return its socket.
+                reusable = (
+                    self._reuse_connection
+                    and not self._shutting_down
+                    and completed
+                    and session.finishing
+                    and session.audio_bytes > 0
+                    and self._idle_socket is None
+                    and session.socket.state is State.OPEN
+                )
+                if reusable:
+                    self._idle_socket = session.socket
+                try:
+                    await self.remove_audio_context(context_id)
+                finally:
+                    if not reusable:
+                        await session.socket.close()
 
     def _log_synthesis_end(
         self, context_id: str, session: _Synthesis, failure: Exception | None = None
@@ -370,14 +463,16 @@ class VolcengineTTSService(TTSService):
             await self._close_synthesis(session)
 
     async def _close_synthesis(self, session: _Synthesis):
-        if not session.finishing:
-            with suppress(OSError, TimeoutError, WebSocketException):
-                await asyncio.wait_for(
-                    _send(session.socket, _CANCEL_SESSION, session.session_id), timeout=0.25
-                )
-        if session.receiver and not session.receiver.done():
-            await self.cancel_task(session.receiver)
-        await session.socket.close()
+        try:
+            if not session.finishing:
+                with suppress(OSError, TimeoutError, WebSocketException):
+                    await asyncio.wait_for(
+                        _send(session.socket, _CANCEL_SESSION, session.session_id), timeout=0.25
+                    )
+            if session.receiver and not session.receiver.done():
+                await self.cancel_task(session.receiver)
+        finally:
+            await session.socket.close()
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         self._close_interrupted_sessions_in_background = bool(
@@ -396,8 +491,7 @@ class VolcengineTTSService(TTSService):
             session = self._sessions.pop(context_id, None)
             if session is not None:
                 task = self.create_task(self._close_synthesis(session), f"close-{context_id}")
-                self._closing_sessions.add(task)
-                task.add_done_callback(self._closing_sessions.discard)
+                self._track_connection_task(task)
         else:
             await self._close_session(context_id)
 
@@ -408,19 +502,29 @@ class VolcengineTTSService(TTSService):
     async def stop(self, frame: EndFrame):
         """Release synthesis sessions when the pipeline stops."""
         await super().stop(frame)
-        for context_id in tuple(self._sessions):
-            await self._close_session(context_id)
+        await self._disconnect()
 
     async def cancel(self, frame: CancelFrame):
         """Release synthesis sessions when the pipeline is cancelled."""
         await super().cancel(frame)
+        await self._disconnect()
+
+    async def _disconnect(self) -> None:
+        self._shutting_down = True
+        socket, self._idle_socket = self._idle_socket, None
         for context_id in tuple(self._sessions):
             await self._close_session(context_id)
+        if socket is not None:
+            try:
+                if socket.state is State.OPEN:
+                    with suppress(OSError, TimeoutError, WebSocketException):
+                        await asyncio.wait_for(_send(socket, _FINISH_CONNECTION), timeout=0.25)
+            finally:
+                await socket.close()
+        if self._connection_tasks:
+            await asyncio.gather(*self._connection_tasks, return_exceptions=True)
 
     async def cleanup(self):
         """Close all provider connections."""
-        for context_id in tuple(self._sessions):
-            await self._close_session(context_id)
-        if self._closing_sessions:
-            await asyncio.gather(*self._closing_sessions)
+        await self._disconnect()
         await super().cleanup()

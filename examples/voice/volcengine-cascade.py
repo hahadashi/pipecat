@@ -508,7 +508,11 @@ async def run_bot(
     )
     voice_key = os.environ["VOLCENGINE_VOICE_API_KEY"]
     stt = VolcengineSTTService(api_key=voice_key)
-    speaker = os.environ["VOLCENGINE_TTS_SPEAKER"]
+    tts_options = dict(
+        api_key=voice_key,
+        speaker=os.environ["VOLCENGINE_TTS_SPEAKER"],
+        reuse_connection=os.getenv("VOLCENGINE_TTS_REUSE_CONNECTION", "1") == "1",
+    )
     llm = RoutingLLM(
         api_key=os.environ["ARK_API_KEY"],
         base_url=ARK_URL,
@@ -569,7 +573,7 @@ async def run_bot(
             queue_investigation_speech,
             track_confirms_playback=isinstance(output, SmallWebRTCOutputTransport),
         )
-        tts = InvestigationTTS(assistant_aggregator, api_key=voice_key, speaker=speaker)
+        tts = InvestigationTTS(assistant_aggregator, **tts_options)
         user_aggregator = InvestigationUserAggregator(context, user_params, assistant_aggregator)
         llm.add_event_handler("on_before_push_frame", assistant_aggregator.observe_llm_output)
         harnesses = {
@@ -608,7 +612,7 @@ async def run_bot(
         assistant_aggregator.latency_call_id = call_id
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
     else:
-        tts = VolcengineTTSService(api_key=voice_key, speaker=speaker)
+        tts = VolcengineTTSService(**tts_options)
         user_aggregator = LLMUserAggregator(context, params=user_params)
         assistant_aggregator = LLMAssistantAggregator(context, _realtime_service_mode=False)
 

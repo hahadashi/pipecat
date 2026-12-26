@@ -63,7 +63,7 @@ flowchart TD
 | --- | --- | --- |
 | ASR | 豆包实时识别，JSON WebSocket | `seed-asr-realtime-2.0`，16 kHz PCM，`delay=low`，`server_vad`，静音阈值 800 ms。 |
 | LLM | 火山方舟，北京区 OpenAI 兼容 Chat Completions | `deepseek-v4-1-flash-economy-261017`，流式输出，深度思考关闭。 |
-| TTS | 豆包双向流式合成，二进制 WebSocket | `seed-tts-2.0` 资源，配置 2.0 音色，24 kHz PCM，每次助手回复一个合成会话。 |
+| TTS | 豆包双向流式合成，二进制 WebSocket | `seed-tts-2.0` 资源，配置 2.0 音色，24 kHz PCM，每次回复独立合成会话，[同一通话内复用连接](#同一通话内复用连接)。 |
 
 接口参考　[豆包实时 ASR](https://docs.volcengine.com/docs/doubao-voice/real-time-speech-recognition?lang=zh) · [豆包双向 TTS](https://docs.volcengine.com/docs/doubao-voice/bidirectional-streaming-text-to-speech-websocket?lang=zh) · [方舟 OpenAI 兼容接入](https://docs.volcengine.com/docs/ark/compatible-with-openai-sdk?lang=zh) · [DeepSeek 模型说明](https://console.volcengine.com/ark/region%3Acn-beijing/docs/deepseek-v4-1-flash)
 
@@ -251,6 +251,21 @@ flowchart TD
 ## 文本与合成如何流动
 
 方舟持续返回增量。启用同轮多项委派且当前输入满足路由条件时，`route_starts` 先收齐响应，检查后续是否出现工具调用。普通回答也会等待。前台重述可走流式路径，程序生成的批量受理回执直接送入下游。Pipecat 用 `SENTENCE` 聚合可见文本，确认句子边界后以 `TaskRequest` 逐段提交，末尾残句在回复结束时刷新。调查直读另按中文句界和分号切段。一次回复内各段共用同一合成会话，送完文本后发送 `FinishSession` 并收取尾部音频。
+
+### 同一通话内复用连接
+
+4.5.1 由每通电话独有的 [VolcengineTTSService](../../src/pipecat/services/volcengine/tts.py) 管理，普通回答、欢迎语、回执和调查汇报共用这套逻辑。默认开启 `VOLCENGINE_TTS_REUSE_CONNECTION=1`。按[豆包双向流式协议](https://docs.volcengine.com/docs/doubao-voice/websocket-bidirectional-streaming-v3?lang=zh)，连接确认与合成会话确认分开处理。
+
+| 时机 | 连接和会话的处理 |
+| --- | --- |
+| 首次合成或没有可用连接 | 建立 WebSocket，发送 `StartConnection`，收到 `ConnectionStarted` 后进入会话。 |
+| 开始新回复 | 独占取走空闲连接。每次用新的会话 ID 发送 `StartSession`，校验 `SessionStarted` 和 ID 后才发正文。重叠合成单独建连，音频按会话 ID 隔离。 |
+| 正常收尾 | 发出 `FinishSession`、收到音频且读到匹配的 `SessionFinished` 后，才把仍然开启的连接放回空闲位。每通最多保留一条，多出的连接关闭。用户侧开播和播完仍由输出链路判定。 |
+| 复用失败 | 旧连接已关闭、会话确认异常或等待超过 3 秒时，丢弃旧连接，仅在正文发送前新建连接再试一次。连接关闭与新建耗时另计。发送正文后不自动重发，避免重复播报。 |
+| 打断、异常或无声 | 合成尚未正常结束就被打断时，撤销该会话并关闭连接。接收异常或无音频也不回收。已经正常结束的合成若仅剩本地音频，照常清理播放队列。 |
+| 挂断 | 阻止再开会话，关闭运行中的连接，向仍开启的空闲连接尝试发送 `FinishConnection` 后关闭，等待接收与清理协程退出。 |
+
+连接按需建立，未提前发起 `StartSession`。语音识别、前台放行、分句、调查首播缓冲和 WebRTC 打断规则保持原样。详见[连接复用对照](LATENCY.md#连接复用对照)。
 
 ### 首播计时
 

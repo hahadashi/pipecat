@@ -22,7 +22,7 @@ CASES = {
 }
 
 
-async def run(rounds, cases, route):
+async def run(rounds, cases, route, reuse_connection=True, gap_seconds=0):
     """Exercise the same foreground routing and synthesis code without starting the server."""
     from dotenv import load_dotenv
     from loguru import logger
@@ -72,7 +72,9 @@ async def run(rounds, cases, route):
         llm.investigation = manager
         processors.append(llm)
     tts = app["VolcengineTTSService"](
-        api_key=os.environ["VOLCENGINE_VOICE_API_KEY"], speaker=os.environ["VOLCENGINE_TTS_SPEAKER"]
+        api_key=os.environ["VOLCENGINE_VOICE_API_KEY"],
+        speaker=os.environ["VOLCENGINE_TTS_SPEAKER"],
+        reuse_connection=reuse_connection,
     )
     worker = PipelineWorker(Pipeline([*processors, tts]), enable_rtvi=False)
     runner = WorkerRunner(handle_sigint=False)
@@ -102,6 +104,8 @@ async def run(rounds, cases, route):
     try:
         await asyncio.wait_for(ready.wait(), 10)
         for turn, name in enumerate(cases * rounds, 1):
+            if turn > 1 and gap_seconds:
+                await asyncio.sleep(gap_seconds)
             stopped.clear()
             received.clear()
             if name == "fixed":
@@ -131,11 +135,15 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--rounds", type=int, choices=range(1, 21), default=1)
     parser.add_argument("--route", choices=("buffered", "stream"), default="buffered")
+    parser.add_argument("--connection", choices=("fresh", "reuse"), default="reuse")
+    parser.add_argument("--gap-seconds", type=int, default=0, help="Idle time between responses")
     parser.add_argument("--case", choices=CASES, action="append")
     parser.add_argument(
         "--live", action="store_true", help="Send real requests to Volcengine (billable)"
     )
     args = parser.parse_args()
+    if args.gap_seconds < 0:
+        parser.error("--gap-seconds must be non-negative")
     cases = args.case or list(CASES)
     if not args.live:
         print(
@@ -145,7 +153,9 @@ def main():
             print(name, CASES[name])
         return
     try:
-        asyncio.run(run(args.rounds, cases, args.route))
+        asyncio.run(
+            run(args.rounds, cases, args.route, args.connection == "reuse", args.gap_seconds)
+        )
     except Exception as exc:
         parser.exit(
             1, f"Probe failed ({type(exc).__name__}). Check environment and timing events.\n"

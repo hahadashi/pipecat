@@ -345,6 +345,10 @@ async def test_run_bot_closes_investigations_without_finish_event(
 ):
     """A missing pipeline finish event still needs the runner's final cleanup."""
     setup, transport, call = offline_bot
+    if exit_path == "error":
+        monkeypatch.setenv("VOLCENGINE_TTS_REUSE_CONNECTION", "0")
+    else:
+        monkeypatch.delenv("VOLCENGINE_TTS_REUSE_CONNECTION", raising=False)
     started = asyncio.Event()
     stopped = asyncio.Event()
     handlers = {}
@@ -405,7 +409,9 @@ async def test_run_bot_closes_investigations_without_finish_event(
     if exit_path == "disabled":
         setup["InvestigationTTS"].assert_not_called()
         setup["VolcengineTTSService"].assert_called_once()
+        assert setup["VolcengineTTSService"].call_args.kwargs["reuse_connection"] is True
         return
+    assert setup["InvestigationTTS"].call_args.kwargs["reuse_connection"] is (exit_path != "error")
     registry = frontend.investigation.registry
     assert registry.closed and not registry.history and not registry.active_tasks()
     assert stopped.is_set()

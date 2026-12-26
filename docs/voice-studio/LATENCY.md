@@ -1,6 +1,8 @@
-# Voice Studio 4.5.0 首播耗时基线
+# Voice Studio 首播耗时基线与 TTS 连接复用
 
-[指标与排查](README.md#指标与排查) · [文本与合成](DESIGN.md#文本与合成如何流动) · [回归记录](PROGRESS.md#首播耗时基线回归)
+[指标与排查](README.md#指标与排查) · [文本与合成](DESIGN.md#文本与合成如何流动) · [连接复用对照](#连接复用对照) · [回归记录](PROGRESS.md#连接复用回归)
+
+## 4.5.0 基线范围
 
 2026-12-26，北京时间。以 `1897d85a5` 为代码基点，保留现有的连接策略、同轮多项委派保护、断句、启动缓冲和打断行为。当前有两组可复核的证据。
 
@@ -58,9 +60,30 @@
 - 初次固定文本探测因 Python 缺少默认证书路径在 TLS 验证阶段失败，单列 1 次。仅为测量进程指定本机受信任的 CA 文件，保持 TLS 校验。随后 18 条均收到首包。未改工作台配置。
 - P50、P95 使用升序第 `ceil(n × p)` 个观测值。样本不足 20 条时 P95 会落在最大值上，仅用于复核这次样本。各列独立取整。
 
+## 连接复用对照
+
+2026-12-26，基于 `a5f6d43af` 的 4.5.1 工作区。沿用上述音色、模型、输入和 `buffered` 路由，先运行复用组，再运行每次新建组。每组按固定文本、短答、故事的顺序运行 3 轮。两组共 18 次合成、12 次方舟推理。没有调用 Brave、GitHub 或后台调查。
+
+- **首次建连单列。** 每组第 1 条都是固定文本，都要新建连接。进入 TTS 到首包分别为复用组 3499 ms、新建组 4710 ms。
+- **后续 8 条逐组对照。** 复用组只在首次合成出现 `tts_connection_ack`，后续 8 条均为 `reused`，没有回退。新建组 9 条均为 `fresh`。两组均收到 9 条首包。
+- **空闲场景另测。** 独立运行固定文本 2 次，首条 3337 ms，停播后额外等待 35 秒，第二条仍复用成功，1297 ms 收到首包。单次观察不能确定云端闲置超时上限。
+
+下表为两组各自第 2 至第 9 条的均值，单位为毫秒。准备耗时从首段进入 TTS 到发出正文前。首包耗时从同一起点到第一包 PCM 返回，包含准备耗时。差值按取整前的数据计算。
+
+| 场景 | 每组样本 | 每次新建准备 | 复用准备 | 每次新建首包 | 复用首包 | 首包缩短 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: |
+| 固定文本 | 2 | 2465 | 511 | 3329 | 1258 | 2071 |
+| 短答 | 3 | 2609 | 492 | 3561 | 1232 | 2329 |
+| 故事 | 3 | 3507 | 494 | 4568 | 1511 | 3057 |
+| 全部后续回复 | 8 | 2910 | 497 | 3881 | 1343 | 2537 |
+
+复用后，合成准备平均缩短 2412 ms，其中每次独立的会话确认仍需约 497 ms。进入 TTS 到首包均值下降 65.4%，P50 从 3529 ms 变为 1235 ms。发送正文到首包的均值也从 971 ms 变为 846 ms，这部分受网络和合成波动影响。新建组有一条故事耗时 6390 ms。两批依次采样，模型输出和网络均有变化，不能承诺每次都节省相同时间。
+
+**端到端读数仍需分开看。** 前台输入到首包，短答均值从 4574 ms 降到 3690 ms，故事从 6281 ms 升到 9828 ms。复用组第 6 条故事在原始首字到程序放行之间等待 21148 ms，进入 TTS 后 1235 ms 收到首包。计时不能进一步区分模型继续生成与网络等待。此次只改[连接生命周期](DESIGN.md#同一通话内复用连接)，没有改变前台路由或提前发起会话。真人通话的停说到开播、调查放行到音轨首帧待另测。
+
 ## 复现与核对
 
-在仓库根目录运行。原始事件与逐条结果仅存放在忽略目录 `log/voice-latency/4.5.0/`，文件名为 `buffered`、`stream`、`tls-failure` 的日志与 JSON，以及通话汇总 `reports.json`。新批次使用独立目录。
+在仓库根目录运行。原始事件与逐条结果仅存放在忽略目录 `log/voice-latency/4.5.0/`，文件名为 `buffered`、`stream`、`tls-failure` 的日志与 JSON，以及通话汇总 `reports.json`。4.5.1 对照在 `log/voice-latency/4.5.1/` 下，按 `fresh`、`reuse` 和 `idle` 分开存放。新批次使用独立目录。
 
 ```sh
 # 只检查输入和调用规模，不联网
@@ -75,14 +98,21 @@
 .venv/bin/python scripts/voice-studio/latency.py log/pipecat-volc-timing.log --call-id "$CALL_ID" --details
 ```
 
-以下命令显式使用计费服务，保持网络和音色一致。每条 `--live` 命令默认 1 轮，示例指定 3 轮，合计 6 次方舟推理、9 次 TTS。单测建连可加 `--case fixed`，每轮只调用一次 TTS。需要流式参考时单独运行 `--route stream`。记录实际路由，避免用开关推测路径。
+以下命令显式使用计费服务，保持网络和音色一致。默认 1 轮。下方两组各 3 轮，每组 6 次方舟推理、9 次 TTS。探测脚本使用 `--connection` 独立控制连接策略，缺省为 `reuse`，复现 4.5.0 时指定 `fresh`。单测建连可加 `--case fixed`，每轮只调用一次 TTS。需要流式参考时单独运行 `--route stream`。记录实际路由，避免用开关推测路径。
 
 ```sh
 dir="log/voice-latency/$(date +%Y%m%d-%H%M%S)"
 mkdir -p "$dir"
-.venv/bin/python -B scripts/voice-studio/latency-probe.py --live --rounds 3 --route buffered > "$dir/buffered.log"
-.venv/bin/python scripts/voice-studio/latency.py "$dir/buffered.log" --details > "$dir/buffered.json"
+for mode in reuse fresh; do
+  .venv/bin/python -B scripts/voice-studio/latency-probe.py --live --rounds 3 --route buffered --connection "$mode" > "$dir/$mode.log"
+  .venv/bin/python scripts/voice-studio/latency.py "$dir/$mode.log" --by-connection --details > "$dir/$mode.json"
+done
+
+# 可选，额外两次固定文本合成，中间空闲 35 秒
+.venv/bin/python -B scripts/voice-studio/latency-probe.py --live --case fixed --rounds 2 --gap-seconds 35 --connection reuse > "$dir/idle.log"
 ```
+
+复算表格时取两份 JSON 中 `samples` 下 `turn > 1` 的记录，对 `tts_setup_ms` 与 `tts_to_pcm_ms` 分别求均值。直接看 `fresh` 的分组汇总会包含首条。
 
 本机若复现相同的 CA 路径问题，可在确认系统证书文件有效后，给上述探测命令单独加前缀 `SSL_CERT_FILE=/etc/ssl/cert.pem`。不同电脑按本机信任库配置。
 
@@ -93,4 +123,5 @@ mkdir -p "$dir"
 3. `llm_raw_first_text`、`llm_first_sentence`、`llm_stream_end` 和 `llm_route_released` 区分原始首字、首句、正常结束和下游可见首文本。没有提前断句时首句标为 `boundary=eof`。用 `tts_text_ready` 核对真正开始处理首段的时刻，工具参数和被保护逻辑拦下的内容不可当作可播文本。
 4. `tts_connect_started → tts_connect_ready → tts_connection_ack → tts_session_started` 分解建连。`tts_first_text_sending → tts_first_pcm_received → tts_audio_released → tts_pipeline_audio` 区分发送、收到首包、启动缓冲放行和首包进入输出管道。同一回复内多段只取各事件首次发生时间。
 5. `started` 只代表已开始交付。开播后被打断仍有首播耗时。`probe` 仅到音频管线，保留首包指标。纯工具、等待回执、失败、无声、首帧前打断、暂存和不完整记录分别计数，不进入成功时延分布。各指标独立报告样本数，缺失或时间顺序相反时不补零。流式读稿可能早于完整结论就绪或 Worker 退出。
-6. 下一次真人复测分开记录短答、长故事、同轮多项委派回执、同轮直读、插话后重述和首帧前重试。核对接话、汇报放行和音轨首帧。连接复用、预热和普通回答提前放行均未在本阶段实施。
+6. 使用 `--by-connection` 查看 `tts_session_started.connection`。复用成功时，`session_ack_ms` 从 `tts_reuse_started` 起算，没有建连与连接确认样本。回退时 `reuse_failure_ms` 包含旧连接处置时间，`session_ack_ms` 仅记录新连接上的会话确认，`tts_setup_ms` 覆盖整个过程。旧日志或未确认会话归入 `unknown`。
+7. 下一次真人复测分开记录短答、长故事、同轮多项委派回执、同轮直读、插话后重述和首帧前重试。核对接话、汇报放行和音轨首帧。分开统计首次建连、成功复用与重连。

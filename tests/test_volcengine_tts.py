@@ -25,10 +25,8 @@ from pipecat.workers.runner import WorkerRunner
 @pytest.mark.asyncio
 async def test_tts_opens_without_a_pong_deadline():
     service = tts.VolcengineTTSService(api_key="test", speaker="test")
+    service._sample_rate = 24000
     socket = AsyncMock()
-
-    def avoid_starting_receiver(coroutine):
-        coroutine.close()
 
     with (
         patch.object(tts, "connect_voice", new=AsyncMock(return_value=socket)) as connect,
@@ -40,40 +38,25 @@ async def test_tts_opens_without_a_pong_deadline():
                 side_effect=[
                     (tts._CONNECTION_STARTED, "connection", b""),
                     (tts._SESSION_STARTED, "session", b""),
+                    (tts._SESSION_FINISHED, "session", b""),
                 ]
             ),
         ),
-        patch.object(service, "create_task", side_effect=avoid_starting_receiver),
+        patch.object(service, "create_task", side_effect=asyncio.create_task),
+        patch.object(service, "remove_audio_context", new=AsyncMock()),
     ):
-        await service._open("report")
+        session = await service._open("report")
+        await session.receiver
 
     assert connect.await_args.kwargs == {"ping_timeout": None}
     await service.cleanup()
 
 
-class UnfinishedReceiver(AssertionError):
-    """The runner returned while the synthesis receiver was still closing."""
-
-
 @pytest.mark.asyncio
-@pytest.mark.parametrize(
-    "slow_close",
-    [
-        pytest.param(False, id="immediate"),
-        pytest.param(
-            True,
-            id="slow-socket",
-            marks=pytest.mark.xfail(
-                strict=True,
-                raises=UnfinishedReceiver,
-                reason="The session is removed before the receiver finishes closing its socket.",
-            ),
-        ),
-    ],
-)
+@pytest.mark.parametrize("slow_close", [False, True], ids=["immediate", "slow-socket"])
 async def test_greeting_receiver_finishes_before_runner_exits(slow_close):
     """Hang up as the provider finishes the greeting and closes its socket."""
-    service = tts.VolcengineTTSService(api_key="offline", speaker="offline")
+    service = tts.VolcengineTTSService(api_key="offline", speaker="offline", reuse_connection=False)
     worker = PipelineWorker(Pipeline([service]), enable_rtvi=False)
     runner = WorkerRunner(handle_sigint=False)
     await runner.add_workers(worker)
@@ -123,8 +106,7 @@ async def test_greeting_receiver_finishes_before_runner_exits(slow_close):
                 if receiver is not None:
                     await asyncio.wait_for(asyncio.gather(receiver, return_exceptions=True), 1)
     assert receiver is not None and "_receive_audio" in receiver.get_name()
-    if pending:
-        raise UnfinishedReceiver(receiver.get_name())
+    assert not pending
 
 
 @pytest.mark.asyncio

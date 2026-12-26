@@ -26,6 +26,7 @@ INTERVALS = {
     "ws_connect": ("tts_connect_started", "tts_connect_ready"),
     "connection_ack": ("tts_connect_ready", "tts_connection_ack"),
     "session_ack": ("tts_connection_ack", "tts_session_started"),
+    "reuse_failure": ("tts_reuse_started", "tts_reuse_failed"),
     "tts_setup": ("tts_text_ready", "tts_first_text_sending"),
     "first_send": ("tts_first_text_sending", "tts_first_text_sent"),
     "send_to_pcm": ("tts_first_text_sending", "tts_first_pcm_received"),
@@ -78,6 +79,7 @@ def _sample(events, task):
         outcome = "tool_only"
     else:
         outcome = next((v for k, v in ENDINGS.items() if k in times), outcome)
+    connection = events.get("tts_session_started", {}).get("connection")
     metrics = {}
     if start:
         for key in ("speech_to_playout_ms", "before_llm_ms", "first_input_to_text_ms"):
@@ -88,6 +90,8 @@ def _sample(events, task):
         if not start:
             outcome = "probe"
         for key, (a, b) in INTERVALS.items():
+            if key == "session_ack" and connection == "reused":
+                a = "tts_reuse_started"
             if a in times and b in times and times[a] <= times[b]:
                 metrics[key + "_ms"] = round((times[b] - times[a]) / 1e6, 3)
     route = events.get("llm_request_started", {}).get("route", "direct")
@@ -95,6 +99,7 @@ def _sample(events, task):
         group=f"{mode}/{route}",
         outcome=outcome,
         metrics=metrics,
+        **({"connection": connection} if connection in ("fresh", "reused", "fallback") else {}),
         **{
             k: first[k] for k in ("call_id", "reply_id", "turn", "version", "attempt") if k in first
         },
@@ -152,11 +157,14 @@ def read_samples(lines, *, call_id=None, since=None, until=None, legacy=False):
     return samples
 
 
-def summarize(samples):
+def summarize(samples, *, by_connection=False):
     """Report each metric's own denominator and observed nearest-rank percentiles."""
     by_group = defaultdict(list)
     for sample in samples:
-        by_group[sample["group"]].append(sample)
+        group = sample["group"]
+        if by_connection:
+            group += "/" + sample.get("connection", "unknown")
+        by_group[group].append(sample)
     report = {}
     for name, rows in by_group.items():
         series = defaultdict(list)
@@ -187,6 +195,9 @@ def main():
     group.add_argument("--call-id")
     group.add_argument("--legacy-reports", action="store_true", help="Only pre-4.5 report events")
     parser.add_argument("--details", action="store_true")
+    parser.add_argument(
+        "--by-connection", action="store_true", help="Split fresh, reused and fallback sessions"
+    )
     args = parser.parse_args()
     with args.log.open(encoding="utf-8", errors="replace") as lines:
         samples = read_samples(
@@ -198,7 +209,7 @@ def main():
         )
     if not samples:
         parser.error("No matching timings. For historical investigation logs use --legacy-reports.")
-    result = {"groups": summarize(samples)}
+    result = {"groups": summarize(samples, by_connection=args.by_connection)}
     if args.details:
         result["samples"] = samples
     print(json.dumps(result, indent=2, ensure_ascii=False))

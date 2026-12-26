@@ -71,7 +71,7 @@
   tests/test_volcengine_brave.py tests/test_volcengine_brave_api.py tests/test_volcengine_web_evidence.py tests/test_volcengine_web_analysis.py \
   tests/test_volcengine_web_benchmark.py tests/test_volcengine_resume.py tests/test_volcengine_revise.py \
   tests/test_volcengine_output_guard.py tests/test_volcengine_routing.py tests/test_volcengine_targets.py \
-  tests/test_volcengine_investigations.py tests/test_volcengine_playback.py tests/test_volcengine_tts.py tests/test_volcengine_latency.py \
+  tests/test_volcengine_investigations.py tests/test_volcengine_playback.py tests/test_volcengine_tts.py tests/test_volcengine_tts_reuse.py tests/test_volcengine_latency.py \
   tests/test_volcengine_replay.py tests/test_volcengine_admission.py tests/test_volcengine_registry.py \
   tests/test_volcengine_request_tracker.py tests/test_volcengine_intent_arbitration.py \
   tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
@@ -82,6 +82,7 @@
   tests/test_context_aggregators_universal.py
 ```
 
+- [TTS 连接复用回归](../../tests/test_volcengine_tts_reuse.py)核对同通话跨回复重新建会话、跨通话和重叠上下文隔离、旧音频丢弃、打断与挂断清理。模拟旧连接失效，验证只在正文发送前重连一次。对照 `--connection fresh` 与 `--connection reuse` 时，两组首条冷启动单列。
 - [首播计时回归](../../tests/test_volcengine_latency.py)模拟模型增量、云端握手和音频，核对路由前后、缺失阶段、首帧前重试和跨通话隔离。日常回归只用离线数据。需要真实云端测量时另按[复现说明](LATENCY.md#复现与核对)执行。
 - [等待队列回归](../../tests/test_volcengine_investigation_queue.py)检查同轮与跨轮顺序、容量、异常回滚、首帧和 Worker 退出的先后顺序、取消清理与挂断。排队期间保留受理编号和目标，不得提前运行 Harness。用[积压回归](../../tests/test_volcengine_investigation_backlog.py)分别核对执行退出、报告预留、暂停重播、工作台快照和首帧后的通道互斥。
 - [委派反馈回归](../../tests/test_volcengine_delegation_feedback.py)使用固定的模型流式输出，经过原生工具调度和前台聚合器，对照模型输入、真实回执、任务表和 TTS 合成请求。搭配[取消问句和挂断测试](PROGRESS.md#423-通话复测与回归)执行。默认命令中已知失败按具体异常标记 `xfail(strict=True)`。用 `--runxfail` 直接检查失败，修复后移除相应标记，保留断言。

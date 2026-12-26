@@ -24,7 +24,7 @@
 | 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
 | 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 36 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 37 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
 
 若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
 
@@ -35,6 +35,7 @@
 | `ARK_API_KEY` | 火山方舟文本模型凭证。 |
 | `VOLCENGINE_VOICE_API_KEY` | 已开通 ASR 和 TTS 的豆包语音凭证。 |
 | `VOLCENGINE_TTS_SPEAKER` | 可用的豆包 TTS 2.0 音色 ID。 |
+| `VOLCENGINE_TTS_REUSE_CONNECTION` | 可选。缺省为 `1`，同一通电话在不同回复间复用一条空闲的豆包 TTS 连接。每次回复仍新开合成会话。设为 `0` 并重启可恢复每次新建连接。 |
 | `VOLCENGINE_VOICE_PROXY` | 可选。仅用于豆包 ASR 和 TTS 的显式代理，使用代理需要 `websockets` 15 或更新版本。留空时直连。曾在本机使用 `http://127.0.0.1:7897` 解决域名解析问题，实际端口以本机代理配置为准。 |
 | `BRAVE_API_KEY` | 可选。Brave 网页搜索凭证。留空跳过搜索。 |
 | `BRAVE_PROXY` | 可选。供 Brave 的 npm 安装、Node.js 搜索和 Python 直连 API 使用。填写完整的 HTTP 或 HTTPS 代理地址。 |
@@ -132,7 +133,7 @@ mkdir -p log
 
 ## 指标与排查
 
-**定位首播慢。** 参见 [4.5.0 首播基线与复现命令](LATENCY.md)。运行 `.venv/bin/python scripts/voice-studio/latency.py log/pipecat-volc-timing.log --details` 可离线汇总加载 4.5.0 后的通话。使用 `--call-id` 筛选单通电话。历史调查可用 `--legacy-reports` 单独复算。固定输入的[隔离测量](../../scripts/voice-studio/latency-probe.py)默认只预览，显式传入 `--live` 才请求云端。
+**定位首播慢。** 参见 [4.5.0 首播基线与 4.5.1 连接复用对照](LATENCY.md)。运行 `.venv/bin/python scripts/voice-studio/latency.py log/pipecat-volc-timing.log --details` 可离线汇总加载 4.5.0 后的通话。使用 `--call-id` 筛选单通电话，加 `--by-connection` 区分新建（`fresh`）、复用（`reused`）、复用失败后重连（`fallback`）和缺少会话标记（`unknown`）。历史调查可用 `--legacy-reports` 单独复算。固定输入的[隔离测量](../../scripts/voice-studio/latency-probe.py)默认只预览，显式传入 `--live` 才请求云端。
 
 [任务注册表](DESIGN.md#会话内轻量历史归档)在通话内保留最多 10 条已退出调查的只读快照。默认单任务下用 `manager.registry.current` 查询当前调查，用 `manager.registry.history` 查看历史。当前记录的 `delivery` 保存待播稿和重试状态。历史只复制退出当时的交付尝试号、播放状态和无音频次数等值。用户插话和调查执行结束都不会单独触发归档。历史不自动加入前台模型上下文，挂断后排查仍需查看本地日志。
 
@@ -157,9 +158,9 @@ VOLCENGINE_TASK_CONFIRMATION_MODE=off
 | 工作台「接话」 | 本地 VAD 确认停顿，减去确认停顿所需的静音时间，到服务端开始送出回复音频。属于近似值，浏览器播放缓冲和实际扬声器出声时间在该测量范围之外。 |
 | 「LLM 首文本」 | 从这轮的模型输入到首段可见文本。如果模型先调用工具再输出正文，这项也包含等待工具和再次推理的时间。 |
 | 「TTS 首包」 | 从首段文字发往豆包 TTS，到第一包 PCM 返回。会话建立和等待首段可合成文本发生在计时开始前。 |
-| `voice_latency` | 以 `call_id`、`reply_id` 关联一次回复。`raw_to_route_ms` 包含模型首字后继续生成的等待，`tts_setup_ms` 包含首段进入 TTS 后建连和协议确认，`send_to_pcm_ms` 对应页面首包。后台另查 `ready_to_release_ms` 和 `release_to_start_ms`。 |
+| `voice_latency` | 以 `call_id`、`reply_id` 关联一次回复。`raw_to_route_ms` 包含模型首字后继续生成的等待，`tts_setup_ms` 从首段进入 TTS 计到发送正文前，包含实际发生的建连、重试和会话确认，`send_to_pcm_ms` 对应页面首包。后台另查 `ready_to_release_ms` 和 `release_to_start_ms`。 |
 | `cloud_speech_stop` → `asr_final` | 通过日志时间戳比较收到云端判停和收到定稿的间隔。 |
-| `llm_first_text` → `tts_first_audio` | 普通回复从出字到首帧音频进入管道，包括句子聚合、连接建立和合成。直接汇报另看 `report_text_to_tts` 与 `tts_buffered_audio_released`。 |
+| `llm_first_text` → `tts_first_audio` | 普通回复从出字到首帧音频进入管道，包括句子聚合、连接与会话准备和合成。直接汇报另看 `report_text_to_tts` 与 `tts_buffered_audio_released`。 |
 | `volcengine_tts ... event=startup_buffer_release` | 记录开播前实际攒到的 PCM 时长，以及从收到首包到缓冲放行的额外等待。 |
 | `smallwebrtc_audio ... event=tts_playout_underrun` | 服务端音轨已经开始发送语音，队列见底至少 50 ms 后恢复供给。 |
 | `volcengine_tts ... event=synthesis_end` | `completed` 表示是否收到豆包合成完成事件。`last_audio_age_ms` 是结束时距离最后一包音频的时间，`audio_ms` 是累计收到的音频时长，`max_packet_gap_ms` 是本次 PCM 包的最大到达间隔。断连时记录本地与对端的关闭码、原因和关闭发起方。 |
