@@ -29,15 +29,28 @@ _LEAD = re.compile(
 )
 
 
-def _excerpt(request: str) -> str:
+def _clean(request: str) -> str:
     text = unicodedata.normalize("NFKC", request)
     text = "".join(" " if unicodedata.category(c).startswith("C") else c for c in text)
-    text = " ".join(text.split()).strip(" ,。.!?")
-    text = _LEAD.sub("", text) or text
+    return " ".join(text.split())
+
+
+def _bound(text: str) -> str:
     # The distinguishing detail can be at either end of a long delegation.
     if len(text) > TOPIC_LIMIT:
         text = text[: TOPIC_LIMIT - 21] + "…" + text[-20:]
     return text
+
+
+def request_excerpt(request: str) -> tuple[str, bool]:
+    """Bound the literal admission text without guessing an intent or dropping its lead."""
+    text = _clean(request)
+    return _bound(text), len(text) > TOPIC_LIMIT
+
+
+def _excerpt(request: str) -> str:
+    text = _clean(request).strip(" ,。.!?")
+    return _bound(_LEAD.sub("", text) or text)
 
 
 @dataclass(frozen=True, slots=True)

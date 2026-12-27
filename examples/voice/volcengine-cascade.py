@@ -58,6 +58,7 @@ from volcengine_investigation_routing import (
     multi_task_changes,
     restrict_changes,
     task_confirmation_mode,
+    task_snapshot_mode,
 )
 from volcengine_investigations import (
     INVESTIGATION_REPORT_TEXT_TYPE,
@@ -438,6 +439,11 @@ class RoutingLLM(GuardedLLM):
             and isinstance(messages[0].get("content"), str)
         ):
             enable_parallel_starts(params, max_queued=self.investigation.max_queued)
+        if (
+            not self._report_playback
+            and getattr(self.investigation, "snapshot_mode", "off") != "off"
+        ):
+            self.investigation.apply_task_snapshot(params)
         confirmation = getattr(self.investigation, "confirmation", None)
         if confirmation and self.investigation.inference_current():
             self._confirmation_request.set(confirmation.configure(params, change_blocker=blocker))
@@ -602,6 +608,7 @@ async def run_bot(
             harnesses,
             max_concurrent=max_concurrent,
             confirmation_mode=confirmation_mode,
+            snapshot_mode=task_snapshot_mode(os.environ),
             multi_task_changes=allow_changes,
             parallel_starts=parallel,
             max_queued=investigation_queue_capacity(os.environ, parallel_starts=parallel),
@@ -1063,9 +1070,10 @@ async def load_tools(*, definitions=None):
             parallel = multi_start_enabled(os.environ, capacity=capacity, confirmation=mode)
             reports = investigation_report_capacity(os.environ)
             logger.info(
-                "Voice studio investigation_capacity={} confirmation_mode={} multi_task_changes={} parallel_starts={} max_queued={} max_pending_reports={}",
+                "Voice studio investigation_capacity={} confirmation_mode={} snapshot_mode={} multi_task_changes={} parallel_starts={} max_queued={} max_pending_reports={}",
                 capacity,
                 mode,
+                task_snapshot_mode(os.environ),
                 int(multi_task_changes(os.environ)),
                 int(parallel),
                 investigation_queue_capacity(os.environ, parallel_starts=parallel),

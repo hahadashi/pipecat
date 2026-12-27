@@ -14,7 +14,7 @@ from contextvars import ContextVar
 from copy import deepcopy
 from dataclasses import dataclass
 from datetime import UTC, datetime
-from time import monotonic
+from time import monotonic, perf_counter_ns
 from uuid import uuid4
 
 from loguru import logger
@@ -87,6 +87,7 @@ if __package__:
         SingleConfirmation,
     )
     from .volcengine_task_definition import SPOKEN_REPORT_STYLE, delegation_tool
+    from .volcengine_task_snapshot import PlaybackSummary, TaskSnapshot
     from .volcengine_task_topics import observe_proposal
 else:
     import volcengine_investigation_harness as investigation_harness
@@ -118,6 +119,7 @@ else:
         SingleConfirmation,
     )
     from volcengine_task_definition import SPOKEN_REPORT_STYLE, delegation_tool
+    from volcengine_task_snapshot import PlaybackSummary, TaskSnapshot
     from volcengine_task_topics import observe_proposal
 
 INVESTIGATION_REPORT_TEXT_TYPE = "investigation-report"
@@ -1252,6 +1254,7 @@ class InvestigationManager:
         *,
         max_concurrent: int = 1,
         confirmation_mode: str = "off",
+        snapshot_mode: str = "off",
         multi_task_changes: bool = True,
         parallel_starts: bool = False,
         max_queued: int = 0,
@@ -1265,6 +1268,7 @@ class InvestigationManager:
             harnesses: Registered task types, with a fresh worker per invocation.
             max_concurrent: Number of open investigations allowed on this call.
             confirmation_mode: Enable single-question routing in dual mode.
+            snapshot_mode: Observe or attach read-only facts to eligible user requests.
             multi_task_changes: Allow changing one of several undelivered investigations.
             parallel_starts: Group independent starts from one foreground response.
             max_queued: Additional waiting places, disabled by default.
@@ -1272,6 +1276,8 @@ class InvestigationManager:
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
+        if snapshot_mode not in ("off", "observe", "enhance"):
+            raise ValueError("Unknown task snapshot mode")
         if confirmation_mode not in ("off", "single"):
             raise ValueError("Unknown task confirmation mode")
         if parallel_starts and (max_concurrent != 2 or confirmation_mode != "off"):
@@ -1300,7 +1306,9 @@ class InvestigationManager:
         aggregator.targets = self.targets
         self._generation = 0
         aggregator.tracker = RequestTracker.for_harnesses(harnesses)
-        aggregator.on_playback_finished = self._retire_finished
+        self.snapshot_mode = snapshot_mode
+        self._playback_summary = PlaybackSummary()
+        aggregator.on_playback_finished = self._playback_finished
         self.registry = aggregator.registry
         self._scheduler = InvestigationScheduler(
             self.registry,
@@ -1600,6 +1608,19 @@ class InvestigationManager:
             if not self.registry.current.execution_done
             else "investigation_delivery_pending"
         )
+
+    def _playback_finished(self, ref: InvestigationRef) -> None:
+        # Worker exit also checks retirement, but only this callback observes terminal audio.
+        if self.snapshot_mode != "off" and (entry := self.registry.get(ref)):
+            try:
+                self._playback_summary = self._playback_summary.record(entry)
+            except Exception as exc:
+                # Optional diagnostics must never hold a slot or publish incomplete totals.
+                self.snapshot_mode = "off"
+                logger.warning(
+                    "investigation event=task_snapshot_disabled error={}", type(exc).__name__
+                )
+        self._retire_finished(ref)
 
     def _retire_finished(self, ref: InvestigationRef) -> None:
         """Worker exit and playback completion can arrive in either order."""
@@ -2034,6 +2055,66 @@ class InvestigationManager:
             state = "正在执行。"
         return state + self._aggregator.playback_hint(entry.ref, parallel=self.parallel_starts)
 
+    def apply_task_snapshot(self, params: dict) -> None:
+        """Augment a fresh user request only. Fall back atomically to the existing routing table."""
+        mode = self.snapshot_mode
+        messages = params.get("messages") or []
+        turn = self._aggregator.current_turn
+        text = self._aggregator.transcript_text
+        if (
+            mode == "off"
+            or self.registry.closed
+            or self.confirmation
+            or self.action_completed
+            or params.get("tool_choice") == "none"
+            or not text
+            or self._aggregator.transcript_turn != turn
+            or not self.inference_current()
+            or len(messages) < 2
+            or messages[0].get("role") not in ("system", "developer")
+            or not isinstance(messages[0].get("content"), str)
+            or messages[-1].get("role") != "user"
+            or messages[-1].get("content") != text
+        ):
+            return
+        started = perf_counter_ns()
+        try:
+            snapshot = TaskSnapshot.capture(self.registry, self._playback_summary)
+            rules, prefix = snapshot.prompt_parts()
+            if mode == "enhance" and rules:
+                first, *history, user = messages
+                params["messages"] = [
+                    {**first, "content": first["content"] + rules},
+                    *history,
+                    {**user, "content": prefix + text},
+                ]
+        except Exception as exc:
+            # Exception messages may contain the admission text.
+            logger.warning(
+                "investigation event=task_snapshot_failed mode={} turn={} error={}",
+                mode,
+                turn,
+                type(exc).__name__,
+            )
+            return
+        elapsed = (perf_counter_ns() - started) // 1000
+        logger.info(
+            "investigation event=task_snapshot mode={} turn={} active={} running={} queued={} "
+            "pending={} paused={} playing={} ended={} interrupted={} chars={} build_us={}",
+            mode,
+            turn,
+            len(snapshot.rows),
+            snapshot.running,
+            snapshot.queued,
+            snapshot.pending,
+            snapshot.paused,
+            snapshot.playing,
+            snapshot.playback.ended,
+            snapshot.playback.interrupted,
+            len(rules) + len(prefix),
+            elapsed,
+        )
+
     def routing_state(self) -> str:
         """Describe current execution without injecting user text into system instructions."""
         hint = "".join(target.hint() for target in self.targets.values())
@@ -2089,6 +2170,7 @@ class InvestigationManager:
     def invalidate(self, reason: str, *, ref: InvestigationRef | None = None) -> int | None:
         """Revoke one exact admission. Only disconnect can revoke the whole session."""
         if reason == "disconnected":
+            self._playback_summary = PlaybackSummary()
             self._batch_reply = None
             self.publish_receipt = None
         if reason == "disconnected" and self.confirmation:

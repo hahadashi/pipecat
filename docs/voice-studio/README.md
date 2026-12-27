@@ -25,7 +25,7 @@
 | 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
 | 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 37 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 38 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
 
 若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
 
@@ -50,6 +50,7 @@
 | `VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS` | `parallel` 模式每通电话已启动且尚未开播的调查上限。包含执行中预留和暂停待重播的报告。缺省、空值按 `4`，只接受正整数。 |
 | `VOLCENGINE_MULTI_START_MODE` | 默认 `off`，按话轮分别委派。实验值 `parallel` 对同一响应内的新建一起校验、反馈一次。要求容量为 2、单次确认关闭。见[同轮多项委派](#同轮多项委派)。 |
 | `VOLCENGINE_MULTI_TASK_CHANGES` | 双任务下设为 `0`，仅允许取消或改查从开口到操作时均为唯一目标的同一项调查。设为 `1` 允许从多项中指定目标。缺省或空值沿用 `1`。不改变并发名额、查询进度、重播和单任务配置。 |
+| `VOLCENGINE_TASK_SNAPSHOT_MODE` | [前台任务快照](#前台任务快照)默认 `off`。`observe` 仅统计，`enhance` 向本轮前台请求补充状态及活动主题。`single` 确认模式保持原协议。 |
 | `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。容量为 2 时可显式选择 [`single` 单次确认](#42432-c-确认后执行与回执)，确认后会真实取消或改查。容量为 1 时仍关闭。仅支持 `off` 和 `single`。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
@@ -68,6 +69,7 @@ VOLCENGINE_INVESTIGATION_MAX_CONCURRENT=1
 VOLCENGINE_MULTI_TASK_CHANGES=1
 VOLCENGINE_MULTI_START_MODE=off
 VOLCENGINE_TASK_CONFIRMATION_MODE=off
+VOLCENGINE_TASK_SNAPSHOT_MODE=off
 VOLCENGINE_WEB_SEARCH_PROVIDER=api
 VOLCENGINE_WEB_EVIDENCE_MODE=enhance
 VOLCENGINE_WEB_PROMPT_MODE=parallel
@@ -214,6 +216,20 @@ VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS=4
 
 - 查 `event=multi_start_accepted` 的 `versions`、`count`，或 `event=multi_start_refused` 的 `reason`、`count`。调用流异常看 `event=multi_start_invalid_stream`。要求多份报告却只有一次调用，需另查模型是否合并了需求。
 - 实验模式可能延迟普通问答首播。将等待位设为 `0` 并恢复 `VOLCENGINE_MULTI_START_MODE=off` 后重启即可回退，双任务容量仍可保留。切换到单任务或 `single` 确认前也需关闭实验模式。详见[技术边界](DESIGN.md#同轮多项委派)。
+
+### 前台任务快照
+
+后台调查可用时，在 `.env` 第 6 组设置 `VOLCENGINE_TASK_SNAPSHOT_MODE` 并重启。留空等同于 `off`，无效值会报错。不开启额外的搜索或模型调用。配置单次确认 `single` 且容量为 2 时，前台沿用确认协议，不叠加本实验。
+
+| 模式 | 当前有效用户请求 | 新增观测 |
+| --- | --- | --- |
+| `off` | 保留原任务表 | 无 |
+| `observe` | 仍使用原任务表 | 生成和序列化快照，只记录计数、候选字符数及耗时 |
+| `enhance` | 在请求副本中增加程序状态，当前用户消息附带活动任务的主题摘录 | 同上，字符数对应新增文本 |
+
+服务加载调查工具时可核对 `snapshot_mode`。查看 `event=task_snapshot`，按话轮对齐任务面板和播放事件。`pending` 指执行结束待播，排除 `paused`。`playing` 可能与 `running` 重叠。`ended` 与 `interrupted` 分别累计首帧后服务端播完、被打断的次数。`chars` 是新增字符数，`build_us` 是本地快照处理微秒数，不含日志输出和模型时延。
+
+出现 `task_snapshot_failed` 时该轮只走原路由。`task_snapshot_disabled` 表示播报计数异常，本通电话后续关闭实验。快照事件不记录请求正文、主题、调查结论或完整异常。设回 `off` 并重启即可回退。详见[实现与边界](DESIGN.md#461-前台任务快照)及[性能基线](LATENCY.md#前台任务快照开销)。
 
 ### 后台任务面板
 

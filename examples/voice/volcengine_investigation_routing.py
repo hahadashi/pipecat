@@ -28,6 +28,15 @@ def investigation_capacity(env: Mapping[str, str]) -> int:
     return int(raw)
 
 
+def task_snapshot_mode(env: Mapping[str, str]) -> Literal["off", "observe", "enhance"]:
+    """Select foreground snapshot instrumentation independently of admission policy."""
+    key = "VOLCENGINE_TASK_SNAPSHOT_MODE"
+    mode = env.get(key, "").strip().lower() or "off"
+    if mode not in ("off", "observe", "enhance"):
+        raise ValueError(f"{key} 仅支持 off、observe 或 enhance")
+    return mode
+
+
 def task_confirmation_mode(env: Mapping[str, str], *, capacity: int) -> Literal["off", "single"]:
     """Opt in to a single confirmation question only on dual-capacity calls."""
     key = "VOLCENGINE_TASK_CONFIRMATION_MODE"
