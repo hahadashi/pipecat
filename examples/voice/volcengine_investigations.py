@@ -1276,7 +1276,7 @@ class InvestigationManager:
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
-        if snapshot_mode not in ("off", "observe", "enhance"):
+        if snapshot_mode not in ("off", "observe", "enhance", "guided"):
             raise ValueError("Unknown task snapshot mode")
         if confirmation_mode not in ("off", "single"):
             raise ValueError("Unknown task confirmation mode")
@@ -2080,8 +2080,8 @@ class InvestigationManager:
         started = perf_counter_ns()
         try:
             snapshot = TaskSnapshot.capture(self.registry, self._playback_summary)
-            rules, prefix = snapshot.prompt_parts()
-            if mode == "enhance" and rules:
+            rules, prefix = snapshot.prompt_parts(guided=mode == "guided")
+            if mode in ("enhance", "guided") and rules:
                 first, *history, user = messages
                 params["messages"] = [
                     {**first, "content": first["content"] + rules},

@@ -75,7 +75,8 @@
   tests/test_volcengine_response_benchmark.py tests/test_volcengine_replay.py tests/test_volcengine_admission.py tests/test_volcengine_registry.py \
   tests/test_volcengine_request_tracker.py tests/test_volcengine_intent_arbitration.py \
   tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
-  tests/test_volcengine_task_snapshot.py tests/test_volcengine_task_topics.py tests/test_volcengine_task_benchmark.py tests/test_volcengine_confirmation.py tests/test_volcengine_intent.py tests/test_volcengine_pending_action.py tests/test_volcengine_authorization.py \
+  tests/test_volcengine_task_snapshot.py tests/test_volcengine_snapshot_benchmark.py \
+  tests/test_volcengine_task_topics.py tests/test_volcengine_task_benchmark.py tests/test_volcengine_confirmation.py tests/test_volcengine_intent.py tests/test_volcengine_pending_action.py tests/test_volcengine_authorization.py \
   tests/test_volcengine_continuity.py tests/test_volcengine_task_confirmation.py tests/test_volcengine_confirmation_playback.py \
   tests/test_volcengine_confirmation_execution.py tests/test_volcengine_multi_start.py tests/test_volcengine_investigation_queue.py tests/test_volcengine_investigation_backlog.py tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
   tests/test_smallwebrtc_transport.py::TestStartedTTSInterruption \
@@ -88,7 +89,8 @@
 - [等待队列回归](../../tests/test_volcengine_investigation_queue.py)检查同轮与跨轮顺序、容量、异常回滚、首帧和 Worker 退出的先后顺序、取消清理与挂断。排队期间保留受理编号和目标，不得提前运行 Harness。用[积压回归](../../tests/test_volcengine_investigation_backlog.py)分别核对执行退出、报告预留、暂停重播、工作台快照和首帧后的通道互斥。
 - [委派反馈回归](../../tests/test_volcengine_delegation_feedback.py)使用固定的模型流式输出，经过原生工具调度和前台聚合器，对照模型输入、真实回执、任务表和 TTS 合成请求。搭配[取消问句和挂断测试](PROGRESS.md#423-通话复测与回归)执行。默认命令中已知失败按具体异常标记 `xfail(strict=True)`。用 `--runxfail` 直接检查失败，修复后移除相应标记，保留断言。
 - [交付调度回归](../../tests/test_volcengine_delivery.py)分别在入队前后、首帧前后、TTS 结束和助手停说两种先后顺序下检查唯一通道。覆盖空重述、无声合成、作废草稿、撤销与迟到帧。用原生帧队列验证第二份结论能自动接续。
-- [前台快照回归](../../tests/test_volcengine_task_snapshot.py)分别断言注册表事实、每次实际发出的模型请求副本和播报终态。`observe` 不改请求，`enhance` 不改共享历史、操作权限或执行回执。仅以合成输入测量[本地开销](LATENCY.md#前台任务快照开销)。
+- [前台快照回归](../../tests/test_volcengine_task_snapshot.py)分别断言注册表事实、每次实际发出的模型请求副本和播报终态。`observe` 不改请求，`enhance` 与 `guided` 不改共享历史、操作权限或执行回执。仅以合成输入测量[本地开销](LATENCY.md#前台任务快照开销)。
+- [快照评测回归](../../tests/test_volcengine_snapshot_benchmark.py)默认离线，检查题库配对、判分数据隔离、工具分片、异常排除及复核表。运行[模型对照](README.md#前台任务快照模型对照)时固定历史、任务、问句和工具，串行计时单列。编号命中不等于语义正确。
 - [任务描述回归](../../tests/test_volcengine_task_topics.py)对比观察开启与禁用时的回执和活动任务。主题是非可信数据，禁止写入系统提示词、诊断日志或用作授权。修改[固定样本](../../scripts/voice-studio/task-routing.json)时运行[评测回归](../../tests/test_volcengine_task_benchmark.py)，单独核对错误操作枚举、模型提议、程序放行和实际受理。普通插问单独统计，网络失败整对剔除。
 - [多轮路由回归](../../tests/test_volcengine_confirmation.py)同时覆盖固定状态、连续对话和强制注入错误决策。模型输入不得带评分答案。分别检查原始意图、程序状态和领取，单独统计误领取。对照组请求异常应整组排除，保留所有有效但答错的样本。禁止将评测工具注册到实际通话。见[评测命令](README.md#多轮确认评测)。
 - [意图协议回归](../../tests/test_volcengine_intent.py)按同一句话交换任务编号。基线沿用动态上下文，增强协议先校验字段再用同一状态机模拟领取。缺少任一组响应时整组三方结果不计入比较。串行时延与并发正确率分开统计。

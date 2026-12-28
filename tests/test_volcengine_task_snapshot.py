@@ -68,7 +68,7 @@ def test_invalid_setting(raw):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["off", "observe", "enhance"])
+@pytest.mark.parametrize("mode", ["off", "observe", "enhance", "guided"])
 async def test_call_configuration(offline_bot, monkeypatch, mode):
     setup, _, call = offline_bot
     monkeypatch.setenv(KEY, mode)
@@ -228,7 +228,7 @@ def test_inconsistent_state_is_not_guessed(invalid):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["off", "observe", "enhance"])
+@pytest.mark.parametrize("mode", ["off", "observe", "enhance", "guided"])
 @pytest.mark.parametrize("outcome", ["before", "ended", "interrupted"])
 async def test_real_fifo_output_and_one_shot_accounting(bot, mode, outcome):
     manager = bot.manager
@@ -280,7 +280,7 @@ def user_params(text="北京的呢？", role="system"):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("role", ["developer", "system"])
-@pytest.mark.parametrize("mode", ["off", "observe", "enhance"])
+@pytest.mark.parametrize("mode", ["off", "observe", "enhance", "guided"])
 async def test_request_isolation_and_diagnostics(mode, role):
     call = Conversation()
     manager = call.manager
@@ -309,14 +309,18 @@ async def test_request_isolation_and_diagnostics(mode, role):
     else:
         assert "pending=1" in logs[0] and "running=1" in logs[0] and "build_us=" in logs[0]
         assert not any(t in str(logs) for t in ("北京", "上海", "秘密", entry.task_id))
-    if mode != "enhance":
+    if mode not in ("enhance", "guided"):
         assert params == baseline
     else:
         first, *history, last = params["messages"]
         assert first["role"] == role
-        assert "本轮任务快照" in first["content"] and "北京" not in first["content"]
-        assert "T1 执行结束，报告已提交，未开播" in first["content"]
-        assert "T2 执行未结束" in first["content"] and "秘密" not in str(params)
+        assert "北京" not in first["content"] and "秘密" not in str(params)
+        if mode == "guided":
+            assert "先按主题或历史回执定位编号" in first["content"]
+            assert "本轮任务快照" not in first["content"]
+        else:
+            assert "T1 执行结束，报告已提交，未开播" in first["content"]
+            assert "T2 执行未结束" in first["content"]
         assert history == baseline["messages"][1:-1] and last["name"] == "caller"
         assert last["content"].endswith("\n本轮用户原话\n北京的呢？")
 
@@ -377,7 +381,7 @@ async def test_ineligible_requests_are_unchanged(case):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("method", ["capture", "prompt_parts"])
-@pytest.mark.parametrize("mode", ["observe", "enhance"])
+@pytest.mark.parametrize("mode", ["observe", "enhance", "guided"])
 async def test_failure_falls_back_without_logging_the_request(method, mode):
     call = Conversation()
     call.manager.snapshot_mode = mode
@@ -399,7 +403,7 @@ async def test_failure_falls_back_without_logging_the_request(method, mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["off", "observe", "enhance"])
+@pytest.mark.parametrize("mode", ["off", "observe", "enhance", "guided"])
 async def test_confirmation_keeps_its_own_context_and_authorization(app, mode):
     call = Call(app)
     call.manager.snapshot_mode = mode
@@ -416,7 +420,7 @@ async def test_confirmation_keeps_its_own_context_and_authorization(app, mode):
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("capacity,parallel", [(1, False), (2, False), (2, True)])
-@pytest.mark.parametrize("mode", ["off", "observe", "enhance"])
+@pytest.mark.parametrize("mode", ["off", "observe", "enhance", "guided"])
 async def test_actual_foreground_wire_request(app, capacity, parallel, mode):
     """Exercise the adapter and one synthetic streaming call per turn, including retelling."""
     call = Conversation(capacity=capacity, parallel_starts=parallel)
@@ -458,9 +462,13 @@ async def test_actual_foreground_wire_request(app, capacity, parallel, mode):
                 messages = requests[-1]["messages"]
                 assert "私有结果" not in str(messages)
                 assert "调查北京" not in str(messages[:-1])
-                if mode == "enhance" and index != 2:
-                    assert "本轮任务快照" in messages[0]["content"]
-                    assert ("报告已提交" in messages[0]["content"]) == (index == 1)
+                if mode in ("enhance", "guided") and index != 2:
+                    if mode == "enhance":
+                        assert "本轮任务快照" in messages[0]["content"]
+                        assert ("报告已提交" in messages[0]["content"]) == (index == 1)
+                    else:
+                        assert "先按主题或历史回执定位编号" in messages[0]["content"]
+                        assert WEB in messages[0]["content"]
                     assert messages[-1]["content"].count("调查北京") == 1
                     assert messages[-1]["content"].endswith("\n" + text)
                 else:

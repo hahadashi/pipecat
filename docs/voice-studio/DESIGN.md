@@ -89,7 +89,7 @@ flowchart TD
     A --> R
     R -->|按需再次推理| P("前台生成回复")
     D -->|操作、请求与任务引用| M("调查管理器校验")
-    M -.->|enhance · 普通用户推理前附只读快照| F
+    M -.->|enhance 或 guided · 推理前附只读快照| F
     M -.->|状态变化| Monitor("工作台 · 本通任务与历史")
     R -.->|GitHub 插话且漏派| C("协调器复核原请求")
     C -->|resume 或 revise 且符合条件| M
@@ -131,7 +131,7 @@ flowchart LR
     E("服务端播完或开播后被打断") --> K("本通计数与最近编号")
     K --> S
     S --> O("observe · 只记统计")
-    S --> D("enhance · 请求副本")
+    S --> D("enhance 或 guided · 请求副本")
     D --> T("系统消息 · 可信状态")
     D --> U("用户消息 · 主题 JSON 和本轮原话")
     T --> L("前台 LLM")
@@ -157,6 +157,16 @@ flowchart LR
 - **模型仍负责指代和表达。** 它需要把“北京的”匹配到主题，区分问进度、要求重查和普通插问，再决定回答或澄清。状态只代表发请求的时刻。语义不清、同名、截断、恶意主题和推理期间状态变化都有误答风险。即使模型选对任务，也不能凭快照授权取消、修改或重播。
 
 **C · 离线边界。** 例如 T1 深圳开播后被打断并退出，T2 北京已提交且执行结束，T3 上海仍在执行。前台能看到 T1 中断、T2 完成待播和 T3 执行中，以及 T2、T3 的主题。预期可答“北京那项已经查完，报告还没播”。不从已退出任务恢复深圳的原文，不用状态猜测具体调查结论。见[离线回归和待验收项](PROGRESS.md#前台任务快照回归)。
+
+### 4.6.2 前台快照的模型引导
+
+**失误场景。** T2 已经开播，用户插话后 T2 退出活动表，T1 仍在执行。模型可能先说“T2 被打断”，接着用 T1 的进度解释 T2 为什么没播完。应分开回答两个事实。T2 开播后被打断，T1 仍在调查。若仅问 T2，无需提 T1。
+
+**程序提供事实。** `guided` 复用原任务表中的执行、报告、排位和播报信息，省去 `enhance` 对活动记录的逐行复述。两者共用同一份主题 JSON 和首帧后的终态统计。最近播报的编号已不在活动表时，单独标记它已退出、不可操作，限制模型只引用该次播报记录。仅保留最近一次终态，不能据此恢复更早任务的进度或推断用户听完。任务主题仍放在用户消息副本里，禁止当作指令。
+
+**模型理解问题。** 先用主题或历史受理回执定位编号，再核对该编号的状态。对象不唯一时先澄清。已提交报告可以和执行收尾同时发生，报告也可能是失败说明。只问进度时不要求操作，无关问题正常回答。提示词无法保证模型遵守这些约束，实际操作仍走原有权限、版本与回执校验。
+
+**适用范围。** 默认 `off`，保留 `observe` 和 `enhance`。`guided` 与 `enhance` 使用相同的生效、隔离及失败回退条件。`compact` 仅用于实验，去掉指代与退出边界的提示，以区分压缩文本和加入引导的影响。此次[方舟对照](PROGRESS.md#前台任务快照方舟对照)覆盖并行委派的合成历史。单任务及真实语音效果仍需另验。
 
 ### 工具调用与任务委派的区别
 
@@ -1435,6 +1445,7 @@ flowchart TD
 | [volcengine_confirmation_policy.py](../../examples/voice/volcengine_confirmation_policy.py) | 前台实验与评测共用的提议、目标和答复复核逻辑。 |
 | [volcengine_authorization.py](../../scripts/volcengine_authorization.py) | 仅供评测。构造分阶段工具输入，使用独立状态机对比原话复核、结构校验和有限确认。 |
 | [volcengine_task_snapshot.py](../../examples/voice/volcengine_task_snapshot.py) | 前台只读任务快照、播报终态汇总和分角色的请求内容。 |
+| [task_snapshot_benchmark.py](../../scripts/voice-studio/task_snapshot_benchmark.py) 与 [task_snapshot_analysis.py](../../scripts/voice-studio/task_snapshot_analysis.py) | 用[固定题库](../../scripts/voice-studio/task-snapshot.json)构造前台请求、采集流式响应、复核语义和比较时延。 |
 | [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则用于[对照脚本](../../scripts/volcengine-task-benchmark.py)和单次确认前台。 |
 | [volcengine_investigation_scheduler.py](../../examples/voice/volcengine_investigation_scheduler.py) | 计算可用名额、按受理顺序选择等待任务、跟踪撤销后仍在清理的 Worker，生成只读工作台快照。 |
 | [volcengine_multi_start.py](../../examples/voice/volcengine_multi_start.py) | 收齐同轮调用并按各项受理回执汇总一次语音反馈。 |

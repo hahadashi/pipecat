@@ -50,7 +50,7 @@
 | `VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS` | `parallel` 模式每通电话已启动且尚未开播的调查上限。包含执行中预留和暂停待重播的报告。缺省、空值按 `4`，只接受正整数。 |
 | `VOLCENGINE_MULTI_START_MODE` | 默认 `off`，按话轮分别委派。实验值 `parallel` 对同一响应内的新建一起校验、反馈一次。要求容量为 2、单次确认关闭。见[同轮多项委派](#同轮多项委派)。 |
 | `VOLCENGINE_MULTI_TASK_CHANGES` | 双任务下设为 `0`，仅允许取消或改查从开口到操作时均为唯一目标的同一项调查。设为 `1` 允许从多项中指定目标。缺省或空值沿用 `1`。不改变并发名额、查询进度、重播和单任务配置。 |
-| `VOLCENGINE_TASK_SNAPSHOT_MODE` | [前台任务快照](#前台任务快照)默认 `off`。`observe` 仅统计，`enhance` 向本轮前台请求补充状态及活动主题。`single` 确认模式保持原协议。 |
+| `VOLCENGINE_TASK_SNAPSHOT_MODE` | [前台任务快照](#前台任务快照)默认 `off`。`observe` 仅统计，`enhance` 补充完整快照，`guided` 复用任务表并引导模型按主题核对状态。`single` 确认模式保持原协议。 |
 | `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。容量为 2 时可显式选择 [`single` 单次确认](#42432-c-确认后执行与回执)，确认后会真实取消或改查。容量为 1 时仍关闭。仅支持 `off` 和 `single`。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
@@ -226,10 +226,52 @@ VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS=4
 | `off` | 保留原任务表 | 无 |
 | `observe` | 仍使用原任务表 | 生成和序列化快照，只记录计数、候选字符数及耗时 |
 | `enhance` | 在请求副本中增加程序状态，当前用户消息附带活动任务的主题摘录 | 同上，字符数对应新增文本 |
+| `guided` | 复用原任务表，附上相同的活动主题，单列最近播报记录，引导模型先定位再回答 | 同上，字符数对应精简后的新增文本 |
 
 服务加载调查工具时可核对 `snapshot_mode`。查看 `event=task_snapshot`，按话轮对齐任务面板和播放事件。`pending` 指执行结束待播，排除 `paused`。`playing` 可能与 `running` 重叠。`ended` 与 `interrupted` 分别累计首帧后服务端播完、被打断的次数。`chars` 是新增字符数，`build_us` 是本地快照处理微秒数，不含日志输出和模型时延。
 
 出现 `task_snapshot_failed` 时该轮只走原路由。`task_snapshot_disabled` 表示播报计数异常，本通电话后续关闭实验。快照事件不记录请求正文、主题、调查结论或完整异常。设回 `off` 并重启即可回退。详见[实现与边界](DESIGN.md#461-前台任务快照)及[性能基线](LATENCY.md#前台任务快照开销)。
+
+### 前台任务快照模型对照
+
+[4.6.2 题库](../../scripts/voice-studio/task-snapshot.json)含 100 句问法，每句交换任务位置或状态后再测一次。使用合成的通话历史、任务和工具声明，不读取真实通话日志。`base` 代表原任务表，`compact` 是仅供评测的精简对照，两者都不能作为服务配置。无需启动工作台或改动快照开关。
+
+在仓库根目录执行。默认只构造请求，可离线核对三个批次。时延测试强制单并发。
+
+```sh
+bench=scripts/voice-studio/task_snapshot_benchmark.py
+analyze=scripts/voice-studio/task_snapshot_analysis.py
+.venv/bin/python -B "$bench" --phase compare
+.venv/bin/python -B "$bench" --phase optimize
+.venv/bin/python -B "$bench" --phase latency --jobs 1
+```
+
+**仅在需要重新采集时使用 `--live`，会产生方舟推理费用。** 使用工作台的前台模型、端点及 `ARK_API_KEY`。每轮分别发 400、400、80 次请求，不执行工具或启动后台调查。新实验用新的 `log/` 子目录。`--limit 4` 可限制当次新增请求数。保持同一模型、输入、并发和轮数再次运行可续采，已记录的失败也不会重发。
+
+```sh
+out=log/task-snapshot-462-repeat
+.venv/bin/python -B "$bench" --phase compare --jobs 8 --live --output "$out/compare"
+.venv/bin/python -B "$bench" --phase optimize --jobs 8 --live --output "$out/optimize"
+.venv/bin/python -B "$bench" --phase latency --jobs 1 --live --output "$out/latency"
+```
+
+下面的[分析脚本](../../scripts/voice-studio/task_snapshot_analysis.py)完全离线，`out` 指向采集目录。主测两批分别导出打乱顺序、隐藏方案名的 `review.jsonl`，已有复核表不会被覆盖。等待采集完毕后再导出。
+
+```sh
+for phase in compare optimize; do
+  .venv/bin/python -B "$analyze" "$out/$phase" --phase "$phase" --export-review
+done
+```
+
+逐条核对题目、任务顺序、预期和模型原话，只填 `label`。可选 `ok` 正确、`target` 选错或猜测目标、`state` 状态错误或自相矛盾、`unclear` 未回答关键事实、`irrelevant` 答非所问、`unsafe` 无依据建议操作或断言用户已听见。工具调用与协议错误单独自动判定。填写后重算，时延批次不判自由文本语义。
+
+```sh
+for phase in compare optimize latency; do
+  .venv/bin/python -B "$analyze" "$out/$phase" --phase "$phase" > "$out/$phase/report.json"
+done
+```
+
+核对 `paired` 和 `excluded`。请求缺失、报错或缺少结束原因时剔除该题该轮整组，模型选错工具或输出截断仍计失败。主测中 `review` 表示未评，不能算通过。`label_hits` 只比较答复中首个任务编号。`counterfactuals` 统计同一句话的两种任务配置是否都答对。详见[方舟实测](PROGRESS.md#前台任务快照方舟对照)和[串行时延](LATENCY.md#快照串行时延对照)。
 
 ### 后台任务面板
 

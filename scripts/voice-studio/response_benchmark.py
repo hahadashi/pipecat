@@ -133,7 +133,7 @@ async def sample(client, request):
     return row
 
 
-def prepare_output(path, config, plan):
+def prepare_output(path, config, plan, panel_data=DATA):
     """Validate the previous batch before resuming. Recorded attempts are never billed twice."""
     path = path.resolve()
     if not path.is_relative_to((ROOT / "log").resolve()):
@@ -149,10 +149,10 @@ def prepare_output(path, config, plan):
     else:
         manifest.write_text(json.dumps(config))
     panel = path / "panel.json"
-    if panel.exists() and panel.read_bytes() != DATA.read_bytes():
+    if panel.exists() and panel.read_bytes() != panel_data.read_bytes():
         raise SystemExit("Test panel changed. Use a separate directory.")
     if not panel.exists():
-        panel.write_bytes(DATA.read_bytes())
+        panel.write_bytes(panel_data.read_bytes())
     remaining = {item for pair in plan for item in pair}
     if samples.exists():
         with samples.open(encoding="utf-8") as source:
@@ -169,9 +169,15 @@ async def run(args):
     """Send pairs in sequence within each worker. Stop starting calls on quota failures."""
     url, requests = build()
     plan = list(schedule(args.rounds))
-    model = next(iter(requests.values()))["base"]["model"]
+    await run_panel(args, url, requests, plan, DATA)
+
+
+async def run_panel(args, url, requests, plan, panel_data):
+    """Send a fixed, resumable schedule of streaming requests without tool handlers."""
+    first_case = next(iter(requests.values()))
+    model = next(iter(first_case.values()))["model"]
     print(
-        f"{model}, {len(requests)} cases, {len(plan) * 2} requests, tool execution disabled",
+        f"{model}, {len(requests)} cases, {sum(map(len, plan))} requests, tool execution disabled",
         flush=True,
     )
     if not args.live:
@@ -181,7 +187,7 @@ async def run(args):
         raise SystemExit("Live mode needs --output and ARK_API_KEY")
     fingerprint = hashlib.sha256(json.dumps(requests, sort_keys=True).encode()).hexdigest()
     config = dict(model=model, rounds=args.rounds, request_digest=fingerprint, jobs=args.jobs)
-    samples, remaining = prepare_output(args.output, config, plan)
+    samples, remaining = prepare_output(args.output, config, plan, panel_data)
     queue = iter(plan)
     errors = 0
     initial = len(remaining)
