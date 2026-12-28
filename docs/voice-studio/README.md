@@ -25,7 +25,7 @@
 | 启动工作台 | `./scripts/voice-studio/start-macos.sh` | `.\scripts\voice-studio\start-windows.ps1` |
 | 更换端口并关闭自动打开浏览器 | 启动命令后加 `--port 7870 --no-browser` | 启动命令后加 `-Port 7870 -NoBrowser` |
 
-安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 38 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
+安装会创建仓库内的 `.venv`。缺少 `.env` 时，安装或启动脚本会从 [env.example](../../env.example) 复制 Voice Studio 的 10 组共 39 项配置，保留分组和中文注释。填写语音和方舟密钥、确认示例音色可用即可通话。已有 `.env` 不会被覆盖。启动脚本优先使用当前终端的同名变量，修改后重启服务生效。按 Ctrl+C 停止。首次直接运行启动脚本只会补装 Python 依赖，运行期间无需 npm。
 
 若安装前已经设置 `BRAVE_API_KEY`，完整安装会一并安装 Brave。后续才填写 Key 时，运行表中的单独安装命令即可。完整安装会提示 Brave 安装失败并保留基础语音能力，单独安装失败则返回非零退出码。安装或修复前请先停止当前工作台。
 
@@ -50,6 +50,7 @@
 | `VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS` | `parallel` 模式每通电话已启动且尚未开播的调查上限。包含执行中预留和暂停待重播的报告。缺省、空值按 `4`，只接受正整数。 |
 | `VOLCENGINE_MULTI_START_MODE` | 默认 `off`，按话轮分别委派。实验值 `parallel` 对同一响应内的新建一起校验、反馈一次。要求容量为 2、单次确认关闭。见[同轮多项委派](#同轮多项委派)。 |
 | `VOLCENGINE_MULTI_TASK_CHANGES` | 双任务下设为 `0`，仅允许取消或改查从开口到操作时均为唯一目标的同一项调查。设为 `1` 允许从多项中指定目标。缺省或空值沿用 `1`。不改变并发名额、查询进度、重播和单任务配置。 |
+| `VOLCENGINE_EMPTY_TURN_RECOVERY_MODE` | [空话轮恢复模式](#空话轮恢复模式)默认 `native`。`handoff` 使用独立、无工具的短回复。 |
 | `VOLCENGINE_TASK_SNAPSHOT_MODE` | [前台任务快照](#前台任务快照)默认 `off`。`observe` 仅统计，`enhance` 补充完整快照，`guided` 引导模型按主题核对状态，`query` 启用[两轮任务进度查询](#两轮任务进度查询)。`single` 确认模式保持原协议。 |
 | `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。容量为 2 时可显式选择 [`single` 单次确认](#42432-c-确认后执行与回执)，确认后会真实取消或改查。容量为 1 时仍关闭。仅支持 `off` 和 `single`。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
@@ -70,6 +71,7 @@ VOLCENGINE_MULTI_TASK_CHANGES=1
 VOLCENGINE_MULTI_START_MODE=off
 VOLCENGINE_TASK_CONFIRMATION_MODE=off
 VOLCENGINE_TASK_SNAPSHOT_MODE=off
+VOLCENGINE_EMPTY_TURN_RECOVERY_MODE=native
 VOLCENGINE_WEB_SEARCH_PROVIDER=api
 VOLCENGINE_WEB_EVIDENCE_MODE=enhance
 VOLCENGINE_WEB_PROMPT_MODE=parallel
@@ -243,9 +245,17 @@ VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS=4
 
 具体范围见[方案设计](DESIGN.md#463-两轮任务进度查询)。见[接入验证](PROGRESS.md#两轮任务进度查询验证)与[查询计时](LATENCY.md#两轮任务进度查询)。下方 4.6.2 的模型对照脚本只测单轮快照，无法验证两轮查询。
 
+### 空话轮恢复模式
+
+在 `.env` 第 6 组设置 `VOLCENGINE_EMPTY_TURN_RECOVERY_MODE=handoff`，重启并新建通话，确认日志出现 `empty_turn_recovery=handoff`。未配置、留空或设为 `native` 使用原生策略。其他值启动检查会报错。改回 `native` 并重启即可回退。关闭后台调查仍可使用。
+
+[方案 F](DESIGN.md#4642-空话轮恢复接入)在用户打断却没有有效转写时，按需使用一次隔离的方舟请求请对方重说。该请求不携带历史或工具。报告首帧前打断优先保留报告，首帧后才可邀请对方先说。有效定稿始终优先。连续空轮不会反复追问。
+
+按[体验指南](../../Voice%20Studio%20二次开发体验指南.md#打断后没有有效转写可选)复测。日志按 `mode=handoff` 和 `reply_id` 关联[请求、放行及首帧](LATENCY.md#空话轮恢复接入计时)，不要只看出现了助手文本就判定已经播完。
+
 ### 空话轮恢复对照
 
-[4.6.4.1 设计](DESIGN.md#4641-空话轮恢复设计)与[实测记录](PROGRESS.md#空话轮恢复方舟对照)仅用于预研。脚本从[合成题库](../../scripts/voice-studio/empty-turn.json)构造前台请求，无需重启服务，不读取通话日志，不执行模型提出的任何工具调用。下面第一条命令只构造请求。第二条显式调用方舟，会使用 `ARK_API_KEY` 和模型额度。
+[4.6.4.1 设计](DESIGN.md#4641-空话轮恢复设计)与[实测记录](PROGRESS.md#空话轮恢复方舟对照)使用独立对照脚本，不受通话开关影响。脚本从[合成题库](../../scripts/voice-studio/empty-turn.json)构造前台请求，无需重启服务，不读取通话日志，不执行模型提出的任何工具调用。下面第一条命令只构造请求。第二条显式调用方舟，会使用 `ARK_API_KEY` 和模型额度。
 
 ```sh
 .venv/bin/python -B scripts/voice-studio/empty_turn_benchmark.py --phase compare --rounds 4

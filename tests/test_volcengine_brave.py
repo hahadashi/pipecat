@@ -151,7 +151,7 @@ def test_studio_setup_copies_only_the_studio_section_once(tmp_path, monkeypatch)
         for line in generated.splitlines()
         if line and not line.startswith("#")
     ]
-    assert len(names) == len(settings) == 38
+    assert len(names) == len(settings) == 39
     assert list(settings) == names
     assert set(script.REQUIRED) <= settings.keys()
     expected = {
@@ -172,6 +172,7 @@ def test_studio_setup_copies_only_the_studio_section_once(tmp_path, monkeypatch)
         "VOLCENGINE_MULTI_START_MODE": "off",
         "VOLCENGINE_TASK_CONFIRMATION_MODE": "off",
         "VOLCENGINE_TASK_SNAPSHOT_MODE": "off",
+        "VOLCENGINE_EMPTY_TURN_RECOVERY_MODE": "native",
         "VOLCENGINE_WEB_SEARCH_PROVIDER": "api",
         "VOLCENGINE_WEB_EVIDENCE_MODE": "enhance",
         "VOLCENGINE_WEB_PROMPT_MODE": "parallel",

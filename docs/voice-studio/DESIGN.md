@@ -16,6 +16,8 @@ flowchart TD
     Mic("浏览器麦克风 · SmallWebRTC 输入") --> STT("豆包实时 ASR")
     STT --> User("用户聚合器")
     User --> Context("前台 LLMContext")
+    User -.->|handoff · 打断后无有效转写| Recovery("前台独立请求 · 无工具")
+    Recovery -.->|短答验证通过或固定兜底| TTS
     Context --> LLM("方舟 DeepSeek")
     LLM <-->|前台查询| MCP("时间 · Brave · GitHub MCP")
     LLM -->|直接回复| TTS("豆包双向流式 TTS")
@@ -49,7 +51,7 @@ flowchart TD
     Assistant --> History("写回前台 LLMContext")
     classDef default fill:#F4F7FB,stroke:#A3B4CB,color:#243A55,stroke-width:1.4px,rx:12,ry:12
     classDef front fill:#E8F1FF,stroke:#759EE3,color:#163E78,stroke-width:1.4px,rx:12,ry:12
-    class STT,LLM,TTS,History,Context front
+    class STT,LLM,TTS,History,Context,Recovery front
     classDef task fill:#E0F6EE,stroke:#59B399,color:#115344,stroke-width:1.4px,rx:12,ry:12
     class Manager,Registry,Harness,Worker,Evidence,FIFO task
     classDef decision fill:#FFF3D7,stroke:#DFA849,color:#774407,stroke-width:1.4px,rx:12,ry:12
@@ -83,6 +85,8 @@ flowchart TD
 %%{init: {"flowchart":{"curve":"basis","nodeSpacing":32,"rankSpacing":44,"padding":14}}}%%
 flowchart TD
     U("用户请求与对话上下文") --> F("前台 LLM")
+    Empty("空话轮 · 可选恢复") -.->|Python 核对打断| Repeat("独立推理 · 只请对方重说")
+    Repeat -.->|请求仍有效且全文已校验| O
     F -->|直接回答| T("生成口语回复")
     F -->|同步工具| S("查时间 · 搜网页")
     F -->|异步工具| A("查询提交列表")
@@ -203,28 +207,30 @@ flowchart LR
 
 ### 4.6.4.1 空话轮恢复设计
 
-**预研，尚未接入通话。** [真人记录](PROGRESS.md#两轮查询真人验收)中，助手刚停止播报，用户这一轮没有有效转写，助手却说报告已播完。[默认恢复提示](../../src/pipecat/turns/empty_user_turn.py)假设上下文只保留了听到的部分。工作台前台重述时，完整文字可能在最后一帧音频发出前就已写入历史。此时既不能用历史判断播放进度，也没有可供 `get_task_status` 解析的新问题。
+**问题来源。** [真人记录](PROGRESS.md#两轮查询真人验收)中，助手刚停止播报，用户这一轮没有有效转写，助手却说报告已播完。[默认恢复提示](../../src/pipecat/turns/empty_user_turn.py)假设上下文只保留了听到的部分。工作台前台重述时，完整文字可能在最后一帧音频发出前就已写入历史。此时既不能用历史判断播放进度，也没有可供 `get_task_status` 解析的新问题。
 
-**推荐验证 [F 组](PROGRESS.md#空话轮恢复方舟对照)。** 保留一次短回复推理。Python 决定这轮是否该说话、允许提供什么事实以及何时撤回。模型只负责礼貌地请对方重说。只有报告确实开播后被打断时，才允许结合上下文让对方先说。普通问题或播放证据不足时，模型只收到未识别出原话这一信息。
+**采用 [F 组](PROGRESS.md#空话轮恢复方舟对照)。** 保留一次短回复推理。Python 决定这轮是否该说话、允许提供什么事实以及何时撤回。模型只负责礼貌地请对方重说。只有报告确实开播后被打断时，才允许结合上下文让对方先说。普通问题或播放证据不足时，模型只收到未识别出原话这一信息。
 
-| 开口和话轮结束时的证据 | 拟采取的动作 |
+| 开口和话轮结束时的证据 | handoff 模式的动作 |
 | --- | --- |
 | 有有效转写，包括打断恢复语后产生的新问题 | 撤销旧恢复，交给原来的用户话轮处理。明确的进度问题仍允许两轮只读查询 |
 | 报告首帧尚未发出，本次尝试被延期 | 不追问。保持原任务和结论，等两个聚合器都空闲后由现有调度器重试一次，遵守原有无声重试上限 |
 | 同一次报告已发送首帧，尚未收到对应的正常结束，开口导致 `result_interrupted` | 可请用户重说，允许说“你先说”。不说已播完、不推测听到哪一句、不自动续播。另一份报告按原顺序等待前台释放 |
 | 普通回复被打断、刚开始思考或无法确认播报类型，且原生判定需要恢复 | 只请对方重说。未转写不证明没有声音，也不能据此归因于网络或环境 |
 | 用户空闲时的噪声、连续第二个空话轮、静音、原生工具回传中、已断开 | 保留原生抑制条件，静默。通话中有效转写后才重置连续次数 |
-| 专用确认、确认超时提示、已失效的播放、无打断且已有可交付结果 | 交由原流程处理。空话轮不能确认操作、重建旧确认或让结果重复播报 |
+| 专用确认、确认超时提示、已失效的播放、没有正在播报的调查被打断且已有可交付结果 | 交由原流程处理。空话轮不能确认操作、重建旧确认或让结果重复播报 |
 
-**建议的接入顺序**
+### 4.6.4.2 空话轮恢复接入
 
-1. 在 [工作台聚合器](../../examples/voice/volcengine_investigations.py) 的 `start_user_input()` 内，先于 `_interrupt_report()` 撤销操作保存本轮播放引用及首帧事实。用通话、话轮、任务 ID、版本和 `attempt` 对齐真实打断。只存不可变值，不持有音频或报告全文。首帧只证明服务端开始输出。已正常结束的报告不能因后续空轮重新变为中断。
-2. 由 [原生空话轮入口](../../src/pipecat/processors/aggregators/llm_response_universal.py) 的明确调用路径标记本轮恢复。工作台子类同时覆盖常规停说和 `turn_inference=True` 的作废重推分支，保持原计数、等待及结束通知。不要匹配提示词文本或依靠最后一条历史的角色。使用临时上下文和内部请求标记，避免向共享历史追加默认恢复提示。跳过恢复时及时释放 `_waiting_for_reply`。
-3. [前台服务](../../examples/voice/volcengine-cascade.py) 对该标记单独发起一次请求。使用隔离的模型输入，不传原话、旧答、任务表、报告、工具定义或工具回执。评测中用独立请求的 `user` 槽承载系统事件，禁止将它当作转写、确认、候选选择或自动补派输入。下一轮正常请求继续使用共享上下文和原工具。
-4. 整条短回复收齐后再下发。参考 [只读查询的收流检查](../../examples/voice/volcengine_task_query.py)，只接受单响应、单候选、正常 `stop`、非空短文本。遇到任何工具分片、旧式函数调用、工具标记、截断、超时或空流，丢弃整段，绝不派发工具。仍然有效时至多用一次“刚才没听清，能再说一遍吗？”兜底，不发第二次请求。建议先试 48 字硬上限、2 秒总超时，后者尚待弱网验证。
-5. 发送前和首帧前重新校验话轮与恢复请求身份。新开口、迟到有效转写、挂断或已由其他回复接管均撤销，过期时连兜底语也不播。恢复语可被正常打断。成功、拒绝、失败和取消都要释放本次前台占用并重新检查待播结果，旧回调不得释放新话轮。
+[开关](README.md#空话轮恢复模式)默认 `native`。`handoff` 在工作台内覆盖[原生恢复入口](../../src/pipecat/processors/aggregators/llm_response_universal.py)，与是否启用后台任务、任务快照或两轮查询相互独立。它不改变云端判停、原有空轮等待时长、TTS 合成协议或任务调度规则。
 
-**验收与风险。** 记录每轮触发原因、实际首帧、撤销原因、完成时延及工具派发数，禁止记录原话或正文。用帧测试交换首帧、结束、开口、迟到转写和后台完成的顺序，覆盖前台重述、直接播稿、另一份结果等待、挂断重拨和下一轮工具权限恢复。目标是每次最多一次恢复推理、零工具派发、零误确认、零旧音频泄漏。协议校验不能识别语义上错误的纯文本。需单独听测语气、重复感和抢话，保留原生回退路径。此阶段不改云端判停、等待计时、TTS 或任务调度。
+1. **开口时确定事实。** [助手聚合器](../../examples/voice/volcengine_investigations.py)在 `start_user_input()` 撤销旧播放前调用 `recovery_at_onset()`。只有任务 ID 和版本匹配、当前尝试已发首帧、注册表仍记为 `playing` 且交付尝试号一致，才保留这三个标识的不可变副本。报告可在打断后归档，不能因此丢失已经发生的事实。首帧只证明服务端开始输出。
+2. **等候有效转写。** [用户聚合器](../../examples/voice/volcengine_empty_turn.py)在普通停说和作废重推两条路径共用上表规则。保留原生计数和停说策略通知。连续空轮最多追问一次。无须恢复时结束前台等待，重新检查待播结果。
+3. **隔离表达。** [RoutingLLM](../../examples/voice/volcengine-cascade.py)只领取一次携带 `empty_turn_recovery` 的临时上下文。沿用前台模型，传入两条固定结构的消息。系统要求温和重问，独立请求的 `user` 槽只承载系统事件。报告被打断时多给出让对方先说的提示。任务编号、原话、报告、历史、工具定义及回执均不发送。事件不写回共享上下文，也不提交给确认、任务选择或补派模块。下一轮有效问题恢复原工具权限。
+4. **整段验证。** 关闭 SDK 重试，模型请求及收流共限 2 秒，最多 160 个输出 token。只放行单响应、单候选、正常 `stop` 且去除首尾空白后不超过 48 字的非空文本。任何工具分片、旧式函数调用、已知协议标记、截断、超时或空流均丢弃整段。请求仍有效时仅使用一次“刚才没听清，能再说一遍吗？”兜底，不再推理。
+5. **撤回与接续。** 同一 `RecoveryPlayback` 绑定请求、合成上下文和输出音频。新开口、迟到的有效定稿、其他回复接管或挂断会撤回旧请求，首帧前也能丢弃已排队的音频。若定稿迟于空轮结束且缺少新开口事件，重新打开话轮，由云端停说事件收尾。恢复语沿用前台回复结束标记，旧回调不能放行新话轮。另一个报告仍按原就绪顺序等待。
+
+**边界。** [离线测试](../../tests/test_volcengine_empty_turn.py)覆盖帧顺序及工具隔离。[计时](LATENCY.md#空话轮恢复接入计时)区分模型和播放。协议检查无法排除措辞错误的纯文本。弱网下的兜底比例、重问是否自然、会不会抢话需真人验证。
 
 ### 工具调用与任务委派的区别
 
@@ -1504,6 +1510,7 @@ flowchart TD
 | [volcengine_confirmation_policy.py](../../examples/voice/volcengine_confirmation_policy.py) | 前台实验与评测共用的提议、目标和答复复核逻辑。 |
 | [volcengine_authorization.py](../../scripts/volcengine_authorization.py) | 仅供评测。构造分阶段工具输入，使用独立状态机对比原话复核、结构校验和有限确认。 |
 | [volcengine_task_snapshot.py](../../examples/voice/volcengine_task_snapshot.py) | 前台只读任务快照、播报终态汇总和分角色的请求内容。 |
+| [volcengine_empty_turn.py](../../examples/voice/volcengine_empty_turn.py) | 空话轮触发、隔离请求、整段校验、兜底及播放撤销。 |
 | [volcengine_task_query.py](../../examples/voice/volcengine_task_query.py) | 本轮任务索引、只读查询、禁用工具的第二次推理和放行前复核。 |
 | [task_snapshot_benchmark.py](../../scripts/voice-studio/task_snapshot_benchmark.py) 与 [task_snapshot_analysis.py](../../scripts/voice-studio/task_snapshot_analysis.py) | 用[固定题库](../../scripts/voice-studio/task-snapshot.json)构造前台请求、采集流式响应、复核语义和比较时延。 |
 | [volcengine_task_topics.py](../../examples/voice/volcengine_task_topics.py) | 只读任务描述和字面线索观察。增强规则用于[对照脚本](../../scripts/volcengine-task-benchmark.py)和单次确认前台。 |

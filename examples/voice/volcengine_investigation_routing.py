@@ -19,6 +19,15 @@ if TYPE_CHECKING:
 DEFAULT_MAX_PENDING_REPORTS = 4
 
 
+def empty_turn_recovery_mode(env: Mapping[str, str]) -> Literal["native", "handoff"]:
+    """Select an empty-turn policy independently of task availability."""
+    key = "VOLCENGINE_EMPTY_TURN_RECOVERY_MODE"
+    mode = env.get(key, "").strip().lower() or "native"
+    if mode not in ("native", "handoff"):
+        raise ValueError(f"{key} 仅支持 native 或 handoff")
+    return mode
+
+
 def investigation_capacity(env: Mapping[str, str]) -> int:
     """Validate the per-call limit shared by the launcher and the voice pipeline."""
     key = "VOLCENGINE_INVESTIGATION_MAX_CONCURRENT"

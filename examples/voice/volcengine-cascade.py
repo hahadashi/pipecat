@@ -34,6 +34,7 @@ from mcp import StdioServerParameters
 from mcp.client.session_group import StreamableHttpParameters
 from mcp.types import TextContent
 from volcengine_brave_api import BraveAPIProvider, BraveSearchRequest
+from volcengine_empty_turn import RecoveryPlayback, RecoveryUserAggregator
 from volcengine_github_files import file_result
 from volcengine_github_research import (
     GITHUB_READ_TOOLS,
@@ -50,6 +51,7 @@ from volcengine_investigation_harness import (
 from volcengine_investigation_registry import InvestigationRegistry
 from volcengine_investigation_routing import (
     DUAL_TASK_INSTRUCTIONS,
+    empty_turn_recovery_mode,
     enable_parallel_starts,
     investigation_capacity,
     investigation_queue_capacity,
@@ -66,6 +68,7 @@ from volcengine_investigations import (
     InvestigationManager,
     InvestigationTTS,
     InvestigationUserAggregator,
+    PlaybackTTS,
 )
 from volcengine_latency import SpeechTrace
 from volcengine_multi_start import route_starts
@@ -286,9 +289,11 @@ class RoutingLLM(GuardedLLM):
 
     investigation: InvestigationManager | None = None
     _report_playback = None
+    _recovery: RecoveryPlayback | None = None
     _trace = None
     call_id: str | None = None
     latency_turn: Callable[[], int] | None = None
+    revoke_recovery: Callable[[str], None] | None = None
     _status_query = ContextVar("status_query", default=None)
     _confirmation_request = ContextVar("confirmation_request", default=None)
 
@@ -298,6 +303,15 @@ class RoutingLLM(GuardedLLM):
             playback = frame.metadata.get("audio_playback")
             if playback and playback.cancelled:
                 return
+            recovery = frame.metadata.get("empty_turn_recovery")
+            if recovery:
+                if recovery.cancelled or recovery.claimed:
+                    return
+                recovery.claimed = True
+            elif self.revoke_recovery and direction == FrameDirection.UPSTREAM:
+                # Tool follow-ups and foreground reports can bypass the user aggregator.
+                self.revoke_recovery("new_reply")
+            self._recovery = recovery
             self._report_playback = playback
             if self.call_id:
                 self._trace = frame.metadata.get("voice_latency")
@@ -307,13 +321,18 @@ class RoutingLLM(GuardedLLM):
                     followup = isinstance(last, dict) and last.get("role") == "tool"
                     self._trace = SpeechTrace(
                         self.call_id,
-                        self.latency_turn() if self.latency_turn else None,
-                        "tool_followup" if followup else "answer",
+                        self.latency_turn()
+                        if self.latency_turn
+                        else getattr(recovery, "turn", None),
+                        "handoff" if recovery else "tool_followup" if followup else "answer",
                     )
+                if recovery:
+                    recovery.trace = self._trace
                 self._trace("llm_input", input_id=frame.id)
             try:
                 await super().process_frame(frame, direction)
             finally:
+                self._recovery = None
                 self._trace = None
                 self._report_playback = None
             return
@@ -326,11 +345,16 @@ class RoutingLLM(GuardedLLM):
                 frame.metadata["voice_latency"] = self._trace
             elif isinstance(frame, LLMTextFrame) and frame.text.strip() and not frame.skip_tts:
                 self._trace("llm_route_released")
-        if isinstance(frame, LLMFullResponseStartFrame) and self._report_playback:
-            frame.metadata["audio_playback"] = self._report_playback
+        if isinstance(frame, LLMFullResponseStartFrame):
+            if playback := self._recovery or self._report_playback:
+                frame.metadata["audio_playback"] = playback
         await super().push_frame(frame, direction)
 
     async def _process_context(self, context):
+        if recovery := self._recovery:
+            if not recovery.cancelled and (text := await recovery.reply(self)):
+                await self._push_llm_text(text)
+            return
         if self.investigation is None:
             return await super()._process_context(context)
         with self.investigation.inference_scope():
@@ -346,6 +370,8 @@ class RoutingLLM(GuardedLLM):
             return await super()._process_context(context)
 
     async def run_function_calls(self, function_calls):
+        if self._recovery:
+            return
         manager = self.investigation
         if (
             manager
@@ -524,12 +550,18 @@ async def run_bot(
     background_demo: bool = False,
     tasks: dict[str, RegisteredTask],
 ):
+    recovery_mode = empty_turn_recovery_mode(os.environ)
+    handoff = recovery_mode == "handoff"
     max_concurrent = investigation_capacity(os.environ) if tasks else 1
     allow_changes = multi_task_changes(os.environ) if tasks else True
     confirmation_mode = (
         task_confirmation_mode(os.environ, capacity=max_concurrent) if tasks else "off"
     )
-    logger.info("Starting bot investigation_capacity={}", max_concurrent if tasks else 0)
+    logger.info(
+        "Starting bot investigation_capacity={} empty_turn_recovery={}",
+        max_concurrent if tasks else 0,
+        recovery_mode,
+    )
     commit_handler = next(
         (tool.handler for tool in tools.standard_tools if tool.name == "list_commits"), None
     )
@@ -601,7 +633,9 @@ async def run_bot(
             track_confirms_playback=isinstance(output, SmallWebRTCOutputTransport),
         )
         tts = InvestigationTTS(assistant_aggregator, **tts_options)
-        user_aggregator = InvestigationUserAggregator(context, user_params, assistant_aggregator)
+        user_aggregator = InvestigationUserAggregator(
+            context, user_params, assistant_aggregator, handoff=handoff
+        )
         llm.add_event_handler("on_before_push_frame", assistant_aggregator.observe_llm_output)
         harnesses = {
             name: InvestigationHarness(
@@ -640,9 +674,18 @@ async def run_bot(
         assistant_aggregator.latency_call_id = call_id
         context.set_tools(ToolsSchema(standard_tools=[*tools.standard_tools, investigation.tool()]))
     else:
-        tts = VolcengineTTSService(**tts_options)
-        user_aggregator = LLMUserAggregator(context, params=user_params)
+        tts = PlaybackTTS(**tts_options) if handoff else VolcengineTTSService(**tts_options)
+        user_aggregator = (
+            RecoveryUserAggregator(context, params=user_params, handoff=True)
+            if handoff
+            else LLMUserAggregator(context, params=user_params)
+        )
         assistant_aggregator = LLMAssistantAggregator(context, _realtime_service_mode=False)
+
+    if handoff:
+        llm.revoke_recovery = user_aggregator.revoke_recovery
+        user_aggregator.track_confirms_playback = isinstance(output, SmallWebRTCOutputTransport)
+        output.add_event_handler("on_before_push_frame", user_aggregator.observe_recovery_output)
 
     if isinstance(output, SmallWebRTCOutputTransport):
 
@@ -717,6 +760,8 @@ async def run_bot(
     @transport.event_handler("on_client_disconnected")
     async def on_client_disconnected(transport, client):
         logger.info("Client disconnected")
+        if handoff:
+            user_aggregator.revoke_recovery("disconnected")
         if investigation is not None:
             investigation.invalidate("disconnected")
         await runner.cancel()
@@ -734,6 +779,8 @@ async def run_bot(
         await runner.run()
     finally:
         # A runner error can bypass both the disconnect and pipeline finish events.
+        if handoff:
+            user_aggregator.revoke_recovery("closed")
         try:
             if investigation is not None:
                 await investigation.close()

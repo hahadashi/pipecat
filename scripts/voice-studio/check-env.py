@@ -265,6 +265,13 @@ def main():
     # Editable installs add src/ through a .pth file read on the next interpreter start.
     check_dependencies()
     env = read_environment()
+    from volcengine_investigation_routing import empty_turn_recovery_mode
+
+    try:
+        recovery = empty_turn_recovery_mode(env)
+    except ValueError as exc:
+        sys.exit(str(exc))
+    print(f"空话轮恢复模式为 {recovery}。")
     if env.get("VOLCENGINE_BACKEND_AGENT") == "1":
         from volcengine_investigation_routing import (
             investigation_capacity,

@@ -45,7 +45,6 @@ from pipecat.pipeline.worker import PipelineWorker
 from pipecat.processors.aggregators.llm_context import LLMContext
 from pipecat.processors.aggregators.llm_response_universal import (
     LLMAssistantAggregator,
-    LLMUserAggregator,
     LLMUserAggregatorParams,
 )
 from pipecat.processors.frame_processor import FrameDirection
@@ -61,6 +60,7 @@ if __package__:
     from . import volcengine_investigation_harness as investigation_harness
     from .volcengine_confirmation_playback import ConfirmationFeedback, ConfirmationPlayback
     from .volcengine_delegation_coordinator import DecisionWindow
+    from .volcengine_empty_turn import InterruptedReport, RecoveryUserAggregator
     from .volcengine_investigation_registry import (
         DeliveryState,
         Investigation,
@@ -93,6 +93,7 @@ else:
     import volcengine_investigation_harness as investigation_harness
     from volcengine_confirmation_playback import ConfirmationFeedback, ConfirmationPlayback
     from volcengine_delegation_coordinator import DecisionWindow
+    from volcengine_empty_turn import InterruptedReport, RecoveryUserAggregator
     from volcengine_investigation_registry import (
         DeliveryState,
         Investigation,
@@ -244,6 +245,28 @@ class InvestigationAggregator(LLMAssistantAggregator):
                 )
         finally:
             self.inference_origin.reset(token)
+
+    def recovery_at_onset(self) -> tuple[bool, InterruptedReport | None]:
+        """Snapshot suppression and the exact playing report before start_user_input retires it."""
+        if (
+            self._prompt
+            or self._notice
+            or (self.confirmation and self.confirmation.actions.pending)
+        ):
+            return True, None
+        attempt = self._attempt
+        if not attempt:
+            return self._reservation is not None, None
+        entry = self.registry.get(attempt.ref)
+        if (
+            not entry
+            or not attempt.playback.started
+            or attempt.playback.cancelled
+            or entry.delivery.delivered_attempt != attempt.number
+            or entry.delivery.playback_state != "playing"
+        ):
+            return True, None
+        return False, InterruptedReport(attempt.ref.task_id, attempt.ref.version, attempt.number)
 
     def start_user_input(self) -> int:
         """Close delivery as soon as the user starts, before the transcript arrives."""
@@ -997,7 +1020,48 @@ class InvestigationAggregator(LLMAssistantAggregator):
         return "汇报尚未开播。若用户询问进度，请如实说明执行状态，保留待播结论，勿重复调查或汇报。"
 
 
-class InvestigationTTS(VolcengineTTSService):
+class PlaybackTTS(VolcengineTTSService):
+    """Keep revocable audio bound to the exact synthesis context that produced it."""
+
+    def __init__(self, **kwargs):
+        super().__init__(**kwargs)
+        self._playbacks: dict[str, AudioPlayback] = {}
+        self._creating_playback: AudioPlayback | None = None
+
+    async def process_frame(self, frame: Frame, direction: FrameDirection):
+        if isinstance(frame, (TTSSpeakFrame, LLMFullResponseStartFrame)):
+            self._creating_playback = frame.metadata.get("audio_playback")
+            try:
+                await super().process_frame(frame, direction)
+            finally:
+                self._creating_playback = None
+            return
+        await super().process_frame(frame, direction)
+
+    async def on_turn_context_created(self, context_id: str):
+        """Associate the exact TTS context with a direct report or its foreground retelling."""
+        if self._creating_playback:
+            self._playbacks[context_id] = self._creating_playback
+        await super().on_turn_context_created(context_id)
+
+    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
+        """Keep the playback marker on provider audio until the output track consumes it."""
+        if isinstance(frame, (TTSAudioRawFrame, TTSStoppedFrame)) and frame.context_id:
+            playback = self._playbacks.get(frame.context_id)
+            if playback:
+                frame.metadata["audio_playback"] = playback
+                if isinstance(frame, TTSStoppedFrame):
+                    self._playbacks.pop(frame.context_id)
+                elif playback.cancelled:
+                    return
+        await super().push_frame(frame, direction)
+
+    async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
+        await super()._handle_interruption(frame, direction)
+        self._playbacks.clear()
+
+
+class InvestigationTTS(PlaybackTTS):
     """Speak a prepared report in segments within one synthesis session."""
 
     def __init__(
@@ -1007,8 +1071,6 @@ class InvestigationTTS(VolcengineTTSService):
         self._delivery = delivery
         self._report_startup_buffer_ms = report_startup_buffer_ms
         self._report_context_id: str | None = None
-        self._playbacks: dict[str, AudioPlayback] = {}
-        self._creating_playback: AudioPlayback | None = None
         self._stream_report: InvestigationResultFrame | None = None
         self._stream_context_id: str | None = None
         self._stream_sentence_count = 0
@@ -1061,35 +1123,13 @@ class InvestigationTTS(VolcengineTTSService):
                     await self._delivery.recheck_delivery()
                     return
                 playback.submitted = True
-            self._creating_playback = playback
-            try:
-                await super().process_frame(frame, direction)
-            except (Exception, asyncio.CancelledError):
-                if isinstance(playback, ConfirmationPlayback):
+                try:
+                    await super().process_frame(frame, direction)
+                except (Exception, asyncio.CancelledError):
                     self._delivery.finish_prompt(playback, failed=True)
-                raise
-            finally:
-                self._creating_playback = None
-            return
+                    raise
+                return
         await super().process_frame(frame, direction)
-
-    async def on_turn_context_created(self, context_id: str):
-        """Associate the exact TTS context with a direct report or its foreground retelling."""
-        if self._creating_playback:
-            self._playbacks[context_id] = self._creating_playback
-        await super().on_turn_context_created(context_id)
-
-    async def push_frame(self, frame: Frame, direction: FrameDirection = FrameDirection.DOWNSTREAM):
-        """Keep the playback marker on provider audio until the output track consumes it."""
-        if isinstance(frame, (TTSAudioRawFrame, TTSStoppedFrame)) and frame.context_id:
-            playback = self._playbacks.get(frame.context_id)
-            if playback:
-                frame.metadata["audio_playback"] = playback
-                if isinstance(frame, TTSStoppedFrame):
-                    self._playbacks.pop(frame.context_id)
-                elif playback.cancelled:
-                    return
-        await super().push_frame(frame, direction)
 
     async def _handle_interruption(self, frame: InterruptionFrame, direction: FrameDirection):
         self._stream_report = self._stream_context_id = None
@@ -1097,7 +1137,6 @@ class InvestigationTTS(VolcengineTTSService):
             if isinstance(playback, ConfirmationPlayback):
                 self._delivery.finish_prompt(playback, failed=True)
         await super()._handle_interruption(frame, direction)
-        self._playbacks.clear()
 
     async def _append_report_sentences(self, frame: InvestigationResultFrame):
         speech, context_id = frame.speech, self._stream_context_id
@@ -1155,7 +1194,7 @@ class InvestigationTTS(VolcengineTTSService):
             self._report_context_id = None
 
 
-class InvestigationUserAggregator(LLMUserAggregator):
+class InvestigationUserAggregator(RecoveryUserAggregator):
     """Connect the cascade user-turn boundaries to the investigation delivery gate."""
 
     def __init__(
@@ -1163,19 +1202,42 @@ class InvestigationUserAggregator(LLMUserAggregator):
         context: LLMContext,
         params: LLMUserAggregatorParams,
         delivery: InvestigationAggregator,
+        *,
+        handoff: bool = False,
     ):
-        super().__init__(context, params=params, _realtime_service_mode=False)
+        super().__init__(context, params=params, _realtime_service_mode=False, handoff=handoff)
         self._delivery = delivery
         self._delivery_turn: int | None = None
-        self._requested_reply = False
 
     async def broadcast_frame(self, frame_cls: type[Frame], **kwargs):
         if frame_cls is UserStartedSpeakingFrame:
+            if self.handoff:
+                self._suppress_recovery, self._interrupted_report = (
+                    self._delivery.recovery_at_onset()
+                )
             self._delivery_turn = self._delivery.start_user_input()
             self._requested_reply = False
         elif frame_cls is UserStoppedSpeakingFrame and self._delivery.confirmation:
             self._delivery.confirmation.speech_stopped(self._delivery_turn)
         await super().broadcast_frame(frame_cls, **kwargs)
+
+    async def _maybe_recover_empty_user_turn(self, interrupted_bot, *, turn_inference=False):
+        out = self._delivery
+        if self.handoff and (
+            out.registry.closed
+            or (out.confirmation and out.confirmation.actions.pending)
+            or (
+                not self._interrupted_report
+                and any(
+                    e.delivery.pending_result and e.delivery.can_release
+                    for e in out.registry.active_tasks()
+                )
+            )
+        ):
+            return False
+        return await super()._maybe_recover_empty_user_turn(
+            interrupted_bot, turn_inference=turn_inference
+        )
 
     async def push_context_frame(self, direction: FrameDirection = FrameDirection.DOWNSTREAM):
         if self._delivery_turn is not None:
@@ -1224,6 +1286,7 @@ class InvestigationUserAggregator(LLMUserAggregator):
             isinstance(message, dict) and message.get("role") == "user"
             for message in frame.messages
         ):
+            self.revoke_recovery("text_input")
             turn = self._delivery.start_user_input()
             await super()._handle_llm_messages_append(frame)
             await self._delivery.finish_user_input(turn, has_reply=True)
