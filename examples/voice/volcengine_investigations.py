@@ -87,7 +87,7 @@ if __package__:
         SingleConfirmation,
     )
     from .volcengine_task_definition import SPOKEN_REPORT_STYLE, delegation_tool
-    from .volcengine_task_snapshot import PlaybackSummary, TaskSnapshot
+    from .volcengine_task_snapshot import DETAIL_LIMIT, PlaybackSummary, TaskSnapshot
     from .volcengine_task_topics import observe_proposal
 else:
     import volcengine_investigation_harness as investigation_harness
@@ -119,7 +119,7 @@ else:
         SingleConfirmation,
     )
     from volcengine_task_definition import SPOKEN_REPORT_STYLE, delegation_tool
-    from volcengine_task_snapshot import PlaybackSummary, TaskSnapshot
+    from volcengine_task_snapshot import DETAIL_LIMIT, PlaybackSummary, TaskSnapshot
     from volcengine_task_topics import observe_proposal
 
 INVESTIGATION_REPORT_TEXT_TYPE = "investigation-report"
@@ -1276,7 +1276,7 @@ class InvestigationManager:
         """
         if type(max_concurrent) is not int or max_concurrent not in (1, 2):
             raise ValueError("max_concurrent must be 1 or 2")
-        if snapshot_mode not in ("off", "observe", "enhance", "guided"):
+        if snapshot_mode not in ("off", "observe", "enhance", "guided", "query"):
             raise ValueError("Unknown task snapshot mode")
         if confirmation_mode not in ("off", "single"):
             raise ValueError("Unknown task confirmation mode")
@@ -2055,31 +2055,41 @@ class InvestigationManager:
             state = "正在执行。"
         return state + self._aggregator.playback_hint(entry.ref, parallel=self.parallel_starts)
 
+    def task_snapshot(self) -> TaskSnapshot:
+        """Read current facts synchronously, independently of the caller's previous lookup."""
+        return TaskSnapshot.capture(self.registry, self._playback_summary)
+
+    def accepts_snapshot(self, params: dict) -> bool:
+        """Limit foreground state to the fresh user message of this exact inference."""
+        messages = params.get("messages") or []
+        text = self._aggregator.transcript_text
+        return bool(
+            self.snapshot_mode != "off"
+            and not self.registry.closed
+            and not self.confirmation
+            and not self.action_completed
+            and params.get("tool_choice") != "none"
+            and text
+            and self._aggregator.transcript_turn == self._aggregator.current_turn
+            and self.inference_current()
+            and len(messages) >= 2
+            and messages[0].get("role") in ("system", "developer")
+            and isinstance(messages[0].get("content"), str)
+            and messages[-1].get("role") == "user"
+            and messages[-1].get("content") == text
+        )
+
     def apply_task_snapshot(self, params: dict) -> None:
         """Augment a fresh user request only. Fall back atomically to the existing routing table."""
         mode = self.snapshot_mode
-        messages = params.get("messages") or []
+        if mode == "query" or not self.accepts_snapshot(params):
+            return
+        messages = params["messages"]
         turn = self._aggregator.current_turn
         text = self._aggregator.transcript_text
-        if (
-            mode == "off"
-            or self.registry.closed
-            or self.confirmation
-            or self.action_completed
-            or params.get("tool_choice") == "none"
-            or not text
-            or self._aggregator.transcript_turn != turn
-            or not self.inference_current()
-            or len(messages) < 2
-            or messages[0].get("role") not in ("system", "developer")
-            or not isinstance(messages[0].get("content"), str)
-            or messages[-1].get("role") != "user"
-            or messages[-1].get("content") != text
-        ):
-            return
         started = perf_counter_ns()
         try:
-            snapshot = TaskSnapshot.capture(self.registry, self._playback_summary)
+            snapshot = self.task_snapshot()
             rules, prefix = snapshot.prompt_parts(guided=mode == "guided")
             if mode in ("enhance", "guided") and rules:
                 first, *history, user = messages
@@ -2115,9 +2125,20 @@ class InvestigationManager:
             elapsed,
         )
 
-    def routing_state(self) -> str:
+    def routing_state(self, *, index: TaskSnapshot | None = None) -> str:
         """Describe current execution without injecting user text into system instructions."""
         hint = "".join(target.hint() for target in self.targets.values())
+        if index is not None:
+            capacity = self._scheduler.capacity()
+            labels = (
+                "、".join(f"{row.label} {row.task_type}" for row in index.rows[:DETAIL_LIMIT])
+                or "无"
+            )
+            return (
+                f"\n当前任务表只供定位，活动编号及类型为{labels}。"
+                f"可立即新建{capacity.immediate}项，还可排队{capacity.waiting}项。"
+                "仅按明确指令操作，进度问题先查状态。" + hint
+            )
         if self.dual_mode:
             entries = self.registry.active_tasks()
             capacity = self._scheduler.capacity()

@@ -388,3 +388,20 @@ def test_probe_defaults_to_dry_run(monkeypatch, capsys):
     assert "Dry run. TTS 2, Ark 0" in capsys.readouterr().out
     load.assert_not_called()
     run.assert_not_called()
+
+
+def test_status_query_intervals_include_both_rounds_and_do_not_count_as_tool_only():
+    times = {
+        "llm_request_started": 0,
+        "llm_raw_tool": 30,
+        "llm_stream_end": 100,
+        "task_query_started": 110,
+        "task_query_stream_end": 300,
+    }
+    events = {k: dict(time_ns=t * 10**6, mode="answer", route="query") for k, t in times.items()}
+    assert reader["_sample"](events, {})["outcome"] == "incomplete"
+    events["playout_start"] = dict(time_ns=400 * 10**6, mode="answer")
+    sample = reader["_sample"](events, {})
+    assert sample["metrics"]["llm_stream_ms"] == 100
+    assert sample["metrics"]["task_query_reply_ms"] == 190
+    assert sample["metrics"]["task_query_total_ms"] == 300

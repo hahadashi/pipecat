@@ -149,8 +149,11 @@ def _assembled(chunks):
     ordered = [calls[i] for i in range(len(calls))]
     if any(not call.function or not call.function.name for call in ordered):
         raise ValueError("missing_name")
-    if not any(call.function.name == "delegate" for call in ordered):
-        return []
+    return ordered
+
+
+def _validate_delegations(ordered, chunks):
+    """Validate the complete group before forwarding any native delegate callback."""
     if contains_tool_markup(
         "".join(
             c.choices[0].delta.content or "" for c in chunks if c.choices and c.choices[0].delta
@@ -168,7 +171,6 @@ def _assembled(chunks):
             raise ValueError("mixed_operation")
         if args.get("operation") not in ("start", "cancel", "replace", "retry_delivery"):
             raise ValueError("unknown_operation")
-    return ordered
 
 
 def _delta(template, *, call=None, text=None):
@@ -184,35 +186,57 @@ def _delta(template, *, call=None, text=None):
     return chunk
 
 
-async def route_starts(stream, manager):
-    """Do not send an announcement to TTS before discovering a later tool delta."""
+async def read_chunks(stream):
+    """Close the provider even if a buffered decision is interrupted."""
     chunks = []
+    iterator = stream.__aiter__()
     try:
-        async for chunk in stream:
+        async for chunk in iterator:
             chunks.append(chunk)
     finally:
+        if iterator is not stream and hasattr(iterator, "aclose"):
+            await iterator.aclose()
         close = getattr(stream, "close", None) or getattr(stream, "aclose", None)
         if close:
             await close()
+    return chunks
+
+
+async def route_starts(stream, manager, *, query=None):
+    """Keep read-only status turns and speculative speech out of native delegate callbacks."""
+    chunks = await read_chunks(stream)
     if not manager.inference_current() or manager.registry.closed:
         return
     template = next((c for c in chunks if c.choices and c.choices[0].delta), None)
     try:
         calls = _assembled(chunks)
+        is_query = query is not None and any(c.function.name == query.name for c in calls)
+        delegated = (query is None or manager.parallel_starts) and any(
+            c.function.name == "delegate" for c in calls
+        )
+        if delegated and not is_query:
+            _validate_delegations(calls, chunks)
     except (ValueError, RecursionError):
+        if query is not None and template and query.is_invalid_lookup(chunks):
+            yield _delta(template, text=query.reject())
+            return
         logger.info("investigation event=multi_start_invalid_stream")
         manager.reject_multi_start()
         if template:
             yield _delta(template, text="这次没能确认调查请求，请再说一下要查的内容。")
         return
-    if not calls:
+    if is_query:
+        reply = await query.answer(calls, chunks)
+        if reply and manager.inference_current() and not manager.registry.closed:
+            yield _delta(template, text=reply)
+    elif not delegated:
         for chunk in chunks:
             yield chunk
         return
-
-    # Suppress any speculative text, including text before the first call. Preserve usage.
-    for call in calls:
-        yield _delta(template, call=call)
+    else:
+        # Suppress speculative text before the first call.
+        for call in calls:
+            yield _delta(template, call=call)
     for chunk in chunks:
         if chunk.usage:
             usage = copy(chunk)

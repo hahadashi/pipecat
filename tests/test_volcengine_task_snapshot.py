@@ -68,7 +68,7 @@ def test_invalid_setting(raw):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["off", "observe", "enhance", "guided"])
+@pytest.mark.parametrize("mode", ["off", "observe", "enhance", "guided", "query"])
 async def test_call_configuration(offline_bot, monkeypatch, mode):
     setup, _, call = offline_bot
     monkeypatch.setenv(KEY, mode)
@@ -403,13 +403,14 @@ async def test_failure_falls_back_without_logging_the_request(method, mode):
 
 
 @pytest.mark.asyncio
-@pytest.mark.parametrize("mode", ["off", "observe", "enhance", "guided"])
+@pytest.mark.parametrize("mode", ["off", "observe", "enhance", "guided", "query"])
 async def test_confirmation_keeps_its_own_context_and_authorization(app, mode):
     call = Call(app)
     call.manager.snapshot_mode = mode
     try:
         await call.propose()
         messages = call.requests[0]["messages"]
+        assert "get_task_status" not in str(call.requests[0])
         assert "本轮任务快照" not in str(messages)
         assert messages[-1]["content"].count("当前任务主题") == 1
         assert len(call.registry.active_tasks()) == 2

@@ -28,12 +28,14 @@ def investigation_capacity(env: Mapping[str, str]) -> int:
     return int(raw)
 
 
-def task_snapshot_mode(env: Mapping[str, str]) -> Literal["off", "observe", "enhance", "guided"]:
+def task_snapshot_mode(
+    env: Mapping[str, str],
+) -> Literal["off", "observe", "enhance", "guided", "query"]:
     """Select foreground snapshot instrumentation independently of admission policy."""
     key = "VOLCENGINE_TASK_SNAPSHOT_MODE"
     mode = env.get(key, "").strip().lower() or "off"
-    if mode not in ("off", "observe", "enhance", "guided"):
-        raise ValueError(f"{key} 仅支持 off、observe、enhance 或 guided")
+    if mode not in ("off", "observe", "enhance", "guided", "query"):
+        raise ValueError(f"{key} 仅支持 off、observe、enhance、guided 或 query")
     return mode
 
 
@@ -126,15 +128,17 @@ _DUAL_RECEIPTS = _START_RECEIPT_RULE + (
 DUAL_TASK_INSTRUCTIONS = _DUAL_START + _DUAL_CHANGE + _DUAL_RECEIPTS
 
 
-def enable_parallel_starts(params: dict, *, max_queued: int = 0) -> None:
+def enable_parallel_starts(params: dict, *, max_queued: int = 0, query: bool = False) -> None:
     """Apply after change restrictions, which may have rewritten the dual-task rules."""
     first, *rest = params["messages"]
     policy = (
         "名额不足也不要合并或截掉调查，程序按顺序安排启动和排队，合计容量不足时整批不受理。"
-        "queued 表示已受理但尚未启动。查询进度以当前任务表为准。"
+        "queued 表示已受理但尚未启动。"
         if max_queued
         else "名额不足也不要合并或截掉调查，程序统一受理或询问优先级，不排队。"
     )
+    if max_queued and not query:
+        policy += "查询进度以当前任务表为准。"
     capacity = "本通电话最多同时执行两项调查" + (
         f"，另可排队 {max_queued} 项" if max_queued else ""
     )
@@ -159,7 +163,7 @@ def enable_parallel_starts(params: dict, *, max_queued: int = 0) -> None:
     params["messages"] = [{**first, "content": content}, *rest]
 
 
-def restrict_changes(params: dict, reason: str) -> None:
+def restrict_changes(params: dict, reason: str, *, query: bool = False) -> None:
     """Limit this inference only. Keep the shared tool schema intact for later turns."""
     tools = params.get("tools") or []
     for index, tool in enumerate(tools):
@@ -183,9 +187,11 @@ def restrict_changes(params: dict, reason: str) -> None:
         if reason == "multi_task_change_disabled"
         else "本轮没有可变更的原调查。"
     )
+    explanation += "用户要求变更时说明限制，不能改用新建或承诺成功。"
+    if not query:
+        explanation += "可以按任务表回答进度。"
     rules = (
-        explanation + "用户要求变更时说明限制，不能改用新建或承诺成功。可以按任务表回答进度。"
-        "multi_task_change_disabled 表示多项调查期间未执行变更。"
+        explanation + "multi_task_change_disabled 表示多项调查期间未执行变更。"
         "仅重播已暂停的汇报时传入原调查编号。"
     )
     params["messages"] = [

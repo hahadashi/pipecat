@@ -50,7 +50,7 @@
 | `VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS` | `parallel` 模式每通电话已启动且尚未开播的调查上限。包含执行中预留和暂停待重播的报告。缺省、空值按 `4`，只接受正整数。 |
 | `VOLCENGINE_MULTI_START_MODE` | 默认 `off`，按话轮分别委派。实验值 `parallel` 对同一响应内的新建一起校验、反馈一次。要求容量为 2、单次确认关闭。见[同轮多项委派](#同轮多项委派)。 |
 | `VOLCENGINE_MULTI_TASK_CHANGES` | 双任务下设为 `0`，仅允许取消或改查从开口到操作时均为唯一目标的同一项调查。设为 `1` 允许从多项中指定目标。缺省或空值沿用 `1`。不改变并发名额、查询进度、重播和单任务配置。 |
-| `VOLCENGINE_TASK_SNAPSHOT_MODE` | [前台任务快照](#前台任务快照)默认 `off`。`observe` 仅统计，`enhance` 补充完整快照，`guided` 复用任务表并引导模型按主题核对状态。`single` 确认模式保持原协议。 |
+| `VOLCENGINE_TASK_SNAPSHOT_MODE` | [前台任务快照](#前台任务快照)默认 `off`。`observe` 仅统计，`enhance` 补充完整快照，`guided` 引导模型按主题核对状态，`query` 启用[两轮任务进度查询](#两轮任务进度查询)。`single` 确认模式保持原协议。 |
 | `VOLCENGINE_TASK_CONFIRMATION_MODE` | 缺省或留空为 `off`。容量为 2 时可显式选择 [`single` 单次确认](#42432-c-确认后执行与回执)，确认后会真实取消或改查。容量为 1 时仍关闭。仅支持 `off` 和 `single`。 |
 | `VOLCENGINE_BACKEND_AGENT` | 默认关闭。设为 `1` 后按可用工具分别注册网页和 GitHub 调查。至少一种可用时提供 `delegate`，没有 GitHub 令牌也能用 Brave 委派。 |
 | `VOLCENGINE_WEB_SEARCH_PROVIDER` | 默认 `mcp`，可选 `api`。仅影响后台网页调查，前台单次搜索仍需要 MCP。 |
@@ -219,7 +219,7 @@ VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS=4
 
 ### 前台任务快照
 
-后台调查可用时，在 `.env` 第 6 组设置 `VOLCENGINE_TASK_SNAPSHOT_MODE` 并重启。留空等同于 `off`，无效值会报错。不开启额外的搜索或模型调用。配置单次确认 `single` 且容量为 2 时，前台沿用确认协议，不叠加本实验。
+后台调查可用时，在 `.env` 第 6 组设置 `VOLCENGINE_TASK_SNAPSHOT_MODE` 并重启。留空等同于 `off`，无效值会报错。只有 `query` 命中有效查询时增加一次前台推理。读取状态不调用搜索服务。配置单次确认 `single` 且容量为 2 时，前台沿用确认协议，不叠加本实验。
 
 | 模式 | 当前有效用户请求 | 新增观测 |
 | --- | --- | --- |
@@ -227,10 +227,21 @@ VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS=4
 | `observe` | 仍使用原任务表 | 生成和序列化快照，只记录计数、候选字符数及耗时 |
 | `enhance` | 在请求副本中增加程序状态，当前用户消息附带活动任务的主题摘录 | 同上，字符数对应新增文本 |
 | `guided` | 复用原任务表，附上相同的活动主题，单列最近播报记录，引导模型先定位再回答 | 同上，字符数对应精简后的新增文本 |
+| `query` | 给前台一份主题索引，按需调用 `get_task_status` 查询单项或总览，再由前台组织答复 | 查询范围、复核结果、第二次推理及两轮总耗时 |
 
 服务加载调查工具时可核对 `snapshot_mode`。查看 `event=task_snapshot`，按话轮对齐任务面板和播放事件。`pending` 指执行结束待播，排除 `paused`。`playing` 可能与 `running` 重叠。`ended` 与 `interrupted` 分别累计首帧后服务端播完、被打断的次数。`chars` 是新增字符数，`build_us` 是本地快照处理微秒数，不含日志输出和模型时延。
 
 出现 `task_snapshot_failed` 时该轮只走原路由。`task_snapshot_disabled` 表示播报计数异常，本通电话后续关闭实验。快照事件不记录请求正文、主题、调查结论或完整异常。设回 `off` 并重启即可回退。详见[实现与边界](DESIGN.md#461-前台任务快照)及[性能基线](LATENCY.md#前台任务快照开销)。
+
+### 两轮任务进度查询
+
+方案 A 沿用当前后台调查配置。保持 `VOLCENGINE_TASK_CONFIRMATION_MODE=off`，将 `VOLCENGINE_TASK_SNAPSHOT_MODE=query` 写入 `.env`，重启并新建通话。启动日志应显示 `snapshot_mode=query`。改回 `off` 并重启可回退。单任务、双任务及并行委派都支持这一实验。
+
+1. 分别委派北京、上海两项调查。两项状态不同时先问“北京查完了吗？”，接着问“那上海的呢？”。对照工作台，确认回答切换到上海且没有新增任务。再问“还有几项在排队？”检查总览。
+2. 对齐 `investigation` 日志。`task_query_index` 表示已提供索引，`task_query_lookup target=T2` 或 `target=all` 表示实际读取，`task_query_reply valid=True` 表示回答通过格式与状态复核。只有索引事件时，模型可能直接回答或选择了其他工具。回答内容仍需对照任务面板。
+3. `task_query_index_failed` 表示构造失败，本轮沿用原路由。`task_query_rejected` 表示请求不合法，`task_query_failed` 表示读取或生成异常，`valid=False` 表示返回的文本不能使用。`task_query_expired` 或 `task_query_stale` 表示目标已退出查询范围或答复生成期间状态发生变化。系统会提示重问。插话和挂断会丢弃旧答复。
+
+具体范围见[方案设计](DESIGN.md#463-两轮任务进度查询)。见[接入验证](PROGRESS.md#两轮任务进度查询验证)与[查询计时](LATENCY.md#两轮任务进度查询)。下方 4.6.2 的模型对照脚本只测单轮快照，无法验证两轮查询。
 
 ### 前台任务快照模型对照
 

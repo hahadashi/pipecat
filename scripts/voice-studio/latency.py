@@ -19,6 +19,8 @@ INTERVALS = {
     "llm_ttft": ("llm_request_started", "llm_raw_first_text"),
     "llm_to_sentence": ("llm_request_started", "llm_first_sentence"),
     "llm_stream": ("llm_request_started", "llm_stream_end"),
+    "task_query_reply": ("task_query_started", "task_query_stream_end"),
+    "task_query_total": ("llm_request_started", "task_query_stream_end"),
     "raw_to_route": ("llm_raw_first_text", "llm_route_released"),
     "sentence_to_tts": ("llm_first_sentence", "tts_text_ready"),
     "input_to_text": ("llm_input", "llm_route_released"),
@@ -75,7 +77,12 @@ def _sample(events, task):
     if start:
         times["start"] = start["time_ns"]
         outcome = "started"
-    elif "llm_raw_tool" in times and "llm_stream_end" in times and "tts_text_ready" not in times:
+    elif (
+        "llm_raw_tool" in times
+        and "llm_stream_end" in times
+        and "tts_text_ready" not in times
+        and "task_query_started" not in times
+    ):
         outcome = "tool_only"
     else:
         outcome = next((v for k, v in ENDINGS.items() if k in times), outcome)

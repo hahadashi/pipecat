@@ -72,6 +72,7 @@ from volcengine_multi_start import route_starts
 from volcengine_output_guard import GuardedLLM
 from volcengine_search_provider import SearchError, SearchProvider, SearchResponse, mcp_response
 from volcengine_task_definition import RegisteredTask, TaskDefinition, register_tasks
+from volcengine_task_query import TaskStatusQuery
 from volcengine_web_evidence import prepare_search
 from volcengine_web_research import BRAVE_DIRECT_ROUTING, BRAVE_RESEARCH, web_research_definition
 from volcengine_web_research import search_evidence as search_evidence
@@ -288,6 +289,7 @@ class RoutingLLM(GuardedLLM):
     _trace = None
     call_id: str | None = None
     latency_turn: Callable[[], int] | None = None
+    _status_query = ContextVar("status_query", default=None)
     _confirmation_request = ContextVar("confirmation_request", default=None)
 
     async def process_frame(self, frame: Frame, direction: FrameDirection):
@@ -375,14 +377,26 @@ class RoutingLLM(GuardedLLM):
     async def get_chat_completions(self, context):
         """Bind the prepared tool set to this stream, including across interrupted requests."""
         manager = self.investigation
-        if (
+        query_enabled = getattr(manager, "snapshot_mode", "off") == "query"
+        eligible = (
             manager
-            and manager.parallel_starts
+            and (manager.parallel_starts or query_enabled)
             and not self._report_playback
             and not manager.action_completed
             and not self.clarification_target()
             and manager.inference_current()
-        ):
+        )
+        if eligible and query_enabled and not manager.confirmation:
+            query = TaskStatusQuery(manager, self)
+            token = self._status_query.set(query)
+            try:
+                stream = await self._timed_completions(context, "query")
+            finally:
+                self._status_query.reset(token)
+            if query.params is not None:
+                return route_starts(stream, manager, query=query)
+            return route_starts(stream, manager) if manager.parallel_starts else stream
+        if eligible and manager.parallel_starts:
             return route_starts(await self._timed_completions(context, "buffered"), manager)
         confirmation = getattr(manager, "confirmation", None)
         if not confirmation or not manager.inference_current():
@@ -414,6 +428,8 @@ class RoutingLLM(GuardedLLM):
         ):
             if params.get("tools"):
                 params["tool_choice"] = "none"
+        query = self._status_query.get()
+        index = query.configure(params) if query is not None else None
         messages = params.get("messages")
         if messages and messages[0].get("role") in ("system", "developer"):
             first = messages[0]
@@ -423,7 +439,10 @@ class RoutingLLM(GuardedLLM):
                         **first,
                         "content": first["content"]
                         + current_date_hint()
-                        + (self.investigation.routing_state() if self.investigation else ""),
+                        + (
+                            index
+                            or (self.investigation.routing_state() if self.investigation else "")
+                        ),
                     },
                     *messages[1:],
                 ]
@@ -431,14 +450,16 @@ class RoutingLLM(GuardedLLM):
         if not self._report_playback and getattr(self.investigation, "limit_changes", False):
             blocker = self.investigation.change_blocker()
             if blocker:
-                restrict_changes(params, blocker)
+                restrict_changes(params, blocker, query=index is not None)
         if (
             getattr(self.investigation, "parallel_starts", False)
             and messages
             and messages[0].get("role") in ("system", "developer")
             and isinstance(messages[0].get("content"), str)
         ):
-            enable_parallel_starts(params, max_queued=self.investigation.max_queued)
+            enable_parallel_starts(
+                params, max_queued=self.investigation.max_queued, query=index is not None
+            )
         if (
             not self._report_playback
             and getattr(self.investigation, "snapshot_mode", "off") != "off"
