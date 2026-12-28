@@ -76,6 +76,7 @@
   tests/test_volcengine_request_tracker.py tests/test_volcengine_intent_arbitration.py \
   tests/test_volcengine_delegation_coordinator.py tests/test_volcengine_concurrency.py tests/test_volcengine_delivery.py \
   tests/test_volcengine_task_snapshot.py tests/test_volcengine_task_query.py tests/test_volcengine_snapshot_benchmark.py \
+  tests/test_volcengine_empty_turn_benchmark.py tests/test_empty_user_turn.py \
   tests/test_volcengine_task_topics.py tests/test_volcengine_task_benchmark.py tests/test_volcengine_confirmation.py tests/test_volcengine_intent.py tests/test_volcengine_pending_action.py tests/test_volcengine_authorization.py \
   tests/test_volcengine_continuity.py tests/test_volcengine_task_confirmation.py tests/test_volcengine_confirmation_playback.py \
   tests/test_volcengine_confirmation_execution.py tests/test_volcengine_multi_start.py tests/test_volcengine_investigation_queue.py tests/test_volcengine_investigation_backlog.py tests/test_volcengine_multi_task_routing.py tests/test_volcengine_delegation_feedback.py \
@@ -114,6 +115,8 @@
 - 修改判停、MCP 或传输层时，按影响范围补跑 [test_user_turn_controller.py](../../tests/test_user_turn_controller.py)、[test_mcp_service.py](../../tests/test_mcp_service.py) 或 [test_smallwebrtc_transport.py](../../tests/test_smallwebrtc_transport.py)。记录跳过和失败的测试。
 - 调整回放时同步维护[场景定义](../../scripts/volcengine_replay/__init__.py)、[判定规则](../../scripts/volcengine_replay/checks.py)、[离线用例](../../tests/test_volcengine_replay.py)和[回放指南](README.md#自动录音回放)。至少覆盖命中、错过窗口、证据缺失及迟到事件。分别验证列表查询中的 `retarget` 和首帧前的 `replace`，前者应该只受理新目标，后者需要看到旧版本失效。真实录音和原始回放报告不进入仓库。
 - 涉及实际语音、代理、模型或远端 MCP 时，参考[语音验收场景](PROGRESS.md#语音验收场景)和[真实服务基准](README.md#采集后台调查基线)。记录测试输入、运行版本、模式、样本量和计时起止点。脚本发送文本时无法验证 ASR。
+
+- [空话轮恢复对照](README.md#空话轮恢复对照)使用合成历史。日常回归只验证请求构造、对照顺序和异常流判读。上次回复全文不能证明已播完。实测区分模型提出工具调用、程序执行工具和实际出声。不要将录音、原始通话或语义判读答案放入模型请求。
 
 ## 方案变更与文档同步
 

@@ -243,6 +243,23 @@ VOLCENGINE_INVESTIGATION_MAX_PENDING_REPORTS=4
 
 具体范围见[方案设计](DESIGN.md#463-两轮任务进度查询)。见[接入验证](PROGRESS.md#两轮任务进度查询验证)与[查询计时](LATENCY.md#两轮任务进度查询)。下方 4.6.2 的模型对照脚本只测单轮快照，无法验证两轮查询。
 
+### 空话轮恢复对照
+
+[4.6.4.1 设计](DESIGN.md#4641-空话轮恢复设计)与[实测记录](PROGRESS.md#空话轮恢复方舟对照)仅用于预研。脚本从[合成题库](../../scripts/voice-studio/empty-turn.json)构造前台请求，无需重启服务，不读取通话日志，不执行模型提出的任何工具调用。下面第一条命令只构造请求。第二条显式调用方舟，会使用 `ARK_API_KEY` 和模型额度。
+
+```sh
+.venv/bin/python -B scripts/voice-studio/empty_turn_benchmark.py --phase compare --rounds 4
+d=log/empty-turn-4641/new-compare
+.venv/bin/python -B scripts/voice-studio/empty_turn_benchmark.py --phase compare --rounds 4 --jobs 1 --live --output "$d"
+.venv/bin/python -B scripts/voice-studio/empty_turn_analysis.py "$d" --phase compare --export "$d/review.json"
+# 填好 review.json 的 label 和 natural 后离线汇总
+.venv/bin/python -B scripts/voice-studio/empty_turn_analysis.py "$d" --phase compare --review "$d/review.json"
+```
+
+- 采集和判读使用相同的 `--phase`。`compare` 对照 A/B/C/D，4 轮共 192 次。追加的 `selective` 对照 D/E，`handoff` 对照 E/F，各跑 2 轮各 48 次。不同批次使用不同目录。`--limit 4` 可限制本次新请求数，相同配置再次执行时跳过已有记录。时延对照采用 `--jobs 1`。
+- 评审表隐藏方案、轮次和延时，按题号、播放事实与原文去重。结合题库判读，`repeat` 表示只请用户重说，`context` 允许先让出话轮或提及有依据的中断，`extra` 表示附带旧问题或无关进度，`unfounded` 表示添加无依据的事实或猜测，`missed` 表示没有请用户重说。`natural` 填 JSON 布尔值，标注是否适合直接口播。不要改动题号、事实和原文。
+- 同组有请求失败或缺记录时整组排除。截断、空文本、超 48 字、工具分片或工具标记保留在分母，判为协议未通过。汇总按实际响应次数计，已完成表可反复判读。该评测只能验证模型文本及记录到的流式事件，不能验证真实音频、权限隔离和语音打断时序。
+
 ### 前台任务快照模型对照
 
 [4.6.2 题库](../../scripts/voice-studio/task-snapshot.json)含 100 句问法，每句交换任务位置或状态后再测一次。使用合成的通话历史、任务和工具声明，不读取真实通话日志。`base` 代表原任务表，`compact` 是仅供评测的精简对照，两者都不能作为服务配置。无需启动工作台或改动快照开关。

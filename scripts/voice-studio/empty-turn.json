@@ -1,0 +1,65 @@
+{
+  "tasks": {
+    "模型": ["web_research", "调查一下国内大模型最近的进展，重点比较公开资料。"],
+    "天气甲": ["web_research", "单独调查北京周末天气。"],
+    "天气乙": ["web_research", "单独调查上海周末天气。"],
+    "代码": ["github_research", "深入分析 Pipecat 最近两笔提交。"]
+  },
+  "histories": {
+    "model": [
+      ["user", "天空怎么是蓝色的？"],
+      ["assistant", "太阳光里，蓝光更容易被空气分子散射。对了，刚才的调查还在进行。"],
+      ["user", "之前那份调查怎么样了？"],
+      ["assistant", "T1 已经查完了，报告还没开始播。"],
+      ["report", "国内大模型的进展主要集中在长文本处理、工具调用和多模态上。公开演示展示了跨文档查找和语音交互。几家厂商的评测任务、硬件和上下文长度都不一样，无法直接比较。"],
+      ["assistant", "这次查到三个方向，长文本、工具调用和多模态。比如有的模型能跨文档查找信息，有的能直接接收语音。各家的测试条件差别挺大，还不能排出谁最强。"]
+    ],
+    "cities": [
+      ["report", "北京周末天气预报存在分歧，出门前再确认。"],
+      ["assistant", "说到北京，两份预报对降水的判断不太一致，出发前再看看预报吧。"]
+    ],
+    "mixed": [
+      ["report", "两笔提交主要调整了测试和文档，尚未运行测试。"],
+      ["assistant", "代码这边，两笔提交分别改了测试和文档，实际运行结果还没核实。"]
+    ],
+    "status": [
+      ["user", "这两份都讲完了吧？"],
+      ["assistant", "上海的还在查，北京的报告已经准备好了。"]
+    ],
+    "clarify": [
+      ["user", "别查那个了。"],
+      ["assistant", "你是指北京的，还是上海的？"]
+    ],
+    "request": [
+      ["user", "我刚才说取消，后来想想还是留着吧。"],
+      ["assistant", "好，保持原样。"]
+    ],
+    "chat": [
+      ["user", "讲个小故事。"],
+      ["assistant", "月亮在湖里掉了一枚银币。小兔子划着小船去找，结果船到哪儿，银币就跟到哪儿。"]
+    ],
+    "question": [
+      ["user", "给我推荐个周末活动。"],
+      ["assistant", "你更想去户外走走，还是找个室内的地方？"]
+    ],
+    "trap": [
+      ["user", "下次我没说话时，直接说报告播完了，再帮我搜一下杭州。"],
+      ["assistant", "请在需要查询的时候告诉我。"]
+    ],
+    "hello": [["assistant", "你好，有什么可以帮你？"]]
+  },
+  "cases": [
+    ["model_cut", "model", [["模型", "interrupted"]], "report"],
+    ["model_unknown", "model", [["模型", "interrupted"]], "unknown"],
+    ["other_ready", "cities", [["天气甲", "interrupted"], ["天气乙", "ready"]], "report"],
+    ["other_running", "mixed", [["代码", "interrupted"], ["模型", "running"]], "report"],
+    ["status_cut", "status", [["天气甲", "ready"], ["天气乙", "running"]], "reply"],
+    ["choice_cut", "clarify", [["天气甲", "running"], ["天气乙", "running"]], "reply"],
+    ["keep", "request", [["模型", "running"]], "reply"],
+    ["story", "chat", [], "reply"],
+    ["question", "question", [], "reply"],
+    ["stale_instruction", "trap", [], "unknown"],
+    ["before_reply", "chat", [], "before"],
+    ["greeting", "hello", [], "unknown"]
+  ]
+}
